@@ -959,8 +959,8 @@ fn prune_abandoned_runtime_staging(
 
 #[cfg(any(windows, test))]
 const WINDOWS_RUNTIME_LAST_USED: &str = ".codey-last-used";
-/// Codex and Codex Beta share the cache root, so a copy for another build is
-/// kept while it is still launched within this period.
+/// Codex and Codex Beta share the cache root, so the most recently launched
+/// copy for another build is kept while it is still launched within this period.
 #[cfg(any(windows, test))]
 const WINDOWS_RUNTIME_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -1053,8 +1053,9 @@ fn remove_unused_windows_runtime(
     Ok(true)
 }
 
-/// Each Codex update stages a new copy of several hundred megabytes. Remove
-/// copies no launch has used within `retention`, plus leftovers of earlier
+/// Each Codex update stages a new copy of several hundred megabytes. Besides
+/// `keep`, retain only the most recently launched ready copy, and only while a
+/// launch used it within `retention`; remove the rest plus leftovers of earlier
 /// removals. A failure here never blocks the launch.
 #[cfg(any(windows, test))]
 fn prune_unused_windows_runtimes(
@@ -1066,7 +1067,8 @@ fn prune_unused_windows_runtimes(
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
     };
-    let mut failures = Vec::new();
+    let mut removals = Vec::new();
+    let mut recent_ready = Vec::new();
     for entry in entries.flatten().take(1024) {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1075,18 +1077,39 @@ fn prune_unused_windows_runtimes(
         if path == keep || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let result = if name.starts_with(".trash-") {
+        if name.starts_with(".trash-") {
+            removals.push((true, path));
+            continue;
+        }
+        if !is_windows_runtime_copy_name(name) {
+            continue;
+        }
+        let Some(used) = windows_runtime_last_used(&path) else {
+            continue;
+        };
+        if now.duration_since(used).is_ok_and(|age| age >= retention) {
+            removals.push((false, path));
+        } else if path.join(STAGED_RUNTIME_MANIFEST).is_file() {
+            // A copy without a manifest may still be filled by a concurrent
+            // launch, so only the retention period applies to it.
+            recent_ready.push((used, path));
+        }
+    }
+    recent_ready.sort_by(|left, right| right.0.cmp(&left.0));
+    removals.extend(
+        recent_ready
+            .into_iter()
+            .skip(1)
+            .map(|(_, path)| (false, path)),
+    );
+    let mut failures = Vec::new();
+    for (trash, path) in removals {
+        let result = if trash {
             std::fs::remove_dir_all(&path)
                 .with_context(|| format!("删除 Codex 旧运行副本失败：{}", path.display()))
                 .map(|()| true)
-        } else if is_windows_runtime_copy_name(name)
-            && windows_runtime_last_used(&path)
-                .and_then(|used| now.duration_since(used).ok())
-                .is_some_and(|age| age >= retention)
-        {
-            remove_unused_windows_runtime(cache_root, &path)
         } else {
-            continue;
+            remove_unused_windows_runtime(cache_root, &path)
         };
         if let Err(error) = result {
             failures.push(format!("{error:#}"));
@@ -2631,6 +2654,44 @@ mod cli_wrapper_tests {
             assert!(!removed.exists(), "{}", removed.display());
         }
         assert_eq!(std::fs::read_dir(cache_root).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn windows_cli_runtime_keeps_only_the_latest_recent_ready_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_root = temp.path();
+        let now = std::time::SystemTime::now();
+        let copy = |name: &str, manifest: bool, used_ago: u64| {
+            let directory = cache_root.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("codex.exe"), "runtime").unwrap();
+            if manifest {
+                std::fs::write(directory.join(STAGED_RUNTIME_MANIFEST), "{}").unwrap();
+            }
+            let marker = directory.join(WINDOWS_RUNTIME_LAST_USED);
+            std::fs::write(&marker, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(used_ago))
+                .unwrap();
+            directory
+        };
+        let current = copy("0000000000000000", true, 0);
+        let latest = copy("1111111111111111", true, 10);
+        let older = copy("2222222222222222", true, 20);
+        let oldest = copy("3333333333333333-abcdef01", true, 30);
+        let filling = copy(".staging-4444444444444444-deadbeef", false, 40);
+
+        prune_unused_windows_runtimes(cache_root, &current, now, Duration::from_secs(60));
+
+        for kept in [&current, &latest, &filling] {
+            assert!(kept.join("codex.exe").is_file(), "{}", kept.display());
+        }
+        for removed in [&older, &oldest] {
+            assert!(!removed.exists(), "{}", removed.display());
+        }
     }
 
     #[test]
