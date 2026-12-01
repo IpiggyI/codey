@@ -89,7 +89,6 @@ mod test_state_isolation {
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
 
