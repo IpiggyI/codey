@@ -24,7 +24,7 @@
 
 | 侧 | 标签 | 提交 | 日期 |
 |---|---|---|---|
-| 本分叉 | `v1.4.5` | `release: v1.4.5` 提交 | 2026-11-23 |
+| 本分叉 | `v1.4.6` | `release: v1.4.6` 提交 | 2026-11-30 |
 | 上游 | [`v1.6.8`](https://github.com/SuperGness/codey/releases/tag/v1.6.8) | [`5dfff08f`](https://github.com/SuperGness/codey/commit/5dfff08f) | 2026-11-30 对照的固定目标，见 [2026-11-30-plan.md](../upstream-sync/2026-11-30-plan.md) |
 | 早期内容锚点 | 上游 `v0.10.7` | `bd03e13` | 上次整段同步 |
 | vendor | 上游 `v1.6.8` | `5dfff08f` | 2026-11-30 按补丁应用 `9316ed47` 到 `5dfff08f` 的改动，不整目录替换；本地差异五处：`assets/model-catalog-metadata.json` 补入 `gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna` 三个模型的元数据，`bridge.rs` 的页面独有请求编号，`cdp.rs` 里 `browser_websocket_url` 的本地测试，`model_suffix.rs` 保留 `bundled_model_catalog`（上游已删除，`backend/src/model_catalog.rs` 仍在用），`plugin_marketplace.rs` 的旧桌面操作插件清理范围（见「桌面操作」行）；上游 `3e6902a5` 删除了 `codey-runtime-data`，vendor 只剩 `codey-runtime-core`，会话删除代码移入 `backend/src/session_delete/` |
