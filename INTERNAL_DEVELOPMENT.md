@@ -216,13 +216,13 @@ provider、模型和上游格式分别识别。控制台展示当前 Codex provi
 
     pnpm run build
 
-未设置 `CODEY_SKIP_OVERLAY_BUILD` 时，该命令先重建前端与注入脚本。该变量已为 `1` 时，要求 `dist-overlay/codey-overlay.js` 已经存在，不再重建。随后的 cargo 调用只编译 `codey` 包的 release 二进制（`cargo build --release -p codey --bins`），并带 `CODEY_SKIP_OVERLAY_BUILD=1`，`backend/build.rs` 据此跳过再跑一次 Vite，只校验 overlay 产物已存在。直接运行 cargo 时不设该变量，build.rs 仍会自动构建前端产物。macOS 会额外生成 `target/release/bundle/macos/Codey.app`。Windows 安装包由 `.github/workflows/build-desktop.yml` 用固定版本的 NSIS 压缩包生成，不经过 Chocolatey。桌面构建工作流的 `frontend` 任务只执行一次 `pnpm run vite:build`，把 `dist-overlay` 作为产物 `frontend-overlay-assets` 上传；macOS 与 Windows 打包任务下载它后以 `CODEY_SKIP_OVERLAY_BUILD=1` 直接运行 `node scripts/build.mjs`，macOS 检查任务下载它后直接跑 Rust 检查，都不再安装前端依赖或重编前端。CI 的实际门禁以 `.github/workflows/ci.yml` 为准。
+未设置 `CODEY_SKIP_OVERLAY_BUILD` 时，该命令先重建前端与注入脚本。该变量已为 `1` 时，要求 `dist-overlay/codey-overlay.js` 已经存在，不再重建。随后的 cargo 调用只编译 `codey` 包的 release 二进制（`cargo build --release -p codey --bins`），并带 `CODEY_SKIP_OVERLAY_BUILD=1`，`backend/build.rs` 据此跳过再跑一次 Vite，只校验 overlay 产物已存在。直接运行 cargo 时不设该变量，build.rs 仍会自动构建前端产物。macOS 本地构建会额外生成 `target/release/bundle/macos/Codey.app`；CI 不打 macOS 包。Windows 安装包由 `.github/workflows/build-desktop.yml` 用固定版本的 NSIS 压缩包生成，不经过 Chocolatey。桌面构建工作流的 `frontend` 任务只执行一次 `pnpm run vite:build`，把 `dist-overlay` 作为产物 `frontend-overlay-assets` 上传；Windows 打包任务下载它后以 `CODEY_SKIP_OVERLAY_BUILD=1` 直接运行 `node scripts/build.mjs`，macOS 检查任务下载它后直接跑 Rust 检查，都不再安装前端依赖或重编前端。CI 的实际门禁以 `.github/workflows/ci.yml` 为准。
 
 构建不需要 Go 或 Swift 工具链：桌面操作由 Codex 内置提供，仓库没有桌面工具源码，安装包也不带桌面工具。
 
 验证包默认由 `scripts/ci-pack.sh` 在已推送的功能分支上手动触发 `.github/workflows/build-desktop.yml`，再下载产物，流程见 `docs/agents/ci-pack.md`。GitHub 不可用或需要离线出包时，本机 Windows 验证包只走 `scripts/build-windows.sh`，流程见 `docs/agents/windows-pack.md`。脚本只在 NTFS 副本中编译发布版本，不运行 cargo 测试。GitHub 的 `v*` 标签仍由 `.github/workflows/build-desktop.yml` 打发布安装包。
 
-Windows x64 与 macOS arm64 发布打包任务通过 `CARGO_PROFILE_RELEASE_LTO=thin` 和 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` 覆盖默认的 fat LTO 与单代码生成单元，以减少 release 优化和链接耗时。Windows 发布打包另用 `rust-lld` 链接。本地构建，以及与 macOS 打包并行的检查任务，沿用 Cargo.toml 默认配置。Windows 发布打包不再重复 Rust 测试、Clippy 和格式检查，这些留在 `.github/workflows/ci.yml` 的 Windows 任务。TypeScript 检查与 JavaScript 测试在 `frontend-check` 任务里运行，它不依赖 `frontend` 任务；macOS 的 Rust 格式、测试与 clippy 在 macOS 检查任务里运行。这两个检查任务与打包并行，发布前都要通过。前端构建、前端检查和发布任务运行在 `ubuntu-latest`，macOS 打包和检查任务运行在 macOS 15 运行器上。此调整可能影响二进制体积和运行性能。
+Windows x64 发布打包任务通过 `CARGO_PROFILE_RELEASE_LTO=thin` 和 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` 覆盖默认的 fat LTO 与单代码生成单元，以减少 release 优化和链接耗时。Windows 发布打包另用 `rust-lld` 链接。本地构建和 macOS 检查任务沿用 Cargo.toml 默认配置。Windows 发布打包不再重复 Rust 测试、Clippy 和格式检查，这些留在 `.github/workflows/ci.yml` 的 Windows 任务。TypeScript 检查与 JavaScript 测试在 `frontend-check` 任务里运行，它不依赖 `frontend` 任务；macOS 的 Rust 格式、测试与 clippy 在 macOS 检查任务里运行。两个检查任务都与打包并行；`frontend-check` 要通过才发布，macOS 检查任务不在发布任务的 `needs` 里，失败或托管运行器长期不接任务都不阻止发布。前端构建、前端检查和发布任务运行在 `ubuntu-latest`，macOS 检查任务运行在 macOS 15 运行器上。此调整可能影响二进制体积和运行性能。
 
 macOS 本地调试未签名安装包时，确认来源后可用 `xattr -dr com.apple.quarantine /Applications/Codey.app` 移除隔离属性。此操作不会补齐签名或公证，发布包仍需单独处理。
 
@@ -236,7 +236,7 @@ macOS 本地调试未签名安装包时，确认来源后可用 `xattr -dr com.a
 
 默认要求工作区干净。确实要把现有改动纳入发布时使用 `--include-existing-changes`；只在本地创建标签时使用 `--no-push`。
 
-`v*` 标签先在 `frontend` 任务构建一次前端产物，再并行打出 macOS arm64 与 Windows x64 安装包，同时运行前端检查与 macOS 检查，全部通过后由发布任务把安装包附加到 GitHub Release；发布任务只取 `codey-*` 产物，不含前端产物。本分叉不向客户端分发在线更新：安装包只通过 GitHub Release 和 Actions 产物提供，客户端启动和控制台都不会检查、下载或安装更新。发布标签版本必须与项目版本一致。分叉的版本号自行递增，不跟随上游。本地把上游标签取到 `upstream/` 标签命名空间（`remote.upstream.fetch` 含 `+refs/tags/*:refs/tags/upstream/*`，`remote.upstream.tagopt` 为 `--no-tags`），因此分叉标签不会与上游标签撞名。每次发布在 README 和 GitHub Release 说明里写明这次同步到的上游版本。
+`v*` 标签先在 `frontend` 任务构建一次前端产物，再打出 Windows x64 安装包，同时运行前端检查与 macOS 检查；`frontend`、`frontend-check` 和 `windows` 通过后，由发布任务把安装包附加到 GitHub Release，macOS 检查结果不影响发布。发布只含 Windows 安装包，不含 macOS 包（托管 macOS 运行器多次不接打包任务，v1.4.5、v1.4.6 曾因此手工发布）；发布任务只取 `codey-*` 产物，不含前端产物。本分叉不向客户端分发在线更新：安装包只通过 GitHub Release 和 Actions 产物提供，客户端启动和控制台都不会检查、下载或安装更新。发布标签版本必须与项目版本一致。分叉的版本号自行递增，不跟随上游。本地把上游标签取到 `upstream/` 标签命名空间（`remote.upstream.fetch` 含 `+refs/tags/*:refs/tags/upstream/*`，`remote.upstream.tagopt` 为 `--no-tags`），因此分叉标签不会与上游标签撞名。每次发布在 README 和 GitHub Release 说明里写明这次同步到的上游版本。
 
 ## 维护约束
 
@@ -266,7 +266,7 @@ macOS 本地调试未签名安装包时，确认来源后可用 `xattr -dr com.a
 - 根代理的多代理模式提示（`ROOT_AGENT_MULTI_AGENT_MODE_HINT`）必须在 Codex 的 1600 字节限制内：Codex 对更长的提示只保留前 800 字节和后 800 字节，中间部分静默丢弃。`multi_agent_mode_hint_fits_codex_byte_budget` 检查这个长度和前 800 字节不在 UTF-8 字符中间截断；恢复规则放在只发给根代理的使用提示里，见 [#51](https://github.com/IpiggyI/codey/issues/51)。
 - FastCtx 不提供 PDF、MCP Resources 或 shell 工具，这些任务继续使用 Codex 自带能力。
 - 进程内请求日志已随内置路由删除，控制台不再提供该页面。
-- 当前发布的 macOS 与 Windows 安装包可能未签名，正式分发前应补齐平台签名与公证。未签名的 Windows 可执行文件可能被 Defender 在首次可见时拦截或拖慢启动，签名属于发布链路事项。
+- 当前发布的 Windows 安装包可能未签名，正式分发前应补齐平台签名。未签名的 Windows 可执行文件可能被 Defender 在首次可见时拦截或拖慢启动，签名属于发布链路事项。
 - 若系统拒绝终止 Codex，已建立的运行时会保留依赖供停止重试；若首次启动尚未建好运行时就发生注入失败且无法终止进程，需要人工退出残留 Codex 后重启。
 - Windows 原生存活检测、Store 实际启动和完整 Windows 工作区编译以 Windows CI 或实机为准；Linux 上的检查不能替代。vendor 中仅 Windows 编译的入口随整目录保留，不因当前 backend 未引用而删除。
 - 重启状态查询：前端 `runtime_status` 与 `restart_codey` 请求均设 10 秒等待上限；超时仅结束前端等待，不取消后台重启。连续失败或达到上限且仍未完成时显示状态未知并停止加载，按钮改为重新查询。
