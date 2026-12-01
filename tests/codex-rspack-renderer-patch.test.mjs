@@ -212,6 +212,9 @@ test("rspack checkout prewarm and avatar overlay prewarm stay off until shown", 
 
   const runtime = '(0,u.useEffect)(()=>{l||t0.O1.dispatchMessage("electron-avatar-overlay-restore-ready",{onDemandEnabled:k,shouldPrewarmAvatarOverlay:t&&eP})},[k,t,l,eP]);';
   assert.match(patch(runtime), /\{onDemandEnabled:k,shouldPrewarmAvatarOverlay:!1\}/);
+  // Codex 26.1120 起页面只发送 onDemandEnabled，主进程不再预热隐藏浮窗。
+  const runtime1120 = '(0,h.useEffect)(()=>{o||t9.O1.dispatchMessage("electron-avatar-overlay-restore-ready",{onDemandEnabled:O})},[O,o]);';
+  assert.equal(patch(runtime1120), null);
   assert.deepEqual(logs, []);
 });
 

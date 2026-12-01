@@ -464,6 +464,33 @@ mod tests {
     }
 
     #[test]
+    fn renderer_asset_avatar_overlay_prewarm_absent_from_numeric_build_is_not_missing() {
+        // Codex 26.1120 起页面不再发送 shouldPrewarmAvatarOverlay，数字构建里缺失不算失配。
+        let temp = tempfile::tempdir().unwrap();
+        let assets = temp.path().join("resources/app/webview/assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.parent().unwrap().join("index.html"), "fixture").unwrap();
+        for (index, item) in patch_items().unwrap().iter().enumerate() {
+            if item.label != "avatar overlay prewarm" {
+                std::fs::write(
+                    assets.join(format!("{index}.0123456789.js")),
+                    item.alternatives[0].join(";"),
+                )
+                .unwrap();
+            }
+        }
+        let scan = load_or_scan(temp.path(), &temp.path().join("scan.json"), &anchors())
+            .unwrap()
+            .scan;
+        assert!(scan.numeric_chunks > 0);
+        assert!(
+            scan.missing_items(true).is_empty(),
+            "{:?}",
+            scan.missing_items(true)
+        );
+    }
+
+    #[test]
     fn renderer_asset_alternative_requires_literals_in_one_script() {
         let mut coverage = Coverage::new().unwrap();
         coverage.observe(b"supportsIndependentSpeedModes");
