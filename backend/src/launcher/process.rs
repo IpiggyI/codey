@@ -1095,7 +1095,7 @@ fn prune_unused_windows_runtimes(
             recent_ready.push((used, path));
         }
     }
-    recent_ready.sort_by(|left, right| right.0.cmp(&left.0));
+    recent_ready.sort_by_key(|left| std::cmp::Reverse(left.0));
     removals.extend(
         recent_ready
             .into_iter()
