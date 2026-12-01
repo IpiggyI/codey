@@ -35,9 +35,6 @@ impl CodeyRuntime {
             watchdog_task: Mutex::new(None),
             exit_watchdog_shutdown: Mutex::new(None),
             exit_watchdog_task: Mutex::new(None),
-            crashpad_guard_enabled: Arc::new(AtomicBool::new(false)),
-            crashpad_guard_shutdown: Mutex::new(None),
-            crashpad_guard_task: Mutex::new(None),
             delivered_model_catalog: RwLock::new(None),
         }
     }

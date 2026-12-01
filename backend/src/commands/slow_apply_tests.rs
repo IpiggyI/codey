@@ -27,7 +27,6 @@ async fn subagent_restart_requires_a_confirmed_registration_change() {
                     }
                     anyhow::bail!("test role file write failed")
                 })),
-                ..Default::default()
             },
             ..AppState::default()
         });
@@ -73,7 +72,6 @@ async fn unchanged_subagent_reconciliation_clears_an_earlier_restart_marker() {
         runtime: Mutex::new(Some(runtime.clone())),
         slow_apply_test: TestHooks {
             subagents: Some(Arc::new(|_| Ok(Default::default()))),
-            ..Default::default()
         },
         ..AppState::default()
     });
@@ -94,7 +92,6 @@ type Reconcile = dyn Fn(&CodeyConfig) -> anyhow::Result<crate::codex_config::Run
 #[derive(Default)]
 pub(super) struct TestHooks {
     pub subagents: Option<Arc<Reconcile>>,
-    pub trace_home: Option<PathBuf>,
 }
 
 async fn settled(state: &AppState) -> Value {
@@ -148,7 +145,6 @@ async fn role_worker_wait_releases_config_lock_and_does_not_mark_old_roles_appli
                 }
                 Ok(Default::default())
             })),
-            ..Default::default()
         },
         ..Default::default()
     });
@@ -174,52 +170,6 @@ async fn role_worker_wait_releases_config_lock_and_does_not_mark_old_roles_appli
     assert_ne!(
         runtime.applied_subagent_config().await.as_ref(),
         &RuntimeSubagentConfig::from_config(&*state.config.read().await)
-    );
-}
-
-#[tokio::test]
-async fn trace_wait_does_not_block_saves_and_applies_latest_without_runtime() {
-    let directory = tempfile::tempdir().unwrap();
-    let user_config = directory.path().join("config.toml");
-    let original = b"# user\nmodel='user-model'\n";
-    std::fs::write(&user_config, original).unwrap();
-    let config = CodeyConfig {
-        disable_trace_log_writes: false,
-        ..Default::default()
-    };
-    let state = Arc::new(AppState {
-        store: ConfigStore::new(directory.path().join("config.json")),
-        config: RwLock::new(config.clone()),
-        slow_apply_test: TestHooks {
-            trace_home: Some(directory.path().into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let diagnostic = state.diagnostic_storage_operation.lock().await;
-    let mut enabled = config;
-    enabled.disable_trace_log_writes = true;
-    save_without_waiting(&state, enabled).await;
-    loop {
-        if state.runtime_operation.try_lock().is_err() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let mut latest = state.config.read().await.clone();
-    latest.disable_trace_log_writes = false;
-    let saved = save_without_waiting(&state, latest).await;
-    drop(diagnostic);
-    let result = settled(&state).await;
-    assert_eq!(result["revision"], saved["configApply"]["revision"]);
-    assert_eq!(result["state"], "saved");
-    assert_eq!(state.trace_log_guard_state.applied_target(), Some(false));
-    assert_eq!(std::fs::read(&user_config).unwrap(), original);
-    assert!(!directory.path().join("config-repair-backups").exists());
-    assert!(
-        !state
-            .trace_log_write_protection_active
-            .load(Ordering::Acquire)
     );
 }
 
@@ -286,7 +236,6 @@ async fn background_apply_writes_subagent_artifacts_without_touching_user_files(
         config: RwLock::new(config.clone()),
         runtime: Mutex::new(Some(runtime)),
         slow_apply_test: TestHooks {
-            trace_home: Some(home.clone()),
             subagents: Some(Arc::new(move |config| {
                 let report = crate::codex_config::reconcile_subagent_apply_test(config, &marker)?;
                 observed.store(report.repaired, Ordering::Release);
@@ -325,49 +274,4 @@ async fn background_apply_writes_subagent_artifacts_without_touching_user_files(
             .any(|path| path.starts_with("codey-state/codex-constraints/runtime/agents")),
         "{changed:?}"
     );
-}
-
-#[tokio::test]
-async fn trace_failure_keeps_saved_target_and_retries_without_rescanning_success() {
-    let directory = tempfile::tempdir().unwrap();
-    let home = directory.path().join("trace-home");
-    std::fs::write(&home, "not a directory").unwrap();
-    let state = Arc::new(AppState {
-        store: ConfigStore::new(directory.path().join("config.json")),
-        config: RwLock::new(CodeyConfig {
-            disable_trace_log_writes: false,
-            ..Default::default()
-        }),
-        slow_apply_test: TestHooks {
-            trace_home: Some(home.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let mut enabled = state.config.read().await.clone();
-    enabled.disable_trace_log_writes = true;
-    save_without_waiting(&state, enabled).await;
-    assert_eq!(settled(&state).await["state"], "failed");
-    assert!(state.store.load().unwrap().disable_trace_log_writes);
-    assert!(
-        !state
-            .trace_log_write_protection_active
-            .load(Ordering::Acquire)
-    );
-    std::fs::remove_file(&home).unwrap();
-    std::fs::create_dir(&home).unwrap();
-    let current = state.config.read().await.clone();
-    save_without_waiting(&state, current).await;
-    assert_eq!(settled(&state).await["state"], "saved");
-    assert_eq!(state.trace_log_guard_state.applied_target(), Some(true));
-    assert!(
-        !state
-            .trace_log_write_protection_active
-            .load(Ordering::Acquire)
-    );
-    std::fs::remove_dir(&home).unwrap();
-    std::fs::write(&home, "not a directory").unwrap();
-    let current = state.config.read().await.clone();
-    save_without_waiting(&state, current).await;
-    assert_eq!(settled(&state).await["state"], "saved");
 }

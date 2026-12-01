@@ -951,12 +951,27 @@ fn canonical_rollout_path(home: &Path, rollout_path: &Path) -> Result<PathBuf> {
 fn stable_rollout_tail_turn_ids(rollout: &str, count: usize) -> Option<Vec<String>> {
     let mut turns = Vec::<(String, bool)>::new();
     for line in rollout.lines() {
-        if let Some(turn_id) = turn_boundary_id(line)
+        let has_escape = line.contains("\\u");
+        let maybe_boundary = has_escape
+            || (line.contains("turn_id")
+                && (line.contains("turn_context") || line.contains("task_started")));
+        let maybe_terminal = has_escape
+            || (line.contains("turn_id")
+                && (line.contains("task_complete") || line.contains("turn_aborted")));
+        if !maybe_boundary && !maybe_terminal {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if maybe_boundary
+            && let Some(turn_id) = turn_boundary_id_from_value(&value)
             && turns.last().is_none_or(|(current, _)| current != &turn_id)
         {
             turns.push((turn_id, false));
         }
-        if let Some(turn_id) = terminal_turn_id(line)
+        if maybe_terminal
+            && let Some(turn_id) = terminal_turn_id_from_value(&value)
             && let Some((current, terminal)) = turns.last_mut()
             && current == &turn_id
         {
@@ -975,8 +990,7 @@ fn stable_rollout_tail_turn_ids(rollout: &str, count: usize) -> Option<Vec<Strin
     })
 }
 
-fn terminal_turn_id(line: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(line).ok()?;
+fn terminal_turn_id_from_value(value: &Value) -> Option<String> {
     if value.get("type").and_then(Value::as_str) != Some("event_msg") {
         return None;
     }
@@ -993,6 +1007,9 @@ fn terminal_turn_id(line: &str) -> Option<String> {
 }
 
 fn is_compacted_summary(line: &str) -> bool {
+    if !line.contains("\\u") && !line.contains("compacted") {
+        return false;
+    }
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return false;
     };
@@ -1011,7 +1028,17 @@ fn is_compacted_summary(line: &str) -> bool {
 }
 
 fn turn_boundary_id(line: &str) -> Option<String> {
+    if !line.contains("\\u")
+        && !(line.contains("turn_id")
+            && (line.contains("turn_context") || line.contains("task_started")))
+    {
+        return None;
+    }
     let value = serde_json::from_str::<Value>(line).ok()?;
+    turn_boundary_id_from_value(&value)
+}
+
+fn turn_boundary_id_from_value(value: &Value) -> Option<String> {
     let payload = value.get("payload")?;
     let record_type = value.get("type").and_then(Value::as_str);
     let is_boundary = record_type == Some("turn_context")

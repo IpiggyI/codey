@@ -204,6 +204,40 @@ impl Outbox {
             .await
     }
 
+    pub(crate) async fn record_baseline_keys(
+        &self,
+        keys: Vec<String>,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        self.run(move |connection, limits| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            let mut retained = transaction
+                .query_row("SELECT COUNT(*) FROM notification_events", [], |row| {
+                    row.get::<_, usize>(0)
+                })
+                .map_err(db_error)?;
+            {
+                let mut statement = transaction
+                    .prepare(
+                        "INSERT OR IGNORE INTO notification_events(event_key, payload, created_at_ms, settled_at_ms)
+                         VALUES (?1, '{}', ?2, ?2)",
+                    )
+                    .map_err(db_error)?;
+                for key in keys {
+                    validate_key(&key, 4_096, "事件标识")?;
+                    retained += statement.execute(params![key, now_ms]).map_err(db_error)?;
+                    if retained > limits.events {
+                        return Err("通知队列已满，未能记录启动前的等待事件".to_string());
+                    }
+                }
+            }
+            transaction.commit().map_err(db_error)
+        })
+        .await
+    }
+
     pub(crate) async fn claim_due(
         &self,
         now_ms: i64,

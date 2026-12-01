@@ -937,6 +937,14 @@ pub(crate) fn apply_catalog_contexts(
     Ok(())
 }
 
+const CONTEXT_WINDOW_FIELDS: [&str; 5] = [
+    "context_window",
+    "max_context_window",
+    "effective_context_window_percent",
+    "auto_compact_token_limit",
+    "codey_context_source",
+];
+
 fn configure_1m_context_window(model: &mut Value, allowed_model_keys: &HashSet<String>) {
     if model.get("codey_source").and_then(Value::as_str) == Some("third_party")
         && model.get("codey_context_source").is_none()
@@ -958,13 +966,6 @@ fn configure_1m_context_window(model: &mut Value, allowed_model_keys: &HashSet<S
     }
     // Preserve the unmodified declaration so cached catalogs can remove an
     // override without inheriting stale window/threshold values.
-    const FIELDS: [&str; 5] = [
-        "context_window",
-        "max_context_window",
-        "effective_context_window_percent",
-        "auto_compact_token_limit",
-        "codey_context_source",
-    ];
     if model.get("codey_context_base").is_none()
         && matches!(
             model.get("codey_context_source").and_then(Value::as_str),
@@ -980,7 +981,7 @@ fn configure_1m_context_window(model: &mut Value, allowed_model_keys: &HashSet<S
         model["auto_compact_token_limit"] = Value::Null;
     }
     if let Some(base) = model.get("codey_context_base").cloned() {
-        for field in FIELDS {
+        for field in CONTEXT_WINDOW_FIELDS {
             if let Some(value) = base.get(field) {
                 model[field] = value.clone();
             } else if let Some(object) = model.as_object_mut() {
@@ -989,7 +990,7 @@ fn configure_1m_context_window(model: &mut Value, allowed_model_keys: &HashSet<S
         }
     } else {
         let mut base = serde_json::Map::new();
-        for field in FIELDS {
+        for field in CONTEXT_WINDOW_FIELDS {
             if let Some(value) = model.get(field) {
                 base.insert(field.to_string(), value.clone());
             }
@@ -1170,26 +1171,29 @@ pub(crate) fn prepare_cached_catalog_for_native_web_search(
         .iter()
         .map(|model| model_id::key(model))
         .collect::<HashSet<_>>();
-    let mut changed = false;
-    for model in &mut models {
-        let previous = model.clone();
-        if model["codey_source"] == "third_party" {
-            clear_compaction_identity(model);
+    let mut apply_gates = || {
+        let mut changed = false;
+        for model in &mut models {
+            let compaction_changed =
+                model["codey_source"] == "third_party" && clear_compaction_identity(model);
+            let search_changed = gate_cached_native_web_search(model, &allowed_model_keys);
+            let had_base = model.get("codey_context_base").is_some();
+            let previous = CONTEXT_WINDOW_FIELDS.map(|field| model.get(field).cloned());
+            configure_1m_context_window(model, &context_1m_model_keys);
+            let context_changed = !had_base
+                || CONTEXT_WINDOW_FIELDS
+                    .into_iter()
+                    .zip(&previous)
+                    .any(|(field, previous)| model.get(field) != previous.as_ref());
+            changed |= compaction_changed || search_changed || context_changed;
         }
-        gate_cached_native_web_search(model, &allowed_model_keys);
-        configure_1m_context_window(model, &context_1m_model_keys);
-        changed |= *model != previous;
-    }
-    if !changed {
+        changed
+    };
+    if !apply_gates() {
         return Ok(true);
     }
 
-    let mut safely_gated_models = models.clone();
-    for model in &mut safely_gated_models {
-        gate_cached_native_web_search(model, &allowed_model_keys);
-        configure_1m_context_window(model, &context_1m_model_keys);
-    }
-    if safely_gated_models != models {
+    if apply_gates() {
         bail!("复用的 Codey 模型目录仍包含与当前线路不匹配的原生网页搜索能力");
     }
     catalog["models"] = Value::Array(models);
@@ -1297,7 +1301,7 @@ fn read_official_entries_uncached(
     complete_candidate_from_fallbacks: bool,
     installed: Option<&installed_catalog::InstalledCatalog>,
 ) -> Result<OfficialCatalogEntries> {
-    let mut catalogs = Vec::new();
+    let mut file_catalogs = Vec::new();
     let mut native_models = None;
     let mut native_client_version = None;
     let mut bundled_fast_model_slugs = HashSet::new();
@@ -1327,9 +1331,10 @@ fn read_official_entries_uncached(
                 .and_then(Value::as_str)
                 .map(str::to_string);
         } else if !models.is_empty() {
-            catalogs.push(models);
+            file_catalogs.push(models);
         }
     }
+    let mut catalogs = file_catalogs.iter().map(Vec::as_slice).collect::<Vec<_>>();
     // 本机 Codex 的内置目录比随附目录新，排在前面补全模板与 Fast 声明。
     if let Some(installed) = installed {
         bundled_official_order = crate::model_order::official_order(&installed.models);
@@ -1339,22 +1344,22 @@ fn read_official_entries_uncached(
                 .flatten()
                 .map(model_id::key)
         }));
-        catalogs.push(installed.models.clone());
+        catalogs.push(&installed.models);
     }
-    if let Some(value) = codey_runtime_core::model_suffix::bundled_model_catalog() {
-        let models = official_models_from_value(&value);
+    let bundled_models = codey_runtime_core::model_suffix::bundled_model_catalog()
+        .map(|value| official_models_from_value(&value))
+        .unwrap_or_default();
+    if !bundled_models.is_empty() {
         if bundled_official_order.is_empty() {
-            bundled_official_order = crate::model_order::official_order(&models);
+            bundled_official_order = crate::model_order::official_order(&bundled_models);
         }
-        if !models.is_empty() {
-            bundled_fast_model_slugs.extend(models.iter().filter_map(|model| {
-                declares_fast_speed_support(model)
-                    .then(|| model.get("slug").and_then(Value::as_str))
-                    .flatten()
-                    .map(model_id::key)
-            }));
-            catalogs.push(models);
-        }
+        bundled_fast_model_slugs.extend(bundled_models.iter().filter_map(|model| {
+            declares_fast_speed_support(model)
+                .then(|| model.get("slug").and_then(Value::as_str))
+                .flatten()
+                .map(model_id::key)
+        }));
+        catalogs.push(&bundled_models);
     }
 
     if let Some(native_models) = native_models {
@@ -1441,7 +1446,7 @@ fn read_official_entries_uncached(
 }
 
 fn fallback_official_templates(
-    catalogs: &[Vec<Value>],
+    catalogs: &[&[Value]],
     bundled_fast_model_slugs: &HashSet<String>,
 ) -> Result<Vec<Value>> {
     let mut templates = Vec::new();
@@ -2090,10 +2095,10 @@ fn synthetic_model(
     model
 }
 
-fn clear_compaction_identity(model: &mut Value) {
-    if let Some(object) = model.as_object_mut() {
-        object.remove("comp_hash");
-    }
+fn clear_compaction_identity(model: &mut Value) -> bool {
+    model
+        .as_object_mut()
+        .is_some_and(|object| object.remove("comp_hash").is_some())
 }
 
 fn gate_synthetic_native_web_search(model: &mut Value, allowed_model_keys: &HashSet<String>) {
@@ -2103,7 +2108,7 @@ fn gate_synthetic_native_web_search(model: &mut Value, allowed_model_keys: &Hash
     gate_cached_native_web_search(model, allowed_model_keys);
 }
 
-fn gate_cached_native_web_search(model: &mut Value, allowed_model_keys: &HashSet<String>) {
+fn gate_cached_native_web_search(model: &mut Value, allowed_model_keys: &HashSet<String>) -> bool {
     let allowed = model
         .get("slug")
         .and_then(Value::as_str)
@@ -2115,12 +2120,13 @@ fn gate_cached_native_web_search(model: &mut Value, allowed_model_keys: &HashSet
             .and_then(Value::as_str)
             .is_some_and(|tool_type| !tool_type.trim().is_empty());
     if allowed && source_declares_search {
-        return;
+        return false;
     }
-    if let Some(object) = model.as_object_mut() {
-        object.remove("supports_search_tool");
-        object.remove("web_search_tool_type");
-    }
+    model.as_object_mut().is_some_and(|object| {
+        let support = object.remove("supports_search_tool");
+        let tool_type = object.remove("web_search_tool_type");
+        support.is_some() || tool_type.is_some()
+    })
 }
 
 fn read_runtime_catalog_models(catalog_dir: &Path) -> Result<Vec<Value>> {
@@ -2949,12 +2955,12 @@ mod tests {
 
     #[test]
     fn catalog_audit_partial_templates_follow_fixed_model_order() {
-        let catalogs = vec![vec![
+        let catalogs: &[&[Value]] = &[&[
             json!({"slug": "gpt-5.6-luna"}),
             json!({"slug": "gpt-5.5"}),
             json!({"slug": "gpt-6.1-sol"}),
         ]];
-        let templates = fallback_official_templates(&catalogs, &HashSet::new()).unwrap();
+        let templates = fallback_official_templates(catalogs, &HashSet::new()).unwrap();
 
         assert_eq!(templates.len(), 2);
         assert_eq!(templates[0]["slug"], "gpt-6.1-sol");
@@ -2965,8 +2971,8 @@ mod tests {
 
     #[test]
     fn catalog_audit_fallback_fails_without_any_fixed_template() {
-        let catalogs = vec![vec![json!({"slug": "gpt-5.5"})]];
-        let error = fallback_official_templates(&catalogs, &HashSet::new()).unwrap_err();
+        let catalogs: &[&[Value]] = &[&[json!({"slug": "gpt-5.5"})]];
+        let error = fallback_official_templates(catalogs, &HashSet::new()).unwrap_err();
 
         assert_eq!(error.to_string(), "Codex 模型模板缺少全部固定官方模型");
     }
@@ -2981,9 +2987,9 @@ mod tests {
             ],
             "additional_speed_tiers": ["fast", "ultrafast"]
         });
-        let catalogs = vec![vec![model.clone()]];
+        let catalogs = &[std::slice::from_ref(&model)];
         for fast_slugs in [HashSet::new(), HashSet::from(["gpt-6.1-sol".into()])] {
-            let templates = fallback_official_templates(&catalogs, &fast_slugs).unwrap();
+            let templates = fallback_official_templates(catalogs, &fast_slugs).unwrap();
 
             assert_eq!(templates[0]["service_tiers"], model["service_tiers"]);
             assert_eq!(

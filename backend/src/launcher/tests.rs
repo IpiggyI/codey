@@ -1,5 +1,6 @@
 use super::*;
 use crate::codey_router_session_migrate::ROUTER_PROVIDER_ID;
+use crate::config::ProviderProfile;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -218,37 +219,16 @@ fn subagent_runtime_models_keep_bare_ids() {
 }
 
 #[tokio::test]
-async fn initial_storage_guards_wait_for_crashpad_after_trace_failure() {
-    let trace = tokio::spawn(async { anyhow::bail!("trace guard failed") });
-    let (release, released) = oneshot::channel();
-    let crashpad = tokio::spawn(async move {
-        released.await.unwrap();
-        crashpad_pending_guard::CrashpadGuardRun {
-            cleanup: Default::default(),
-            snapshot: crashpad_pending_guard::CrashpadPendingStatsSnapshot {
-                files_found: 7,
-                ..crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(true)
-            },
-        }
-    });
-    let trace_active = AtomicBool::new(false);
-    let stats = CrashpadPendingStatsHandle::idle(true);
-    let wait = await_initial_storage_guards(trace, true, &trace_active, crashpad, true, &stats);
-    tokio::pin!(wait);
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut wait)
-            .await
-            .is_err()
-    );
-    release.send(()).unwrap();
-    assert_eq!(wait.await.unwrap_err().to_string(), "trace guard failed");
-    assert_eq!(serde_json::to_value(&stats).unwrap()["filesFound"], 7);
-}
-
-#[tokio::test]
-async fn startup_storage_waits_for_guards_when_app_resolution_fails() {
+async fn startup_storage_uninstalls_trigger_even_if_the_app_cannot_be_resolved() {
     let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("logs_1.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE logs (level TEXT);
+         CREATE TRIGGER block_log_inserts BEFORE INSERT ON logs
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
     let config = CodeyConfig {
         codex_app_path: home
             .path()
@@ -257,41 +237,18 @@ async fn startup_storage_waits_for_guards_when_app_resolution_fails() {
             .to_string(),
         ..CodeyConfig::default()
     };
-    let trace = tokio::spawn(async { anyhow::bail!("secondary trace failure") });
-    let (release, released) = oneshot::channel();
-    let crashpad = tokio::spawn(async move {
-        released.await.unwrap();
-        crashpad_pending_guard::CrashpadGuardRun {
-            cleanup: Default::default(),
-            snapshot: crashpad_pending_guard::CrashpadPendingStatsSnapshot {
-                files_found: 9,
-                ..crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(true)
-            },
-        }
-    });
-    let trace_active = AtomicBool::new(false);
-    let stats = CrashpadPendingStatsHandle::idle(true);
     let mut timings = StartupStageTimings::default();
-    let preparation = prepare_startup_storage(
-        home.path(),
-        &config,
-        None,
-        InitialStorageGuards { trace, crashpad },
-        &trace_active,
-        &stats,
-        &mut timings,
-    );
-    tokio::pin!(preparation);
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut preparation)
-            .await
-            .is_err()
-    );
-    release.send(()).unwrap();
-    let error = preparation.await.err().expect("invalid app path must fail");
+    let error = prepare_startup_storage(home.path(), &config, &mut timings)
+        .await
+        .err()
+        .expect("invalid application path must fail");
+
     assert_eq!(error.to_string(), CODEX_APP_PATH_INVALID_ERROR);
-    assert_eq!(serde_json::to_value(&stats).unwrap()["filesFound"], 9);
+    assert_eq!(
+        db.execute("INSERT INTO logs VALUES ('TRACE')", []).unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -690,9 +647,6 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         watchdog_task: Mutex::new(Some(watchdog_task)),
         exit_watchdog_shutdown: Mutex::new(Some(exit_shutdown)),
         exit_watchdog_task: Mutex::new(Some(exit_task)),
-        crashpad_guard_enabled: Arc::new(AtomicBool::new(false)),
-        crashpad_guard_shutdown: Mutex::new(None),
-        crashpad_guard_task: Mutex::new(None),
     };
     let restore = || async { std::fs::write(&config_path, "restored config").map_err(Into::into) };
     let failure = runtime
