@@ -231,16 +231,67 @@ export interface SelectProps {
   popoverClassName?: string;
   prefix?: React.ReactNode;
   renderOptionItem?: (option: SelectOption & { selected?: boolean }) => React.ReactNode;
-  searchPlaceholder?: string;
   value?: string | number;
 }
 function optionText(option: SelectOption) {
   return typeof option.label === "string" || typeof option.label === "number" ? String(option.label) : String(option.value);
 }
-export function Select({
-  optionList = [], onChange, filter = false, popoverClassName, renderOptionItem, prefix, value, disabled, className, placeholder, searchPlaceholder = "搜索…", id, ...labels
-}: SelectProps) {
+// 筛选逻辑（useFilter 与 Intl.Collator）只在可筛选的选择器里创建。
+function FilterableSelect({
+  className,
+  disabled,
+  id,
+  labels,
+  list,
+  onSelectionChange,
+  placeholder,
+  popoverClassName,
+  prefix,
+  selectedKey,
+}: {
+  className?: string;
+  disabled?: boolean;
+  id?: string;
+  labels: Pick<SelectProps, "aria-label" | "aria-labelledby">;
+  list: React.ReactNode;
+  onSelectionChange: (key: Key | null) => void;
+  placeholder?: string;
+  popoverClassName?: string;
+  prefix?: React.ReactNode;
+  selectedKey: Key | null;
+}) {
   const { contains } = useFilter({ sensitivity: "base" });
+  return (
+    <ComboBox
+      {...labels}
+      fullWidth
+      className={cn("min-w-0", className)}
+      defaultFilter={(textValue, inputValue) => contains(textValue, inputValue.trim())}
+      isDisabled={disabled}
+      selectedKey={selectedKey}
+      onSelectionChange={onSelectionChange}
+      menuTrigger="focus"
+    >
+      <ComboBox.InputGroup>
+        {prefix ? <InputGroup.Prefix className="px-2">{prefix}</InputGroup.Prefix> : null}
+        <HeroInput
+          id={id}
+          placeholder={placeholder}
+          autoComplete="off"
+          spellCheck={false}
+          className="min-h-8 md:min-h-8"
+        />
+        <ComboBox.Trigger />
+      </ComboBox.InputGroup>
+      <ComboBox.Popover className={cn("w-(--trigger-width) min-w-44", popoverClassName)}>
+        {list}
+      </ComboBox.Popover>
+    </ComboBox>
+  );
+}
+export function Select({
+  optionList = [], onChange, filter = false, popoverClassName, renderOptionItem, prefix, value, disabled, className, placeholder, id, ...labels
+}: SelectProps) {
   const selectedKey: Key | null = value != null && value !== "" ? String(value) : null;
   const handleSelectionChange = (key: Key | null) => {
     if (key == null) {
@@ -269,31 +320,18 @@ export function Select({
   );
   if (filter) {
     return (
-      <ComboBox
-        {...labels}
-        fullWidth
-        className={cn("min-w-0", className)}
-        defaultFilter={(textValue, inputValue) => contains(textValue, inputValue.trim())}
-        isDisabled={disabled}
-        selectedKey={selectedKey}
+      <FilterableSelect
+        className={className}
+        disabled={disabled}
+        id={id}
+        labels={labels}
+        list={list}
         onSelectionChange={handleSelectionChange}
-        menuTrigger="focus"
-      >
-        <ComboBox.InputGroup>
-          {prefix ? <InputGroup.Prefix className="px-2">{prefix}</InputGroup.Prefix> : null}
-          <HeroInput
-            id={id}
-            placeholder={placeholder}
-            autoComplete="off"
-            spellCheck={false}
-            className="min-h-8 md:min-h-8"
-          />
-          <ComboBox.Trigger />
-        </ComboBox.InputGroup>
-        <ComboBox.Popover className={cn("w-(--trigger-width) min-w-44", popoverClassName)}>
-          {list}
-        </ComboBox.Popover>
-      </ComboBox>
+        placeholder={placeholder}
+        popoverClassName={popoverClassName}
+        prefix={prefix}
+        selectedKey={selectedKey}
+      />
     );
   }
   return (
@@ -403,8 +441,12 @@ export function DialogContent({ children, className, container, onEscapeKeyDown,
   useToastContainer(toastHostEl, dialog?.open ?? false);
   const id = React.useId();
   const getContainer = React.useCallback(() => container ?? null, [container]);
+  // 标签上下文保持引用稳定，避免对话框每次重渲染都让标题与描述一起重渲染。
+  const labels = React.useMemo(
+    () => ({ titleId: `codey-dialog-title-${id}`, descriptionId: `codey-dialog-description-${id}` }),
+    [id],
+  );
   if (!dialog) throw new Error("DialogContent must be rendered inside Dialog");
-  const labels = { titleId: `codey-dialog-title-${id}`, descriptionId: `codey-dialog-description-${id}` };
   // Esc 与遮罩点击都经由 onOpenChange(false) 到达；调用方可通过 preventDefault 在忙碌时阻止关闭。
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) return;

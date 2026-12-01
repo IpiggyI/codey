@@ -4,12 +4,13 @@ use anyhow::{Context, Result, bail};
 pub(super) const PATCH_ANCHORS_START: &str = "/*codey-renderer-patch-anchors*/";
 pub(super) const PATCH_ANCHORS_END: &str = "/*end-codey-renderer-patch-anchors*/";
 /// 仅在开启宠物精简时才生效的前置字面量；精简关闭时不加入扫描与预筛。
-pub(super) const PET_ONLY_PATCH_ANCHORS: [&str; 5] = [
+pub(super) const PET_ONLY_PATCH_ANCHORS: [&str; 6] = [
     "codex-avatar",
     "codex-pet-assets",
     "avatar-mascot-button",
     "use-avatar-options",
     "shouldPrewarmAvatarOverlay:",
+    "\"custom-avatars\"",
 ];
 
 /// 读取页面补丁登记的前置字面量表。表随二进制内置，由单元测试保证可解析。

@@ -1,7 +1,7 @@
 import { memo, useState } from "react";
 import {
   IconBell,
-  IconPencil,
+  IconEdit,
   IconPlus,
   IconTrash,
 } from "@tabler/icons-react";
@@ -90,7 +90,7 @@ function NotificationChannelsCardComponent({
           </div>
           <div className="notification-add-actions">
             <Button
-              variant="secondary"
+              variant="default"
               size="xs"
               disabled={isBusy || channelLimitReached}
               title={
@@ -100,8 +100,8 @@ function NotificationChannelsCardComponent({
               }
               onPress={openAddDialog}
             >
-              <IconPlus aria-hidden="true" />
-              添加渠道
+              <IconPlus size={13} strokeWidth={2.2} aria-hidden="true" />
+              <span>添加渠道</span>
             </Button>
           </div>
         </div>
@@ -139,27 +139,34 @@ function NotificationChannelsCardComponent({
                         </div>
                       </div>
                       <div className="notification-channel-controls">
-                        <Badge variant={status.variant}>{status.label}</Badge>
-                        <Button
-                          className="notification-edit-button"
-                          variant="outline"
-                          size="xs"
-                          disabled={isBusy}
-                          onPress={() => openEditDialog(channel.id)}
-                        >
-                          <IconPencil aria-hidden="true" />
-                          编辑
-                        </Button>
-                        <Button
-                          className="notification-remove-button"
-                          variant="ghost"
-                          size="icon-sm"
-                          disabled={isBusy}
-                          onPress={() => onRequestRemoveChannel(channel)}
-                          aria-label={`删除${definition.addLabel}通知渠道`}
-                        >
-                          <IconTrash size={15} aria-hidden="true" />
-                        </Button>
+                        <Badge className="operations-running-badge" variant={status.variant}>
+                          <span className="operations-status-dot" aria-hidden="true" />
+                          {status.label}
+                        </Badge>
+                        <div className="notification-item-actions">
+                          <Button
+                            variant="link"
+                            color="primary"
+                            size="icon-sm"
+                            disabled={isBusy}
+                            onPress={() => openEditDialog(channel.id)}
+                            aria-label={`编辑${definition.title}通知渠道`}
+                            title={`编辑${definition.title}`}
+                          >
+                            <IconEdit size={14} aria-hidden="true" />
+                          </Button>
+                          <Button
+                            variant="link"
+                            color="danger"
+                            size="icon-sm"
+                            disabled={isBusy}
+                            onPress={() => onRequestRemoveChannel(channel)}
+                            aria-label={`删除${definition.addLabel}通知渠道`}
+                            title={`删除${definition.title}`}
+                          >
+                            <IconTrash size={14} aria-hidden="true" />
+                          </Button>
+                        </div>
                       </div>
                     </div>
                   </div>

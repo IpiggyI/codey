@@ -990,39 +990,21 @@ fn extract_optimized_text(
 }
 
 async fn read_bounded_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     max_bytes: usize,
     label: &str,
     api_key: &str,
 ) -> Result<Vec<u8>, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_bytes as u64)
-    {
-        return Err(format!("{label}过大，已停止读取"));
-    }
-
-    let initial_capacity = response
-        .content_length()
-        .and_then(|length| usize::try_from(length).ok())
-        .unwrap_or_default()
-        .min(max_bytes);
-    let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response
-        .chunk()
+    crate::http_response::read_bounded_body(response, max_bytes, label)
         .await
-        .map_err(|error| sanitize_error(&format!("读取{label}失败：{error}"), api_key))?
-    {
-        let next_length = body
-            .len()
-            .checked_add(chunk.len())
-            .ok_or_else(|| format!("{label}过大，已停止读取"))?;
-        if next_length > max_bytes {
-            return Err(format!("{label}过大，已停止读取"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        .map_err(|error| {
+            let message = format!("{error:#}");
+            if message.contains("超过安全上限") {
+                format!("{label}过大，已停止读取")
+            } else {
+                sanitize_error(&message, api_key)
+            }
+        })
 }
 
 async fn response_body_preview(

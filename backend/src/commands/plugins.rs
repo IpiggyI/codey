@@ -8,14 +8,16 @@ use crate::plugin_marketplace;
 
 pub(super) async fn plugin_marketplace_status() -> Result<Value, String> {
     let home = codex_home();
-    let marketplace_home = home;
     let result = tokio::task::spawn_blocking(move || {
-        plugin_marketplace::marketplaces_status(marketplace_home)
+        let mut status =
+            plugin_marketplace::marketplaces_status(home, &plugin_marketplace::data_root());
+        decorate_plugin_marketplace_status(home, &mut status);
+        status
     })
     .await
     .map_err(|error| format!("插件市场状态任务异常退出：{error}"));
-    let mut status = match result {
-        Ok(status) => status,
+    match result {
+        Ok(status) => Ok(status),
         Err(error) => {
             error_log::record_failure(
                 "patch_status_failed",
@@ -25,24 +27,37 @@ pub(super) async fn plugin_marketplace_status() -> Result<Value, String> {
                     "codexHome": home,
                 }),
             );
-            return Err(error);
+            Err(error)
         }
-    };
-    decorate_plugin_marketplace_status(home, &mut status);
-    Ok(status)
+    }
 }
 
 pub(super) async fn repair_plugin_marketplace() -> Result<Value, String> {
     let home = codex_home();
-    let marketplace_home = home;
     let result = tokio::task::spawn_blocking(move || {
-        plugin_marketplace::ensure_marketplaces(marketplace_home)
+        let data_root = plugin_marketplace::data_root();
+        let repair = plugin_marketplace::ensure_marketplaces(home, &data_root)?;
+        let mut status = plugin_marketplace::marketplaces_status(home, &data_root);
+        if let Some(object) = status.as_object_mut() {
+            for key in [
+                "initializedRemote",
+                "configuredRemote",
+                "configChanged",
+                "retiredLegacyComputerUse",
+            ] {
+                if let Some(value) = repair.get(key) {
+                    object.insert(key.into(), value.clone());
+                }
+            }
+        }
+        decorate_plugin_marketplace_status(home, &mut status);
+        Ok::<_, anyhow::Error>(status)
     })
     .await
     .map_err(|error| format!("插件市场修复任务异常退出：{error}"))
     .and_then(|result| result.map_err(|error| error.to_string()));
-    let repair = match result {
-        Ok(repair) => repair,
+    match result {
+        Ok(status) => Ok(status),
         Err(error) => {
             error_log::record_failure(
                 "patch_failed",
@@ -52,41 +67,9 @@ pub(super) async fn repair_plugin_marketplace() -> Result<Value, String> {
                     "codexHome": home,
                 }),
             );
-            return Err(error);
-        }
-    };
-    let mut status = plugin_marketplace::marketplaces_status(home);
-    if let Some(object) = status.as_object_mut() {
-        for key in ["initializedRemote", "configuredRemote", "configChanged"] {
-            if let Some(value) = repair.get(key) {
-                object.insert(key.into(), value.clone());
-            }
+            Err(error)
         }
     }
-    decorate_plugin_marketplace_status(home, &mut status);
-    Ok(status)
-}
-
-pub(super) async fn prepare_computer_use() -> Result<Value, String> {
-    let home = codex_home();
-    let result = tokio::task::spawn_blocking(move || {
-        crate::computer_use::prepare(home, &crate::computer_use::data_root())?;
-        let mut status = plugin_marketplace::marketplaces_status(home);
-        decorate_plugin_marketplace_status(home, &mut status);
-        Ok::<_, anyhow::Error>(status)
-    })
-    .await
-    .map_err(|error| format!("桌面插件准备任务异常退出：{error}"))
-    .and_then(|result| result.map_err(|error| format!("准备桌面插件失败：{error:#}")));
-    if let Err(error) = &result {
-        error_log::record_failure(
-            "patch_failed",
-            "prepare_computer_use",
-            error.clone(),
-            json!({"codexHome": home}),
-        );
-    }
-    result
 }
 
 fn decorate_plugin_marketplace_status(home: &Path, status: &mut Value) {

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -442,14 +443,24 @@ fn load_uncached(state_root: &Path) -> LoadedRuleSet {
 }
 
 fn load_file(path: &Path) -> Result<Option<(RuleSet, Vec<u8>)>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    const MAX_RULE_FILE_BYTES: u64 = 256 * 1024;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("读取子代理规则失败：{}", path.display()));
         }
     };
-    anyhow::ensure!(bytes.len() <= 256 * 1024, "子代理规则文件超过 256 KiB");
+    let length = file.metadata().map_or(0, |metadata| metadata.len());
+    anyhow::ensure!(length <= MAX_RULE_FILE_BYTES, "子代理规则文件超过 256 KiB");
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_RULE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("读取子代理规则失败：{}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_RULE_FILE_BYTES,
+        "子代理规则文件超过 256 KiB"
+    );
     let rules: RuleSet = serde_json::from_slice(&bytes)
         .with_context(|| format!("解析子代理规则失败：{}", path.display()))?;
     rules.validate()?;
@@ -458,12 +469,14 @@ fn load_file(path: &Path) -> Result<Option<(RuleSet, Vec<u8>)>> {
 }
 
 fn persist_last_good(state_root: &Path, bytes: &[u8]) -> Result<()> {
-    fs::create_dir_all(state_root)
-        .with_context(|| format!("创建子代理规则目录失败：{}", state_root.display()))?;
     let path = state_root.join(LAST_GOOD_RULE_FILE);
-    if fs::read(&path).ok().as_deref() == Some(bytes) {
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+        && fs::read(&path).ok().as_deref() == Some(bytes)
+    {
         return Ok(());
     }
+    fs::create_dir_all(state_root)
+        .with_context(|| format!("创建子代理规则目录失败：{}", state_root.display()))?;
     crate::fs_util::atomic_write(&path, bytes)
         .with_context(|| format!("写入 last-known-good 子代理规则失败：{}", path.display()))
 }

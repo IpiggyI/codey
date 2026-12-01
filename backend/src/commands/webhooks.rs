@@ -13,6 +13,7 @@ mod delivery;
 use super::AppState;
 use crate::codex_config::codex_home;
 use crate::config::{CodeyConfig, ConfigStore};
+use crate::error_log;
 use crate::notifications::{
     NotificationChannelConfig, NotificationChannelKind, NotificationDispatcher, NotificationEvent,
 };
@@ -481,12 +482,38 @@ async fn baseline_waiting_notifications(
         return;
     }
 
+    let stored = match delivery::outbox(state).await {
+        Ok(outbox) => {
+            outbox
+                .record_baseline_keys(baseline.iter().cloned().collect(), delivery::now_ms())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match stored {
+        Ok(()) => return,
+        Err(error) => {
+            error_log::record_failure_async(
+                "notification_outbox_failed",
+                "record_waiting_notification_baseline",
+                error,
+                json!({}),
+            )
+            .await;
+        }
+    }
     let changed = {
         let mut persisted = state.persisted_waiting_notifications.lock().await;
-        persisted.extend(baseline.iter().cloned())
+        persisted.extend(baseline)
     };
-    if changed {
-        let _ = persist_waiting_ledger(state).await;
+    if changed && let Err(error) = persist_waiting_ledger(state).await {
+        error_log::record_failure_async(
+            "notification_outbox_failed",
+            "persist_waiting_notification_baseline",
+            error,
+            json!({}),
+        )
+        .await;
     }
 }
 pub(super) fn webhook_watcher_should_run(config: &CodeyConfig) -> bool {
@@ -2214,17 +2241,20 @@ mod tests {
 
         baseline_waiting_notifications(&state, std::slice::from_ref(&before_start)).await;
 
-        let baseline = state.persisted_waiting_notifications.lock().await;
-        assert!(baseline.contains(&waiting_notification_key(
+        let outbox = delivery::outbox(&state).await.unwrap();
+        let old_key = waiting_notification_key(
             &before_start.session_id,
             &before_start.turn_id,
             &before_start.waiting_id,
-        )));
-        assert!(!baseline.contains(&waiting_notification_key(
+        );
+        assert!(outbox.has_event(old_key).await.unwrap());
+        let new_key = waiting_notification_key(
             &during_start.session_id,
             &during_start.turn_id,
             &during_start.waiting_id,
-        )));
+        );
+        assert!(!outbox.has_event(new_key).await.unwrap());
+        assert!(!waiting_notification_ledger_path(&state.store).exists());
     }
 
     #[tokio::test]

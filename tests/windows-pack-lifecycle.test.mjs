@@ -27,11 +27,12 @@ test("Windows pack source contract: every outcome reaches workspace cleanup befo
   assert.match(packSource, /Guid\]::NewGuid\(\)/);
 });
 
-test("Windows pack source contract: optional tests keep their selection and use a scoped small profile", () => {
-  assert.match(packSource, /test -p codey computer_use::tests --locked/);
-  assert.match(packSource, /CARGO_PROFILE_TEST_DEBUG\s*=\s*'0'/);
-  assert.match(packSource, /CARGO_PROFILE_TEST_INCREMENTAL\s*=\s*'false'/);
-  assert.match(packSource, /finally\s*\{\s*\$env:CARGO_PROFILE_TEST_DEBUG\s*=\s*\$testDebug\s*\$env:CARGO_PROFILE_TEST_INCREMENTAL\s*=\s*\$testIncremental/);
+test("Windows pack source contract: the release build uses a scoped profile and delivery never overwrites", () => {
+  assert.match(packSource, /cargo\.exe'\) build --release --manifest-path/);
+  assert.match(packSource, /CARGO_PROFILE_RELEASE_LTO\s*=\s*'thin'/);
+  assert.match(packSource, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS\s*=\s*'16'/);
+  assert.match(packSource, /CARGO_TARGET_DIR\s*=\s*\$targetDir/);
+  assert.doesNotMatch(packSource, /cargo\.exe'\) test|CARGO_PROFILE_TEST|RunComputerUseTests|ComputerUseGo|vendor\\ComputerUse|\bgo\.exe/);
   assert.match(packSource, /\[IO\.File\]::Copy\(\$packed, \$OutputPath, \$false\)/);
 });
 
@@ -76,21 +77,18 @@ function mockPackSource() {
     ["Assert-WindowsRustc", "return 'fixture rustc'"],
     ["Import-VcVars64", "return 'fixture vcvars'"],
     ["Resolve-Makensis", "return 'Invoke-FixtureMakensis'"],
-    ["Get-WindowsExePath", "param([string]$Name)\n    if ($Name -eq 'go.exe') { return (Join-Path $WindowsCargoBin 'go.exe') }\n    return 'fixture-link.exe'"],
+    ["Get-WindowsExePath", "param([string]$Name)\n    return 'fixture-link.exe'"],
   ]);
   for (const [name, body] of mocks) {
     const definition = new RegExp(`function ${name} \\{[\\s\\S]*?\\n\\}`);
     assert.match(source, definition);
     source = source.replace(definition, `function ${name} {\n    ${body}\n}`);
   }
-  assert.ok(source.includes("$goVersion = & $go version"));
-  source = source.replace("$goVersion = & $go version", "$goVersion = 'fixture go'; $global:LASTEXITCODE = 0");
   assert.ok(source.includes("& (Join-Path $WindowsCargoBin 'cargo.exe')"));
   source = source.replaceAll("& (Join-Path $WindowsCargoBin 'cargo.exe')", "Invoke-FixtureCargo");
   source = source.replaceAll("1MB", "1");
   const stubs = `
 function Invoke-FixtureCargo {
-    Add-Content -LiteralPath (Join-Path $env:TEMP 'cargo-trace.txt') -Value ($args[0] + '|' + $env:CARGO_PROFILE_TEST_DEBUG + '|' + $env:CARGO_PROFILE_TEST_INCREMENTAL)
     if ($env:CODEY_PACK_FIXTURE_MODE -in @('cleanup-failure', 'cleanup-delivery-failure')) {
         $outside = Join-Path $env:TEMP 'outside'
         New-Item -ItemType Directory -Force -Path $outside | Out-Null
@@ -121,24 +119,22 @@ function Invoke-FixtureMakensis {
   return source.replace("\ntry {\n", `${stubs}\ntry {\n`);
 }
 
-function runPack(state, mode = "success", runTests = false, options = {}) {
+function runPack(state, mode = "success", options = {}) {
   for (const name of [
     "Cargo.toml", "Cargo.lock", "pnpm-lock.yaml", "pnpm-workspace.yaml",
     "vite.overlay.config.ts", "tsconfig.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
   ]) writeFileSync(join(state.repository, name), "fixture");
   writeFileSync(join(state.repository, "package.json"), '{"version":"1.2.3"}');
-  for (const name of [".cargo", "backend", "vendor/CodeyRuntime", "vendor/ComputerUse", "src", "dist-overlay", "licenses"]) {
+  for (const name of [".cargo", "backend", "vendor/CodeyRuntime", "src", "dist-overlay", "licenses"]) {
     mkdirSync(join(state.repository, name), { recursive: true });
   }
   if (mode !== "source-copy-failure") mkdirSync(join(state.repository, "public"), { recursive: true });
   writeFileSync(join(state.repository, "dist-overlay", "codey-overlay.js"), "fixture");
   mkdirSync(join(state.profile, ".cargo", "bin"), { recursive: true });
-  writeFileSync(join(state.profile, ".cargo", "bin", "go.exe"), "fixture");
   const script = join(state.repository, "scripts", "build-windows.ps1");
   writeFileSync(script, mockPackSource());
   const result = spawnSync(powershell, [
     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
-    ...(runTests ? ["-RunComputerUseTests"] : []),
   ], {
     cwd: options.cwd || state.repository,
     encoding: "utf8",
@@ -146,7 +142,6 @@ function runPack(state, mode = "success", runTests = false, options = {}) {
     env: {
       ...process.env, TEMP: state.temporary, USERPROFILE: state.profile,
       CODEY_PACK_FIXTURE_MODE: mode, CODEY_WINDOWS_PACKAGE_VERSION: "",
-      CARGO_PROFILE_TEST_DEBUG: "2", CARGO_PROFILE_TEST_INCREMENTAL: "true",
     },
   });
   assert.ifError(result.error);
@@ -172,7 +167,7 @@ test("Windows pack cleans a successful workspace after delivering the installer"
 for (const [mode, status] of [["success", 0], ["compile-failure", 1]]) {
   test(`Windows pack cleans the workspace when ${mode} starts from a real UNC directory`, uncOnly, (t) => {
     const state = fixture(t);
-    const result = runPack(state, mode, false, { cwd: uncCwd });
+    const result = runPack(state, mode, { cwd: uncCwd });
     assert.equal(result.status, status, result.stdout + result.stderr);
     if (status === 0) assert.match(result.stdout, /NSIS_OK:/);
     else assert.match(result.stdout, /NSIS_FAIL: cargo build --release failed: 42/);
@@ -210,16 +205,6 @@ test("Windows pack leaves a concurrent workspace intact", windowsOnly, (t) => {
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(readFileSync(join(sibling, "marker"), "utf8"), "other build");
   assert.deepEqual(readdirSync(state.root).sort(), [siblingName, "last-build.log"].sort());
-});
-
-test("Windows pack restores the optional test profile before the release build", windowsOnly, (t) => {
-  const state = fixture(t);
-  const result = runPack(state, "success", true);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.deepEqual(readFileSync(join(state.temporary, "cargo-trace.txt"), "utf8").trim().split(/\r?\n/), [
-    "test|0|false", "build|2|true",
-  ]);
-  assertOnlySummary(state);
 });
 
 test("Windows pack reports cleanup rejection without hiding the original compilation failure", windowsOnly, (t) => {

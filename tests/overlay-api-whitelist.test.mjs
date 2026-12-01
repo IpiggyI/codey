@@ -24,6 +24,13 @@ test("overlay API paths reject commands outside the backend whitelist", () => {
     "query_official_account_usage",
     "store_official_account_usage",
   ]) assert.equal(api.isCodeyApiCommand(command), true, command);
+  // Trace 日志与 Crashpad 诊断、桌面操作插件准备已随后端命令一起删除。
+  for (const command of [
+    "clear_diagnostic_storage",
+    "refresh_diagnostic_storage_stats",
+    "refresh_trace_log_stats",
+    "prepare_computer_use",
+  ]) assert.equal(api.isCodeyApiCommand(command), false, command);
   assert.equal(api.isCodeyApiCommand("../session/delete"), false);
   assert.throws(
     () => api.codeyApiPath("../session/delete"),

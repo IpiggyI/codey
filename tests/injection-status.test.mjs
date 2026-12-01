@@ -90,8 +90,6 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
       subagentOptimizationActive: true,
       notificationChannelsActive: true,
       activeNotificationChannelCount: 2,
-      traceLogWriteProtectionActive: true,
-      crashpadDiskProtectionActive: true,
     },
     {
       userConfigured: true,
@@ -120,15 +118,9 @@ test("runtime feature presentation exposes only confirmed user-facing behavior",
         icon: "notifications",
         sourceLabel: "Codey",
       },
-      {
-        id: "disk-write-protection",
-        icon: "database",
-        sourceLabel: "Codey",
-      },
     ],
   );
   assert.equal(features[0].detail, "Codex 已配置 FastCtx（fastctx-local）");
-  assert.equal(features.at(-1).detail, "Codex Trace 日志与 Crashpad 磁盘保护均已生效");
   assert.equal(features.some((feature) => feature.id === "internal-ready"), false);
   assert.equal(features.some((feature) => feature.id === "not-confirmed"), false);
 });
@@ -283,7 +275,7 @@ test("status poll scheduler coalesces due work and stops after bounded failures"
       refreshesInjectionStatus: true,
     }, 1_000, fake.clock.now()));
     scheduler.add(createStatusPollTask({
-      kind: "diagnostics",
+      kind: "restart",
       delays: [10],
       pending: () => false,
       refreshesInjectionStatus: false,

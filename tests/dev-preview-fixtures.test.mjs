@@ -61,14 +61,9 @@ test("development preview follows the current runtime-status contract", () => {
   );
   assert.match(source, /notificationChannelsActive: activeNotificationChannelCount > 0/);
   assert.match(source, /activeNotificationChannelCount,/);
-  assert.match(
-    source,
-    /traceLogWriteProtectionActive: previewConfig\.disableTraceLogWrites/,
-  );
-  assert.match(
-    source,
-    /crashpadDiskProtectionActive:[\s\S]*?previewClientPlatform === "macos"[\s\S]*?previewConfig\.protectCrashpadPending/,
-  );
+  // Trace 日志与 Crashpad 保护、桌面操作插件准备已删除，预览不再模拟它们。
+  assert.doesNotMatch(source, /traceLog|crashpad|disableTraceLogWrites|protectCrashpadPending/i);
+  assert.doesNotMatch(source, /prepare_computer_use|computerUse|plugin-marketplace-compatibility/);
   assert.doesNotMatch(source, /command === "refresh_injection_status"/);
 });
 

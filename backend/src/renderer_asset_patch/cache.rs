@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -19,9 +19,9 @@ pub(super) const MAX_CACHE_BYTES: u64 = 96 << 20;
 /// 缓存条目上限。数字 chunk 每个都会留一条「无需改写」记录，体积很小但数量
 /// 随版本累积，单靠字节上限压不住目录规模。
 pub(super) const MAX_CACHE_ENTRIES: usize = 12_000;
-/// 「无需改写」记录不占体积，每写入这么多条才整理一次目录；写入改写结果时
-/// 照常立即整理。
+/// 「无需改写」记录每累计到此数量时检查是否需要整理。
 pub(super) const UNCHANGED_STORES_PER_PRUNE: usize = 256;
+pub(super) const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// 当前补丁版本的原子写临时文件（`.{tag}-*.tmp`）保留宽限期，避免并发整理误删正在落盘的临时文件。
 pub(super) const IN_FLIGHT_TEMP_GRACE: Duration = Duration::from_secs(300);
 /// 命中缓存时不频繁刷新 `.meta.json` mtime，间隔至少 1 小时再写入磁盘。
@@ -38,6 +38,7 @@ pub(super) struct PatchCache {
     unchanged_since_prune: Arc<AtomicUsize>,
     /// 本次运行已确认无需改写的缓存条目名，用于请求阶段免信号量与免磁盘直通。
     unchanged_entries: Arc<RwLock<HashSet<String>>>,
+    last_pruned: Arc<Mutex<Option<Instant>>>,
 }
 
 pub(super) enum CachedAsset {
@@ -54,7 +55,7 @@ pub(super) struct CachedPatch {
 pub(super) struct StoredPatch {
     pub(super) status: i64,
     pub(super) headers: Vec<Value>,
-    pub(super) body: String,
+    pub(super) body_base64: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +86,7 @@ impl PatchCache {
             // 首次写入即整理一次，清掉其他补丁版本留下的条目。
             unchanged_since_prune: Arc::new(AtomicUsize::new(UNCHANGED_STORES_PER_PRUNE - 1)),
             unchanged_entries: Arc::new(RwLock::new(HashSet::new())),
+            last_pruned: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -129,31 +131,53 @@ impl PatchCache {
         loaded
     }
 
-    pub(super) async fn store(&self, url: &str, patch: Option<StoredPatch>) {
-        let Some(name) = self.entry_name(url) else {
-            return;
-        };
+    fn spawn_store(
+        &self,
+        url: &str,
+        patch: Option<StoredPatch>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let name = self.entry_name(url)?;
         self.mark_unchanged(&name, patch.is_none());
         let cache = self.clone();
-        let prune = patch.is_some()
+        let should_try_prune = patch.is_some()
             || (self.unchanged_since_prune.fetch_add(1, Ordering::Relaxed) + 1)
                 .is_multiple_of(UNCHANGED_STORES_PER_PRUNE);
-        let _ = tokio::task::spawn_blocking(move || {
+        Some(tokio::task::spawn_blocking(move || {
             if let Err(error) = store_entry(&cache.dir, &name, patch) {
                 log_service_event(
                     "renderer_asset_patch.cache_write_failed",
                     json!({ "entry": name, "message": format!("{error:#}") }),
                 );
             }
-            if prune {
-                cache.prune();
+            if should_try_prune {
+                cache.prune_if_due();
             }
-        })
-        .await;
+        }))
     }
 
-    pub(super) fn prune(&self) {
+    /// 后台落盘缓存：立即更新内存索引，不阻塞请求放行或占用并发许可。
+    pub(super) fn store_background(&self, url: &str, patch: Option<StoredPatch>) {
+        let _ = self.spawn_store(url, patch);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn store(&self, url: &str, patch: Option<StoredPatch>) {
+        if let Some(handle) = self.spawn_store(url, patch) {
+            let _ = handle.await;
+        }
+    }
+
+    /// 只有一个任务能整理目录，两次自动整理至少间隔一分钟。
+    pub(super) fn prune_if_due(&self) -> bool {
+        let Ok(mut last) = self.last_pruned.try_lock() else {
+            return false;
+        };
+        if last.is_some_and(|previous| previous.elapsed() < PRUNE_MIN_INTERVAL) {
+            return false;
+        }
         self.prune_to(MAX_CACHE_BYTES, MAX_CACHE_ENTRIES);
+        *last = Some(Instant::now());
+        true
     }
 
     /// 删掉其他补丁版本的条目，并按最近使用时间把总量和条目数压到上限以内。
@@ -269,13 +293,12 @@ pub(super) fn store_entry(dir: &Path, name: &str, patch: Option<StoredPatch>) ->
     std::fs::create_dir_all(dir).context("创建补丁缓存目录失败")?;
     let meta = match patch {
         Some(patch) => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(patch.body.as_bytes());
-            write_atomically(&dir.join(name), encoded.as_bytes())?;
+            write_atomically(&dir.join(name), patch.body_base64.as_bytes())?;
             CacheMeta {
                 unchanged: false,
                 status: patch.status,
                 headers: patch.headers,
-                length: encoded.len() as u64,
+                length: patch.body_base64.len() as u64,
                 base64: true,
             }
         }

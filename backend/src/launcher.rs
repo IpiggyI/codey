@@ -23,8 +23,7 @@ use crate::codex_config::{
     ConfiguredModelCatalog, RuntimeRouterConfigOptions, apply_runtime_router_config, codex_home,
     restore_runtime_config as restore_codex_runtime_config,
 };
-use crate::config::{CodeyConfig, GpuLaunchMode, ProviderProfile, RuntimeModelTarget};
-use crate::crashpad_pending_guard::{self, CrashpadPendingStatsHandle};
+use crate::config::{CodeyConfig, GpuLaunchMode, RuntimeModelTarget};
 use crate::error_log;
 use crate::maintenance_lock;
 use crate::message_delete;
@@ -33,8 +32,8 @@ use crate::model_id;
 use crate::pet_slim_patch;
 use crate::session_index_cleanup::{self, SessionIndexCleanupReport};
 use crate::subagent_policy;
-use crate::trace_log_guard;
 
+mod legacy_log_trigger;
 mod platform;
 mod process;
 mod recovery;
@@ -184,9 +183,6 @@ pub struct CodeyRuntime {
     watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit_watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     exit_watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: Mutex<Option<oneshot::Sender<()>>>,
-    crashpad_guard_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 async fn run_startup_session_maintenance(
@@ -346,11 +342,6 @@ struct StartupModelCatalog {
     model_state: model_catalog::ModelSelectionState,
 }
 
-struct PreparedCodexStartupState {
-    runtime_config: CodeyConfig,
-    runtime_config_overrides: Vec<String>,
-}
-
 pub(crate) fn runtime_subagent_model(
     model: &str,
     catalog: &subagent_policy::SubagentCatalogSnapshot,
@@ -399,10 +390,28 @@ async fn prepare_startup_model_catalog(
     config: &CodeyConfig,
     home: &std::path::Path,
 ) -> Result<StartupModelCatalog> {
-    let catalog_home = home.to_path_buf();
+    let config = config.clone();
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_startup_model_catalog_blocking(&config, &home))
+        .await
+        .map_err(|error| {
+            let error = anyhow::Error::new(error).context("准备模型目录任务异常退出");
+            error_log::record_failure(
+                "patch_failed",
+                "prepare_model_catalog",
+                format!("{error:#}"),
+                serde_json::json!({"taskJoinFailed": true}),
+            );
+            error
+        })?
+}
+
+fn prepare_startup_model_catalog_blocking(
+    config: &CodeyConfig,
+    home: &std::path::Path,
+) -> Result<StartupModelCatalog> {
     let catalog_dir = crate::codex_config::codey_model_catalog_dir();
-    let catalog_source =
-        crate::codex_config::configured_model_catalog(&catalog_home, &catalog_dir)?;
+    let catalog_source = crate::codex_config::configured_model_catalog(home, &catalog_dir)?;
     let leftover_codey_catalog = matches!(catalog_source, ConfiguredModelCatalog::CodeyOwned);
     let user_catalog = match catalog_source {
         ConfiguredModelCatalog::User(path) => Some(path),
@@ -411,7 +420,7 @@ async fn prepare_startup_model_catalog(
     let contexts = config.runtime_enabled_model_contexts();
     let user_catalog_configured = user_catalog.is_some();
     let available_official_models = model_catalog::available_official_models(
-        &catalog_home,
+        home,
         &catalog_dir,
         user_catalog.as_deref(),
         &config.codex_app_path,
@@ -432,7 +441,6 @@ async fn prepare_startup_model_catalog(
     let runtime_websocket_models = config.runtime_websocket_model_aliases();
     let runtime_native_web_search_models = config.runtime_native_web_search_model_aliases();
     let runtime_1m_context_models = config.runtime_1m_context_model_aliases();
-    let budget_1m_models = runtime_1m_context_models.clone();
     let refresh_official_provider =
         config.official_account_available_this_launch && !current_provider_is_third_party;
     let include_official_models = config.official_account_available_this_launch
@@ -464,75 +472,47 @@ async fn prepare_startup_model_catalog(
     let requested_default_model = config.default_model().map(str::to_string);
     let excluded_official_models = config.official_model_exclusions(&list_key);
     let codex_app_path = config.codex_app_path.clone();
-    let catalog_dir_for_refresh = catalog_dir.clone();
-    let user_catalog_for_refresh = user_catalog.clone();
-    let (refresh_result, catalog_available, selection_result) =
-        tokio::task::spawn_blocking(move || {
-            let refresh = model_catalog::refresh_catalog(model_catalog::CatalogRefreshArgs {
-                codex_app_path: &codex_app_path,
-                codex_home: &catalog_home,
-                catalog_dir: &catalog_dir_for_refresh,
-                official_provider: refresh_official_provider,
-                include_official_models,
-                upstream_models: refresh_upstream_models.as_deref(),
-                selected_models: &runtime_selected_models,
-                excluded_official_models: &excluded_official_models,
-                websocket_models: Some(&runtime_websocket_models),
-                native_web_search_models: Some(&runtime_native_web_search_models),
-                context_1m_models: Some(&runtime_1m_context_models),
-                user_catalog: user_catalog_for_refresh.as_deref(),
-            })
-            .and_then(|count| {
-                if let Some(source) = user_catalog_for_refresh.as_deref() {
-                    model_catalog::prepare_context_catalog_overlay(
-                        &catalog_dir_for_refresh,
-                        source,
-                        &contexts,
-                        &runtime_selected_models,
-                    )?;
-                }
-                model_catalog::apply_catalog_contexts(
-                    &catalog_dir_for_refresh,
-                    &contexts,
-                    &budget_1m_models,
-                )?;
-                Ok(count)
-            });
-            let catalog_available = refresh.is_err()
-                && model_catalog::validate_catalog_source(
-                    &catalog_dir_for_refresh,
-                    &codex_app_path,
-                )
-                .is_ok()
-                && model_catalog::is_available(&catalog_dir_for_refresh);
-            let selection = model_catalog::selection_state_with_catalog_options(
-                &catalog_home,
-                &catalog_dir_for_refresh,
-                official_provider,
-                upstream_models.as_deref(),
-                &selected_models,
-                &manual_models,
-                &excluded_official_models,
-                requested_default_model.as_deref(),
-                user_catalog_for_refresh.as_deref(),
-                &codex_app_path,
-            );
-            (refresh, catalog_available, selection)
-        })
-        .await
-        .map_err(|error| {
-            let error = anyhow::Error::new(error).context("准备模型目录任务异常退出");
-            error_log::record_failure(
-                "patch_failed",
-                "prepare_model_catalog",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "officialProvider": official_provider,
-                    "taskJoinFailed": true,
-                }),
-            );
-            error
-        })?;
+    let refresh_result = model_catalog::refresh_catalog(model_catalog::CatalogRefreshArgs {
+        codex_app_path: &codex_app_path,
+        codex_home: home,
+        catalog_dir: &catalog_dir,
+        official_provider: refresh_official_provider,
+        include_official_models,
+        upstream_models: refresh_upstream_models.as_deref(),
+        selected_models: &runtime_selected_models,
+        excluded_official_models: &excluded_official_models,
+        websocket_models: Some(&runtime_websocket_models),
+        native_web_search_models: Some(&runtime_native_web_search_models),
+        context_1m_models: Some(&runtime_1m_context_models),
+        user_catalog: user_catalog.as_deref(),
+    })
+    .and_then(|count| {
+        if let Some(source) = user_catalog.as_deref() {
+            model_catalog::prepare_context_catalog_overlay(
+                &catalog_dir,
+                source,
+                &contexts,
+                &runtime_selected_models,
+            )?;
+        }
+        model_catalog::apply_catalog_contexts(&catalog_dir, &contexts, &runtime_1m_context_models)?;
+        Ok(count)
+    });
+    let catalog_available = refresh_result.is_err()
+        && model_catalog::validate_catalog_source(&catalog_dir, &codex_app_path).is_ok()
+        && model_catalog::is_available(&catalog_dir);
+    let selection_result = model_catalog::selection_state_with_catalog_options(
+        home,
+        &catalog_dir,
+        official_provider,
+        upstream_models.as_deref(),
+        &selected_models,
+        &manual_models,
+        &excluded_official_models,
+        requested_default_model.as_deref(),
+        user_catalog.as_deref(),
+        &codex_app_path,
+    );
 
     if let (true, Err(error)) = (user_catalog_configured, &refresh_result) {
         error_log::record_failure(
@@ -629,32 +609,34 @@ async fn prepare_startup_model_catalog(
     })
 }
 
-async fn prepare_codex_startup_state(
+async fn prepare_runtime_provider_state(
     config: &CodeyConfig,
     home: &std::path::Path,
-    startup_catalog: StartupModelCatalog,
-) -> Result<PreparedCodexStartupState> {
+    startup_catalog: &StartupModelCatalog,
+) -> Result<PreparedProviderState> {
     let StartupModelCatalog {
         model_catalog_path,
         model_state,
     } = startup_catalog;
     let runtime_config_home = home.to_path_buf();
-    let runtime_default_model = runtime_default_model(&model_state);
+    let model_catalog_path = model_catalog_path.clone();
+    let runtime_default_model = runtime_default_model(model_state);
     let fast_context_tools = config.fast_context_tools;
     let mut runtime_subagent_config = config.clone();
-    subagent_policy::reconcile_with_model_state(&mut runtime_subagent_config, Some(&model_state));
-    let subagent_catalog = subagent_policy::catalog_snapshot_for_config(&runtime_subagent_config);
-    let subagent_optimization = runtime_subagent_config.subagent_optimization;
-    let subagent_model =
-        runtime_subagent_model(&runtime_subagent_config.subagent_model, &subagent_catalog);
-    let subagent_reasoning_effort = runtime_subagent_config.subagent_reasoning_effort.clone();
-    let mut subagent_roles = runtime_subagent_config.subagent_roles.clone();
-    for selection in subagent_roles.values_mut() {
-        selection.model = runtime_subagent_model(&selection.model, &subagent_catalog);
-    }
+    subagent_policy::reconcile_with_model_state(&mut runtime_subagent_config, Some(model_state));
     let channel_config = config.clone();
     let runtime_config = tokio::task::spawn_blocking(move || {
-        apply_runtime_router_config(
+        let subagent_catalog =
+            subagent_policy::catalog_snapshot_for_config(&runtime_subagent_config);
+        let subagent_optimization = runtime_subagent_config.subagent_optimization;
+        let subagent_model =
+            runtime_subagent_model(&runtime_subagent_config.subagent_model, &subagent_catalog);
+        let subagent_reasoning_effort = runtime_subagent_config.subagent_reasoning_effort.clone();
+        let mut subagent_roles = runtime_subagent_config.subagent_roles.clone();
+        for selection in subagent_roles.values_mut() {
+            selection.model = runtime_subagent_model(&selection.model, &subagent_catalog);
+        }
+        let applied = apply_runtime_router_config(
             &runtime_config_home,
             RuntimeRouterConfigOptions {
                 model_catalog_path: model_catalog_path.as_deref(),
@@ -668,7 +650,8 @@ async fn prepare_codex_startup_state(
                 subagent_catalog,
             },
             &channel_config,
-        )
+        )?;
+        Ok::<_, anyhow::Error>((runtime_subagent_config, applied))
     })
     .await
     .map_err(|error| {
@@ -686,7 +669,7 @@ async fn prepare_codex_startup_state(
         );
         error
     })?;
-    let applied = runtime_config.map_err(|error| {
+    let (mut runtime_subagent_config, applied) = runtime_config.map_err(|error| {
         error_log::record_failure(
             "patch_failed",
             "apply_runtime_router_config",
@@ -700,95 +683,10 @@ async fn prepare_codex_startup_state(
         error
     })?;
     runtime_subagent_config.fast_context_tools = applied.fast_context_tools_active;
-    Ok(PreparedCodexStartupState {
+    Ok(PreparedProviderState {
         runtime_config: runtime_subagent_config,
         runtime_config_overrides: applied.runtime_config_overrides,
     })
-}
-
-async fn await_initial_storage_guards(
-    initial_trace_guard: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    disable_trace_log_writes: bool,
-    trace_log_write_protection_active: &AtomicBool,
-    initial_crashpad_guard: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
-) -> Result<()> {
-    let (trace_result, crashpad_result) = tokio::join!(initial_trace_guard, initial_crashpad_guard);
-    let trace_result = match trace_result {
-        Ok(Ok(report)) => {
-            trace_log_write_protection_active.store(
-                report.protection_active(disable_trace_log_writes),
-                Ordering::Release,
-            );
-            Ok(())
-        }
-        Ok(Err(error)) => {
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-        Err(error) => {
-            let error = anyhow::Error::new(error).context("Trace 日志保护切换任务异常退出");
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-    };
-
-    match crashpad_result {
-        Ok(run) => {
-            if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                error_log::record_failure(
-                    "cleanup_failed",
-                    "enforce_crashpad_pending_limit_at_startup",
-                    if run.cleanup.still_over_limit {
-                        "Crashpad pending 仍超过安全上限".to_string()
-                    } else {
-                        format!(
-                            "{} 个 Crashpad 待处理文件未能完成收敛",
-                            run.cleanup.errors.len()
-                        )
-                    },
-                    serde_json::json!({
-                        "errorCount": run.cleanup.errors.len(),
-                        "stillOverLimit": run.cleanup.still_over_limit,
-                        "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                    }),
-                );
-            }
-            crashpad_pending_stats.replace(run.snapshot);
-        }
-        Err(error) => {
-            let error = format!("Crashpad 磁盘保护任务异常退出：{error}");
-            error_log::record_failure(
-                "cleanup_failed",
-                "enforce_crashpad_pending_limit_at_startup",
-                error.clone(),
-                serde_json::json!({
-                    "taskJoinFailed": true,
-                }),
-            );
-            let mut snapshot = crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(
-                protect_crashpad_pending,
-            );
-            snapshot.errors.push(error);
-            crashpad_pending_stats.replace(snapshot);
-        }
-    }
-    trace_result
 }
 
 type PetSlimTaskResult =
@@ -1277,11 +1175,6 @@ fn spawn_injection_watchdog(
     }
 }
 
-struct InitialStorageGuards {
-    trace: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    crashpad: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-}
-
 struct StartupStorageState {
     app_dir: PathBuf,
     session_maintenance: SessionMaintenanceSummary,
@@ -1309,9 +1202,6 @@ struct RuntimeWatchers {
     injection_websocket_url: Arc<RwLock<Arc<str>>>,
     watchdog_shutdown: oneshot::Sender<()>,
     watchdog_task: tokio::task::JoinHandle<()>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: oneshot::Sender<()>,
-    crashpad_guard_task: tokio::task::JoinHandle<()>,
     exit_watchdog_shutdown: oneshot::Sender<()>,
     exit_watchdog_task: tokio::task::JoinHandle<()>,
     codex_exit: oneshot::Receiver<CodexExit>,
@@ -1326,8 +1216,6 @@ struct RuntimeWatcherInputs {
     process_id: Option<u32>,
     #[cfg(windows)]
     startup_process: Option<WindowsStartupProcess>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: CrashpadPendingStatsHandle,
 }
 
 /// Accumulates per-stage durations for `CodeyRuntime::start` and writes one
@@ -1378,30 +1266,6 @@ impl StartupStageTimings {
     }
 }
 
-fn spawn_initial_storage_guards(
-    home: &std::path::Path,
-    config: &CodeyConfig,
-    trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-) -> InitialStorageGuards {
-    let trace_guard_home = home.to_path_buf();
-    let disable_trace_log_writes = config.disable_trace_log_writes;
-    let trace = tokio::task::spawn_blocking(move || {
-        trace_guard_state.configure(&trace_guard_home, disable_trace_log_writes)
-    });
-    let protect_crashpad_pending = config.protect_crashpad_pending;
-    let crashpad = tokio::task::spawn_blocking(move || {
-        if protect_crashpad_pending {
-            crashpad_pending_guard::enforce_system_limit()
-        } else {
-            crashpad_pending_guard::CrashpadGuardRun {
-                cleanup: crashpad_pending_guard::CrashpadCleanupReport::default(),
-                snapshot: crashpad_pending_guard::snapshot_system(false),
-            }
-        }
-    });
-    InitialStorageGuards { trace, crashpad }
-}
-
 fn resolve_startup_provider(config: &CodeyConfig) -> Result<()> {
     let snapshot = config.current_provider_snapshot.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -1417,81 +1281,76 @@ fn resolve_startup_provider(config: &CodeyConfig) -> Result<()> {
 async fn prepare_startup_storage(
     home: &std::path::Path,
     config: &CodeyConfig,
-    _current_profile: Option<&ProviderProfile>,
-    guards: InitialStorageGuards,
-    trace_log_write_protection_active: &AtomicBool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
     stage_timings: &mut StartupStageTimings,
-) -> Result<(StartupStorageState, Option<StartupModelCatalog>)> {
+) -> Result<(StartupStorageState, StartupModelCatalog, StartupPatchState)> {
     let started = Instant::now();
     let mut app_resolved_done = None;
     let mut stop_codex_done = None;
     let mut session_maintenance_done = None;
     let mut model_catalog_done = None;
-    let mut storage_guards_done = None;
+    let mut pet_slim_done = None;
     let preparation = async {
         let app_dir = resolve_configured_codex_app_dir(config).await?;
         app_resolved_done = Some(started.elapsed());
-        // Session repair must never race a live Codex writer. Stopping the old
-        // runtime first also gives SQLite and rollout buffers a chance to flush
-        // before any permanent maintenance is applied.
         prepare_codex_for_launch(&app_dir).await?;
         stop_codex_done = Some(started.elapsed());
+        let patch = select_startup_debug_port()?;
 
-        // Keep each task's saved provider. Historical session ownership is left
-        // unchanged. The catalog touches separate files, so prepare it alongside
-        // session maintenance after Codex has stopped.
-        let (session_maintenance, startup_catalog) = tokio::join!(
+        // 等旧进程退出，再并行维护会话、模型目录和全局状态。
+        let (session_maintenance, startup_catalog, ()) = tokio::join!(
             async {
                 let result = run_startup_session_maintenance(home).await;
                 session_maintenance_done = Some(started.elapsed());
                 result
             },
             async {
-                let result = prepare_startup_model_catalog(config, home).await.map(Some);
+                let result = prepare_startup_model_catalog(config, home).await;
                 model_catalog_done = Some(started.elapsed());
                 result
+            },
+            async {
+                merge_startup_account_partition(home).await;
+                apply_startup_pet_slim(home, config.slim_codex_pet).await;
+                pet_slim_done = Some(started.elapsed());
             }
         );
-        Ok::<_, anyhow::Error>((
+        Ok((
             StartupStorageState {
                 app_dir,
                 session_maintenance: session_maintenance?,
             },
             startup_catalog?,
+            patch,
         ))
     };
-    let storage_guards = async {
-        let result = await_initial_storage_guards(
-            guards.trace,
-            config.disable_trace_log_writes,
-            trace_log_write_protection_active,
-            guards.crashpad,
-            config.protect_crashpad_pending,
-            crashpad_pending_stats,
-        )
-        .await;
-        storage_guards_done = Some(started.elapsed());
-        result
-    };
-    // A failed preparation must still finish the already-started blocking
-    // guards and publish their status before the caller can retry or exit.
-    let (preparation, storage_guards) = tokio::join!(preparation, storage_guards);
-    // Offsets from the stage start: the branches overlap.
+    let (preparation, uninstall_done) = tokio::join!(preparation, async {
+        let home = home.to_path_buf();
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || legacy_log_trigger::uninstall(&home)).await
+        {
+            error_log::record_failure_async(
+                "cleanup_failed",
+                "uninstall_legacy_log_trigger",
+                format!("卸载 Codex 日志写入触发器的任务异常退出：{error}"),
+                serde_json::json!({}),
+            )
+            .await;
+        }
+        started.elapsed()
+    });
     for (stage, done) in [
         ("storage.appResolvedMs", app_resolved_done),
         ("storage.stopCodexDoneMs", stop_codex_done),
         ("storage.sessionMaintenanceDoneMs", session_maintenance_done),
         ("storage.modelCatalogDoneMs", model_catalog_done),
-        ("storage.guardsDoneMs", storage_guards_done),
+        ("storage.petSlimDoneMs", pet_slim_done),
+        ("storage.logTriggerUninstallDoneMs", Some(uninstall_done)),
     ] {
         if let Some(done) = done {
             stage_timings.branch(stage, done);
         }
     }
-    let prepared = preparation?;
-    storage_guards?;
-    Ok(prepared)
+    preparation
 }
 
 #[allow(dead_code)]
@@ -1586,18 +1445,6 @@ fn reconciled_native_subagent_runtime_config(
     runtime_config
 }
 
-async fn prepare_runtime_provider_state(
-    home: &std::path::Path,
-    config: &CodeyConfig,
-) -> Result<PreparedProviderState> {
-    let startup_catalog = prepare_startup_model_catalog(config, home).await?;
-    let prepared_startup = prepare_codex_startup_state(config, home, startup_catalog).await?;
-    Ok(PreparedProviderState {
-        runtime_config: prepared_startup.runtime_config,
-        runtime_config_overrides: prepared_startup.runtime_config_overrides,
-    })
-}
-
 #[allow(dead_code)]
 async fn prepare_native_runtime_state(
     home: &std::path::Path,
@@ -1607,12 +1454,12 @@ async fn prepare_native_runtime_state(
     let fast_context_tools = config.fast_context_tools;
     let subagent_optimization = config.subagent_optimization;
     let native_subagent_config = config.clone();
-    let applied = tokio::task::spawn_blocking(move || {
+    let (mut runtime_config, applied) = tokio::task::spawn_blocking(move || {
         let native_subagent_config = reconciled_native_subagent_runtime_config(
             &native_subagent_config,
             &runtime_config_home,
         );
-        apply_runtime_router_config(
+        let applied = apply_runtime_router_config(
             &runtime_config_home,
             RuntimeRouterConfigOptions {
                 model_catalog_path: None,
@@ -1628,13 +1475,13 @@ async fn prepare_native_runtime_state(
                 ),
             },
             &native_subagent_config,
-        )
+        )?;
+        Ok::<_, anyhow::Error>((native_subagent_config, applied))
     })
     .await
     .map_err(|error| {
         anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
     })??;
-    let mut runtime_config = reconciled_native_subagent_runtime_config(config, home);
     runtime_config.fast_context_tools = applied.fast_context_tools_active;
     Ok(PreparedProviderState {
         runtime_config,
@@ -1642,14 +1489,11 @@ async fn prepare_native_runtime_state(
     })
 }
 
-async fn prepare_startup_patches(
-    home: &std::path::Path,
-    config: &CodeyConfig,
-) -> Result<StartupPatchState> {
+fn select_startup_debug_port() -> Result<StartupPatchState> {
     // The vendored helper only probes the port on Windows. A busy 9229 on macOS
     // (another Node/Electron debugger) otherwise leaves Chromium without a
     // remote-debugging port and the injection times out after 30 s.
-    prepare_startup_patches_with_port_selector(home, config, || {
+    select_startup_debug_port_with(|| {
         codey_runtime_core::ports::try_select_packaged_codex_debug_port_with(
             9229,
             true,
@@ -1657,18 +1501,17 @@ async fn prepare_startup_patches(
             codey_runtime_core::ports::try_find_available_loopback_port,
         )
     })
-    .await
 }
 
-async fn prepare_startup_patches_with_port_selector(
-    home: &std::path::Path,
-    config: &CodeyConfig,
+fn select_startup_debug_port_with(
     select_debug_port: impl FnOnce() -> std::io::Result<u16>,
 ) -> Result<StartupPatchState> {
     let debug_port = select_debug_port().context("无法为 Codex 分配本地调试端口")?;
     anyhow::ensure!(debug_port != 0, "无法为 Codex 分配有效的本地调试端口");
-    merge_startup_account_partition(home).await;
-    let slim_codex_pet = config.slim_codex_pet;
+    Ok(StartupPatchState { debug_port })
+}
+
+async fn apply_startup_pet_slim(home: &std::path::Path, slim_codex_pet: bool) {
     let pet_result = configure_startup_pet(home, slim_codex_pet).await;
     match pet_result {
         Ok(Ok(_)) => {}
@@ -1703,8 +1546,7 @@ async fn prepare_startup_patches_with_port_selector(
                 }),
             );
         }
-    };
-    Ok(StartupPatchState { debug_port })
+    }
 }
 
 async fn with_launch_proxy<T, F>(
@@ -1811,8 +1653,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         process_id,
         #[cfg(windows)]
         startup_process,
-        protect_crashpad_pending,
-        crashpad_pending_stats,
     } = inputs;
     #[cfg(not(windows))]
     let _ = process_id;
@@ -1823,9 +1663,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         task: watchdog_task,
     } = spawn_injection_watchdog(injected_target, debug_port, handler, injection_scripts);
     let codex_exited = Arc::new(AtomicBool::new(false));
-    let crashpad_guard_enabled = Arc::new(AtomicBool::new(protect_crashpad_pending));
-    let (crashpad_guard_shutdown, crashpad_guard_task) =
-        spawn_crashpad_guard_watcher(crashpad_guard_enabled.clone(), crashpad_pending_stats);
     #[cfg(windows)]
     let (exit_watchdog_shutdown, codex_exit, exit_watchdog_task) =
         spawn_codex_exit_watcher(child, process_id, startup_process, codex_exited);
@@ -1837,9 +1674,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         injection_websocket_url,
         watchdog_shutdown,
         watchdog_task,
-        crashpad_guard_enabled,
-        crashpad_guard_shutdown,
-        crashpad_guard_task,
         exit_watchdog_shutdown,
         exit_watchdog_task,
         codex_exit,
@@ -1901,23 +1735,6 @@ impl CodeyRuntime {
         native_subagent_runtime_config(config)
     }
 
-    pub fn set_crashpad_pending_protection(&self, enabled: bool) {
-        self.crashpad_guard_enabled
-            .store(enabled, Ordering::Release);
-    }
-
-    pub async fn crashpad_pending_protection_active(&self) -> bool {
-        if !cfg!(target_os = "macos") || !self.crashpad_guard_enabled.load(Ordering::Acquire) {
-            return false;
-        }
-
-        self.crashpad_guard_task
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-    }
-
     pub async fn refresh_injection_statuses(&self) -> Arc<[cdp::InjectionScriptStatus]> {
         let websocket_url = self.injection_websocket_url.read().await.clone();
         let statuses = cdp::read_injection_statuses(&websocket_url, &self.injection_scripts)
@@ -1936,13 +1753,9 @@ impl CodeyRuntime {
     pub async fn start(
         config: &CodeyConfig,
         handler: codey_runtime_core::bridge::BridgeHandler,
-        trace_log_write_protection_active: &AtomicBool,
-        trace_log_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-        crashpad_pending_stats: CrashpadPendingStatsHandle,
     ) -> Result<(Self, oneshot::Receiver<CodexExit>)> {
         let mut stage_timings = StartupStageTimings::default();
         let home = codex_home();
-        trace_log_write_protection_active.store(false, Ordering::Release);
         let injection_scripts = cdp::prepare_injection_scripts(
             false,
             config.slim_codex_pet,
@@ -1952,44 +1765,37 @@ impl CodeyRuntime {
         );
         resolve_startup_provider(config)?;
         stage_timings.mark("startupPreparationMs");
-        let initial_storage_guards =
-            spawn_initial_storage_guards(home, config, trace_log_guard_state);
-        let (storage, startup_catalog) = prepare_startup_storage(
-            home,
-            config,
-            None,
-            initial_storage_guards,
-            trace_log_write_protection_active,
-            &crashpad_pending_stats,
-            &mut stage_timings,
-        )
-        .await?;
+        let (storage, startup_catalog, patch) =
+            prepare_startup_storage(home, config, &mut stage_timings).await?;
         stage_timings.mark("storageAndCatalogMs");
         let PreparedProviderState {
             runtime_config,
             runtime_config_overrides,
-        } = match prepare_runtime_provider_state(home, config).await {
+        } = match prepare_runtime_provider_state(config, home, &startup_catalog).await {
             Ok(state) => state,
             Err(error) => {
                 return Err(restore_runtime_config_after_error(home, error).await);
             }
         };
         stage_timings.mark("providerStateMs");
-        let delivered_catalog = startup_catalog.as_ref().map(|catalog| {
-            crate::commands::renderer_model_catalog_value(&runtime_config, &catalog.model_state)
+        let catalog_config = runtime_config.clone();
+        let delivered_catalog = tokio::task::spawn_blocking(move || {
+            crate::commands::renderer_model_catalog_value(
+                &catalog_config,
+                &startup_catalog.model_state,
+            )
+        })
+        .await
+        .map(Some)
+        .unwrap_or_else(|error| {
+            error_log::record_failure(
+                "patch_failed",
+                "prepare_renderer_model_catalog",
+                format!("准备页面模型目录任务异常退出：{error}"),
+                serde_json::json!({}),
+            );
+            None
         });
-        let patch = match prepare_startup_patches(home, config).await {
-            Ok(patch) => patch,
-            Err(error) => {
-                return Err(recovery::after_integration_failure(
-                    home,
-                    &storage.app_dir,
-                    recovery::recoverable(error),
-                )
-                .await);
-            }
-        };
-        stage_timings.mark("startupPatchesMs");
         let recovery_app_dir = storage.app_dir.clone();
         let SpawnedRenderer {
             app_dir,
@@ -2028,9 +1834,6 @@ impl CodeyRuntime {
             injection_websocket_url,
             watchdog_shutdown,
             watchdog_task,
-            crashpad_guard_enabled,
-            crashpad_guard_shutdown,
-            crashpad_guard_task,
             exit_watchdog_shutdown,
             exit_watchdog_task,
             codex_exit,
@@ -2043,8 +1846,6 @@ impl CodeyRuntime {
             process_id,
             #[cfg(windows)]
             startup_process: spawned.startup_process,
-            protect_crashpad_pending: config.protect_crashpad_pending,
-            crashpad_pending_stats,
         });
         Ok((
             Self {
@@ -2072,9 +1873,6 @@ impl CodeyRuntime {
                 watchdog_task: Mutex::new(Some(watchdog_task)),
                 exit_watchdog_shutdown: Mutex::new(Some(exit_watchdog_shutdown)),
                 exit_watchdog_task: Mutex::new(Some(exit_watchdog_task)),
-                crashpad_guard_enabled,
-                crashpad_guard_shutdown: Mutex::new(Some(crashpad_guard_shutdown)),
-                crashpad_guard_task: Mutex::new(Some(crashpad_guard_task)),
             },
             codex_exit,
         ))
@@ -2128,14 +1926,6 @@ impl CodeyRuntime {
             return Err(error.context("清理 Codex 遗留进程失败"));
         }
         stop_runtime_watcher(
-            &self.crashpad_guard_shutdown,
-            &self.crashpad_guard_task,
-            "cleanup_failed",
-            "stop_crashpad_pending_guard",
-            "Crashpad 磁盘保护任务关闭失败",
-        )
-        .await;
-        stop_runtime_watcher(
             &self.watchdog_shutdown,
             &self.watchdog_task,
             "injection_watchdog_failed",
@@ -2157,67 +1947,6 @@ impl CodeyRuntime {
         config_restore.await.context("恢复 Codex 配置失败")?;
         Ok(())
     }
-}
-
-fn spawn_crashpad_guard_watcher(
-    enabled: Arc<AtomicBool>,
-    stats: CrashpadPendingStatsHandle,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crashpad_pending_guard::GUARD_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                _ = interval.tick() => {}
-            }
-            if !enabled.load(Ordering::Acquire) {
-                continue;
-            }
-            let result =
-                tokio::task::spawn_blocking(crashpad_pending_guard::enforce_system_limit).await;
-            match result {
-                Ok(run) => {
-                    if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                        error_log::record_failure_async(
-                            "cleanup_failed",
-                            "enforce_crashpad_pending_limit",
-                            if run.cleanup.still_over_limit {
-                                "Crashpad pending 仍超过安全上限".to_string()
-                            } else {
-                                format!(
-                                    "{} 个 Crashpad 待处理文件未能完成收敛",
-                                    run.cleanup.errors.len()
-                                )
-                            },
-                            serde_json::json!({
-                                "errorCount": run.cleanup.errors.len(),
-                                "stillOverLimit": run.cleanup.still_over_limit,
-                                "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                            }),
-                        )
-                        .await;
-                    }
-                    let _ = stats.replace_if_idle(run.snapshot);
-                }
-                Err(error) => {
-                    error_log::record_failure_async(
-                        "cleanup_failed",
-                        "enforce_crashpad_pending_limit",
-                        error.to_string(),
-                        serde_json::json!({
-                            "taskJoinFailed": true,
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-    });
-    (shutdown_tx, task)
 }
 
 fn watchdog_endpoint_loss_limit_reached(endpoint_losses: &mut u8, unreachable: bool) -> bool {

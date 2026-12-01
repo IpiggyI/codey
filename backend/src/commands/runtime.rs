@@ -64,16 +64,12 @@ fn runtime_feature_status_value(
     fast_context_tools_active: bool,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
-    trace_log_write_protection_active: bool,
-    crashpad_disk_protection_active: bool,
 ) -> Value {
     json!({
         "fastContextToolsActive": fast_context_tools_active,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
-        "traceLogWriteProtectionActive": trace_log_write_protection_active,
-        "crashpadDiskProtectionActive": crashpad_disk_protection_active,
     })
 }
 
@@ -99,18 +95,8 @@ async fn runtime_status_at(
         Some(runtime) => runtime.subagent_restart_config().await,
         None => None,
     };
-    let crashpad_disk_protection_active = match runtime.as_ref() {
-        Some(runtime) => runtime.crashpad_pending_protection_active().await,
-        None => false,
-    };
     let config = state.config.read().await;
-    let channel_notice = if config.selected_channel_id.is_some() {
-        crate::channels::list(home, &config)
-            .map_err(|error| error.to_string())?
-            .notice
-    } else {
-        None
-    };
+    let channel_config = config.selected_channel_id.is_some().then(|| config.clone());
     let snapshot = config.current_provider_snapshot.as_ref();
     let active_provider_id = snapshot
         .map(|snapshot| snapshot.id.clone())
@@ -132,10 +118,17 @@ async fn runtime_status_at(
         .as_ref()
         .is_some_and(|runtime| runtime.applied_config.subagent_optimization);
     let configured_notification_channel_count = config.webhook.enabled_channel_count();
-    let trace_log_write_protection_active = state
-        .trace_log_write_protection_active
-        .load(Ordering::Acquire);
     drop(config);
+    let channel_notice = if let Some(config) = channel_config {
+        let home = home.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::channels::list(&home, &config))
+            .await
+            .map_err(|error| format!("读取渠道状态任务异常退出：{error}"))?
+            .map_err(|error| error.to_string())?
+            .notice
+    } else {
+        None
+    };
     let notification_watcher_active = runtime.is_some()
         && state
             .waiting_watcher_task
@@ -166,8 +159,6 @@ async fn runtime_status_at(
             fast_context_tools_active,
             subagent_optimization_active,
             active_notification_channel_count,
-            trace_log_write_protection_active,
-            crashpad_disk_protection_active,
         )
         .as_object(),
     ) {
@@ -208,18 +199,6 @@ async fn runtime_status_at(
             .expect("injection statuses must be an array")
             .push(crate::renderer_asset_patch::component_status());
         object.insert("injectionScripts".into(), injection_statuses);
-    }
-    if let Some(object) = status.as_object_mut() {
-        object.insert(
-            "traceLogStats".into(),
-            serde_json::to_value(&state.trace_log_stats)
-                .expect("trace log stats must be JSON-serializable"),
-        );
-        object.insert(
-            "crashpadPendingStats".into(),
-            serde_json::to_value(&state.crashpad_pending_stats)
-                .expect("Crashpad stats must be JSON-serializable"),
-        );
     }
     Ok(status)
 }
@@ -535,14 +514,7 @@ async fn launch_codey_inner_locked_for_intent(
     }
     let handler = make_bridge_handler(state);
     let mut config = config;
-    let mut started = CodeyRuntime::start(
-        &config,
-        handler.clone(),
-        &state.trace_log_write_protection_active,
-        state.trace_log_guard_state.clone(),
-        state.crashpad_pending_stats.clone(),
-    )
-    .await;
+    let mut started = CodeyRuntime::start(&config, handler.clone()).await;
     if let Err(error) = &started
         && error.is::<crate::model_catalog::ContextBudgetCatalogError>()
         && !config.model_context_by_provider.is_empty()
@@ -573,14 +545,7 @@ async fn launch_codey_inner_locked_for_intent(
                     reclaim_initial_session_scan(state, initial_scan_task).await;
                     return Err(error);
                 }
-                started = CodeyRuntime::start(
-                    &config,
-                    handler,
-                    &state.trace_log_write_protection_active,
-                    state.trace_log_guard_state.clone(),
-                    state.crashpad_pending_stats.clone(),
-                )
-                .await;
+                started = CodeyRuntime::start(&config, handler).await;
             }
             Ok(false) => {}
             Err(error) => eprintln!("预算恢复确认失败，已保留预算：{error}"),
@@ -987,18 +952,16 @@ mod tests {
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {
         assert_eq!(
-            runtime_feature_status_value(true, false, 2, true, false),
+            runtime_feature_status_value(true, false, 2),
             serde_json::json!({
                 "fastContextToolsActive": true,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,
-                "traceLogWriteProtectionActive": true,
-                "crashpadDiskProtectionActive": false,
             })
         );
         assert_eq!(
-            runtime_feature_status_value(false, true, 0, false, true)["notificationChannelsActive"],
+            runtime_feature_status_value(false, true, 0)["notificationChannelsActive"],
             serde_json::Value::Bool(false)
         );
     }

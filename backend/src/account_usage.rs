@@ -37,10 +37,15 @@ pub(crate) struct OfficialAuth {
     pub(crate) account_label: Option<String>,
 }
 
-async fn usage_auth_bytes(home: &Path) -> Result<Vec<u8>> {
-    tokio::fs::read(home.join("auth.json"))
-        .await
-        .context("未找到 Codex 官方登录信息")
+async fn usage_auth_bytes(home: &Path) -> Result<(Vec<u8>, String)> {
+    let path = home.join("auth.json");
+    tokio::task::spawn_blocking(move || {
+        let bytes = fs::read(path).context("未找到 Codex 官方登录信息")?;
+        let fingerprint = crate::fs_util::sha256_hex(&bytes);
+        Ok((bytes, fingerprint))
+    })
+    .await
+    .context("官方登录信息读取任务异常退出")?
 }
 
 #[cfg(test)]
@@ -168,7 +173,7 @@ impl AccountUsageCache {
             bytes
                 .as_ref()
                 .ok()
-                .map(|bytes| crate::fs_util::sha256_hex(bytes)),
+                .map(|(_, fingerprint)| fingerprint.clone()),
         );
         let generation = self.auth_generation;
         if force_refresh {
@@ -178,11 +183,8 @@ impl AccountUsageCache {
             return cached.map_err(anyhow::Error::msg);
         }
 
-        // reqwest snapshots the current system proxy when a client is built. Rebuild the
-        // dedicated usage client for each network refresh so proxy changes do not require
-        // restarting Codey. Cached results still avoid unnecessary requests and rebuilds.
-        let result = match bytes.and_then(|bytes| parse_official_auth(&bytes)) {
-            Ok(auth) => match account_usage_http_client() {
+        let result = match bytes.and_then(|(bytes, _)| parse_official_auth(&bytes)) {
+            Ok(auth) => match account_usage_http_client().await {
                 Ok(client) => fetch_usage_for_auth(&client, auth).await,
                 Err(error) => Err(error),
             },
@@ -193,7 +195,7 @@ impl AccountUsageCache {
             usage_auth_bytes(codex_home)
                 .await
                 .ok()
-                .map(|bytes| crate::fs_util::sha256_hex(&bytes)),
+                .map(|(_, fingerprint)| fingerprint),
         );
         if generation != self.auth_generation {
             bail!("官方登录状态已变化，请重新读取额度");
@@ -311,12 +313,27 @@ pub(crate) async fn query_snapshot(
     }
 }
 
-fn account_usage_http_client() -> Result<Client> {
+fn account_usage_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(ACCOUNT_USAGE_CONNECT_TIMEOUT)
-        .build()
-        .context("创建官方额度网络客户端失败")
+}
+
+async fn account_usage_http_client() -> Result<Client> {
+    use crate::system_proxy_client::SystemProxyClient;
+
+    static CLIENT: tokio::sync::OnceCell<SystemProxyClient> = tokio::sync::OnceCell::const_new();
+    let client = CLIENT
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                SystemProxyClient::new_blocking(account_usage_client_builder)
+            })
+            .await
+            .context("官方额度网络客户端构建任务异常退出")?
+            .context("创建官方额度网络客户端失败")
+        })
+        .await?;
+    Ok(client.current(USAGE_ENDPOINTS[0]).await)
 }
 
 fn account_usage_failure_backoff(consecutive_failures: u32) -> Duration {

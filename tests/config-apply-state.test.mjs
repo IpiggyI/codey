@@ -3,7 +3,7 @@ import test from "node:test";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
 const {
-  reconcileConfigApply, configApplyNotice, configApplyPending, configApplyBannerVisible, configApplyCompletionNotice,
+  reconcileConfigApply, configApplyNotice, configApplyPending, configApplyFailureToast, configApplyCompletionNotice,
 } = await loadTypeScriptModule(new URL("../src/configApply.ts", import.meta.url));
 const { reconcileRuntimeStatus } = await loadTypeScriptModule(new URL("../src/runtimeStatusSnapshot.ts", import.meta.url));
 const { createStatusPollScheduler, createStatusPollTask } = await loadTypeScriptModule(new URL("../src/runtimeStatusPollScheduler.ts", import.meta.url));
@@ -76,23 +76,29 @@ test("pending, failure and restart messages distinguish saving from applying", (
   assert.equal(configApplyNotice({ revision: 1, state: "saved" }).text, "配置已保存");
 });
 
-test("the status banner hides while pending or after success and shows failures", () => {
-  for (const state of ["applied", "saved", "restart_required"]) {
-    assert.equal(configApplyBannerVisible({ revision: 1, state }, null), false, state);
+test("the failure toast only reports failures or unconfirmed application, deduplicated per failure", () => {
+  for (const state of ["applied", "saved", "restart_required", "pending"]) {
+    assert.equal(configApplyFailureToast({ revision: 1, state }, null), null, state);
   }
-  assert.equal(configApplyBannerVisible({ revision: 1, state: "pending" }, null), false);
-  assert.equal(configApplyBannerVisible({ revision: 1, state: "failed", error: "连接中断" }, null), true);
-  assert.equal(configApplyBannerVisible({ revision: 1, state: "pending" }, "暂时无法确认"), true);
-  assert.equal(configApplyBannerVisible(null, null), false);
-  assert.equal(configApplyBannerVisible(undefined, "暂时无法确认"), false);
+  const failed = configApplyFailureToast({ revision: 1, state: "failed", error: " 连接中断 " }, null);
+  assert.deepEqual(failed, { signature: "failed:1:连接中断", title: "配置已保存，但未能完全应用", text: "连接中断", retry: false });
+  assert.equal(configApplyFailureToast({ revision: 1, state: "failed" }, null).text, "请检查 Codex 状态后重试");
+  // 同一失败的签名不变；新的修订号产生新签名。
+  assert.equal(configApplyFailureToast({ revision: 1, state: "failed", error: "连接中断" }, null).signature, failed.signature);
+  assert.notEqual(configApplyFailureToast({ revision: 2, state: "failed", error: "连接中断" }, null).signature, failed.signature);
+  const unconfirmed = configApplyFailureToast({ revision: 1, state: "pending" }, "暂时无法确认");
+  assert.equal(unconfirmed.title, "配置应用状态未确认");
+  assert.equal(unconfirmed.text, "暂时无法确认");
+  assert.equal(unconfirmed.retry, true);
+  assert.equal(configApplyFailureToast(null, null), null);
+  assert.equal(configApplyFailureToast(undefined, "暂时无法确认"), null);
 });
 
 test("completing an application this session saw as pending reports the result once", () => {
   const pending = { revision: 3, state: "pending" };
   assert.deepEqual(configApplyCompletionNotice(pending, { revision: 3, state: "applied" }), { tone: "success", text: "配置已保存并应用" });
-  const failed = configApplyCompletionNotice(pending, { revision: 4, state: "failed", error: "连接中断" });
-  assert.equal(failed.tone, "error");
-  assert.match(failed.text, /连接中断/);
+  // 失败由浮动失败提示展示，完成提示不再重复报告。
+  assert.equal(configApplyCompletionNotice(pending, { revision: 4, state: "failed", error: "连接中断" }), null);
   assert.equal(configApplyCompletionNotice(pending, { revision: 4, state: "pending" }), null);
   assert.equal(configApplyCompletionNotice(pending, { revision: 2, state: "applied" }), null);
   assert.equal(configApplyCompletionNotice(undefined, { revision: 3, state: "applied" }), null);

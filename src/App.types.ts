@@ -1,4 +1,3 @@
-import type { CrashpadPendingStats, TraceLogStats } from "./traceLogTypes";
 import type { NotificationChannel } from "./notifications/types";
 
 export type UpstreamProtocol =
@@ -72,8 +71,6 @@ export type Config = {
   declaredOfficialModelsByProvider: Record<string, string[]>;
   upstreamModelsByProvider: Record<string, string[]>;
   defaultModel: string;
-  disableTraceLogWrites: boolean;
-  protectCrashpadPending: boolean;
   slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
@@ -164,10 +161,6 @@ export type RuntimeStatus = {
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;
   activeNotificationChannelCount?: number;
-  traceLogWriteProtectionActive?: boolean;
-  crashpadDiskProtectionActive?: boolean;
-  traceLogStats?: TraceLogStats;
-  crashpadPendingStats?: CrashpadPendingStats;
   channelNotice?: string | null;
 };
 
@@ -185,7 +178,6 @@ export type PluginMarketplaceStatus = {
   configuredRemote?: boolean;
   configChanged?: boolean;
   managedConfigCompatible?: boolean;
-  computerUse?: { supported: boolean; ready: boolean };
   message?: string;
 };
 
@@ -318,32 +310,6 @@ export type Confirmation = {
   description: string;
   confirmLabel: string;
   run: () => void;
-};
-
-export type TraceLogCleanup = {
-  databasesFound: number;
-  databasesCleaned: number;
-  rowsDeleted: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-};
-
-export type CrashpadCleanup = {
-  directoriesFound: number;
-  reportsFound: number;
-  reportsDeleted: number;
-  filesFound: number;
-  filesDeleted: number;
-  orphanFilesDeleted: number;
-  unmanagedFiles: number;
-  skippedRecentReports: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-  limitApplied: boolean;
-  stillOverLimit: boolean;
-  errors: string[];
 };
 
 export type SubagentRuntimeChannel = "file" | "override" | "hook";

@@ -562,10 +562,17 @@ test("后台轮询返回的 null 也会清除之间由渠道列表设置的回�
 test("未被接纳的运行状态响应不触发回退提示回调", async (context) => {
   const poll = runtimeStatusPolling(context);
   const seen = [];
-  const hook = poll.render({ active: false, onStatusResponse: (next) => seen.push(next) });
-  const pending = hook.refreshStatus();
+  const options = { onStatusResponse: (next) => seen.push(next) };
+  // 面板可见时发出的请求，在面板隐藏后才返回：响应不被接纳。
+  const pending = poll.render(options).refreshStatus();
+  poll.render({ ...options, active: false });
   poll.requests.at(-1).resolve({ running: true, channelNotice: "x" });
   await pending;
+  assert.deepEqual(seen, []);
+  // 面板隐藏期间不发新请求，直接返回当前快照。
+  const requestCount = poll.requests.length;
+  await poll.render({ ...options, active: false }).refreshStatus();
+  assert.equal(poll.requests.length, requestCount);
   assert.deepEqual(seen, []);
 });
 

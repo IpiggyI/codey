@@ -47,7 +47,7 @@ Windows 上可直接跑该 `ps1`，但须先在源码树执行 `pnpm run vite:bu
 
 清理失败时，脚本输出残留目录及失败原因，并返回退出码 1。原构建失败原因仍保留在 `NSIS_FAIL:` 中。已经交付到 Downloads 的安装包不会删除；此时输出其路径，但不输出 `NSIS_OK:`。
 
-`-ComputerUseGo` 和 `-RunComputerUseTests` 保持原有用法。可选的 Computer Use 测试仍执行 `cargo test -p codey computer_use::tests --locked`。仅在这次测试期间设置 `CARGO_PROFILE_TEST_DEBUG=0` 和 `CARGO_PROFILE_TEST_INCREMENTAL=false`，测试结束后恢复原环境值，再编译发布版本。
+打包脚本只编译发布版本，不运行 cargo 测试，也不准备 Go 工具链。
 
 ## 处理中断残留
 
@@ -62,6 +62,6 @@ Remove-WindowsPackDirectory -WorkRoot (Join-Path $env:TEMP 'codey-windows-pack')
 
 ## 清理回归验证
 
-在 Windows 仓库根运行 `node --test tests/windows-pack-lifecycle.test.mjs`。测试替换编译工具和安装包大小门槛，使用独立临时目录与 KB 级文件，验证交付、失败收尾、并发隔离、路径保护和测试环境恢复；不执行真实编译或打包。可用 `CODEY_PACK_TEST_POWERSHELL` 指定 PowerShell 可执行文件，默认使用 Windows PowerShell 5.1 的 `powershell.exe`。
+在 Windows 仓库根运行 `node --test tests/windows-pack-lifecycle.test.mjs`。测试替换编译工具和安装包大小门槛，使用独立临时目录与 KB 级文件，验证交付、失败收尾、并发隔离和路径保护；不执行真实编译或打包。可用 `CODEY_PACK_TEST_POWERSHELL` 指定 PowerShell 可执行文件，默认使用 Windows PowerShell 5.1 的 `powershell.exe`。
 
 源码位于 UNC 路径时，测试还从该真实 UNC 当前目录启动夹具，分别验证成功和编译失败后的收尾。源码位于本机磁盘时，可用 `CODEY_PACK_TEST_UNC_CWD` 指定一个可访问的 UNC 目录；没有 UNC 目录时，这两项明确跳过。打包及清理要求当前目录属于文件系统提供程序，恢复目录和路径检查都使用其实际文件系统路径。

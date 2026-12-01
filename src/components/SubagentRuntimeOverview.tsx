@@ -491,7 +491,7 @@ export function SubagentRuntimeOverviewSection({
 
   return (
     <details
-      className={`${SECTION_GROUP_CLASS} rounded-lg border border-default px-3 py-2.5`}
+      className={`${SECTION_GROUP_CLASS} rounded-[12px] bg-[var(--codey-panel)] px-3 py-2.5`}
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className={SUMMARY_CLASS}>

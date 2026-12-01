@@ -64,14 +64,9 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.match(inject, /scheduleScan\(element\)/);
   assert.match(inject, /const mountedButtonIsUsable = \(button\) =>/);
   assert.match(inject, /if \(mountedButtonIsUsable\(existingButton\)\) return;/);
-  assert.match(inject, /button\.nextElementSibling === button\.__codeyHeaderAnchor/);
-  assert.match(inject, /const isTopChromeMountTarget = \(element\) =>/);
+  assert.match(inject, /button\.nextElementSibling === button\.__codeyRailAnchor/);
+  assert.doesNotMatch(inject, /const isTopChromeMountTarget = \(element\) =>/);
   assert.match(inject, /const visibleMountRect = \(element\) =>/);
-  assert.match(inject, /return \{ control, right: rect\.right \};/);
-  assert.doesNotMatch(
-    inject,
-    /control\.getBoundingClientRect\(\)\.right > rightmost\.getBoundingClientRect\(\)\.right/,
-  );
   assert.doesNotMatch(inject, /querySelector\("main"\)/);
   assert.match(inject, /headerMountDirty = true/);
   assert.match(inject, /window\.__codeyRendererInvalidateHeaderMount = invalidateHeaderMount/);
@@ -167,7 +162,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     /flushThreadUpdatedAtFetch[\s\S]*queryWithin\(document, "\[data-app-action-sidebar-thread-row\]"\)/,
   );
   const sessionObserverBody = sessionTools.match(
-    /const handleSessionToolMutationsImpl = \(mutations\) => \{([\s\S]*?)\n  \};\n  const sessionToolMutationOptions/,
+    /const handleSessionToolMutationsImpl = \(mutations[^)]*\) => \{([\s\S]*?)\n  \};\n  const sessionToolMutationOptions/,
   )?.[1] ?? "";
   assert.match(sessionObserverBody, /addPendingScanRoot\(threadRow\)/);
   assert.match(sessionObserverBody, /syncConversationRichTooltipOpen\(target\)/);
@@ -202,7 +197,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.match(petShield, /if \(!enabled\) \{/);
   assert.match(bridge, /window\.__codeyMutationDispatcher = Object\.freeze/);
   assert.match(bridge, /const createShieldLifecycle = \(\{/);
-  assert.match(bridge, /const controlsWithin = \(root, selector\) =>/);
+  assert.doesNotMatch(bridge, /const controlsWithin = \(root, selector\) =>/);
   assert.doesNotMatch(petShield, /const controlsWithin = \(root, selector\) =>/);
   assert.match(petShield, /__codeyMutationDispatcher\?\.createShieldLifecycle/);
   assert.match(securityShield, /__codeyMutationDispatcher\.subscribe/);
@@ -354,146 +349,8 @@ test("locale bootstrap patches Statsig instances added in place without a 50ms b
   assert.equal(window.__codeyDefaultChineseLocale.snapshot().statsigClientsPatched, 2);
 });
 
-test("plugin bridge fast-paths unrelated IPC payloads without a DOM observer", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const nativeCalls = [];
-  const localCalls = [];
-  const window = {
-    __codeyCall: async (...args) => {
-      localCalls.push(args);
-      return {
-        plugins: [{
-          id: "local-tool@local",
-          marketplaceName: "local",
-          name: "local-tool",
-        }],
-      };
-    },
-    clearTimeout() {},
-    dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView(...args) {
-        nativeCalls.push(args);
-        return Promise.resolve({
-          plugins: [{
-            hidden: true,
-            id: "remote-tool@remote",
-            marketplace: "remote",
-            name: "remote-tool",
-          }],
-        });
-      },
-    },
-    setTimeout() {
-      return 1;
-    },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {
-      constructor(type, options = {}) {
-        this.type = type;
-        this.detail = options.detail;
-      }
-    },
-    console,
-    window,
-  });
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(localCalls.length, 0);
-
-  const cyclicPayload = { channel: "thread-update" };
-  cyclicPayload.self = cyclicPayload;
-  await window.electronBridge.sendMessageFromView(cyclicPayload);
-  assert.equal(nativeCalls[0][0], cyclicPayload);
-  assert.equal(localCalls.length, 0);
-
-  const response = await window.electronBridge.sendMessageFromView({
-    channel: "list-plugins",
-    options: { includeHidden: false, includeRemote: false },
-  });
-  assert.equal(localCalls.length, 1);
-  assert.equal(localCalls[0][0], "/plugins/list");
-  assert.equal(nativeCalls[1][0].options.includeHidden, true);
-  assert.equal(nativeCalls[1][0].options.includeRemote, true);
-  assert.equal(response.plugins[0].hidden, false);
-  assert.equal(response.plugins.some((plugin) => plugin.id === "local-tool@local"), true);
-
-  await window.electronBridge.sendMessageFromView({
-    channel: "invoke",
-    payload: {
-      method: "list-plugins",
-      options: { includeHidden: false, includeRemote: false },
-    },
-  });
-  assert.equal(localCalls.length, 2);
-  assert.equal(nativeCalls[2][0].payload.options.includeHidden, true);
-  assert.equal(nativeCalls[2][0].payload.options.includeRemote, true);
-
-  await window.electronBridge.sendMessageFromView({
-    type: "invoke",
-    payload: {
-      request: {
-        method: "list-plugins",
-        options: { includeHidden: false, includeRemote: false },
-      },
-    },
-  });
-  assert.equal(localCalls.length, 3);
-  assert.equal(nativeCalls[3][0].payload.request.options.includeHidden, true);
-  assert.equal(nativeCalls[3][0].payload.request.options.includeRemote, true);
-
-  const cyclicPluginPayload = {
-    channel: "list-plugins",
-    options: { includeHidden: false },
-  };
-  cyclicPluginPayload.self = cyclicPluginPayload;
-  await window.electronBridge.sendMessageFromView(cyclicPluginPayload);
-  assert.equal(localCalls.length, 4);
-  assert.equal(nativeCalls[4][0].options.includeHidden, true);
-  assert.equal(nativeCalls[4][0].self, nativeCalls[4][0]);
-
-  const throwingPayload = {};
-  Object.defineProperty(throwingPayload, "channel", {
-    enumerable: true,
-    get() {
-      throw new Error("hostile getter");
-    },
-  });
-  await window.electronBridge.sendMessageFromView(throwingPayload);
-  assert.equal(nativeCalls[5][0], throwingPayload);
-  assert.equal(localCalls.length, 4);
-
-  assert.doesNotMatch(source, /JSON\.stringify\(args\)/);
-  assert.doesNotMatch(source, /new MutationObserver/);
-  assert.match(source, /directRequestKeys/);
-  assert.match(source, /bridgeRetryDelay = Math\.min\(bridgeRetryDelay \* 2, 2_000\)/);
-  assert.match(source, /const delay = fastRetry \? bridgeRetryDelay : 30_000/);
-
-  const replacementCalls = [];
-  window.electronBridge.sendMessageFromView = (...args) => {
-    replacementCalls.push(args);
-    return Promise.resolve({ plugins: [] });
-  };
-  vm.runInNewContext(source, {
-    CustomEvent: class {},
-    console,
-    window,
-  });
-  await window.electronBridge.sendMessageFromView({
-    channel: "list-plugins",
-    options: { includeHidden: false },
-  });
-  assert.equal(localCalls.length, 5);
-  assert.equal(replacementCalls[0][0].options.includeHidden, true);
-});
-
-test("plugin fetch wrapper returns unrelated native requests without promise or header work", async () => {
-  const [bridgeSource, source] = await Promise.all([
-    readSource("public/codey-bridge.js"),
-    readSource("public/plugin-marketplace-fix.js"),
-  ]);
+test("shared fetch wrapper returns unrelated native requests without promise or header work", async () => {
+  const bridgeSource = await readSource("public/codey-bridge.js");
   const nativeResponse = {
     headers: {
       get() {
@@ -506,11 +363,6 @@ test("plugin fetch wrapper returns unrelated native requests without promise or 
   const window = {
     clearTimeout() {},
     dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ status: "ok" });
-      },
-    },
     fetch(...args) {
       fetchCalls.push(args);
       return nativePromise;
@@ -527,7 +379,10 @@ test("plugin fetch wrapper returns unrelated native requests without promise or 
     window,
   };
   vm.runInNewContext(bridgeSource, sandbox);
-  vm.runInNewContext(source, sandbox);
+  window.__codeySharedRuntime.registerFetchInterceptor(
+    "test-specific-endpoint",
+    (next, url) => (String(url).includes("/internal-only") ? Promise.resolve(null) : next()),
+  );
   assert.equal(window.__codeySharedRuntime.fetchSnapshot().interceptorCount, 1);
 
   const result = window.fetch("https://api.example/conversation", {
@@ -545,254 +400,6 @@ test("plugin fetch wrapper returns unrelated native requests without promise or 
   assert.equal(objectBodyResult, nativePromise);
   assert.equal(await objectBodyResult, nativeResponse);
   assert.equal(fetchCalls.length, 2);
-});
-
-test("plugin bridge reports effective only after the runtime method is patched", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const events = [];
-  const window = {
-    __codeyInjectionStatus: {
-      "plugin-marketplace-compatibility": {
-        status: "pending",
-        detail: null,
-        error: null,
-      },
-    },
-    clearTimeout() {},
-    dispatchEvent(event) {
-      events.push(event);
-    },
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ status: "ok" });
-      },
-    },
-    setTimeout() {
-      return 1;
-    },
-  };
-  window.window = window;
-
-  vm.runInNewContext(source, {
-    CustomEvent: class {
-      constructor(type, options = {}) {
-        this.type = type;
-        this.detail = options.detail;
-      }
-    },
-    console,
-    window,
-  });
-
-  const status = window.__codeyInjectionStatus["plugin-marketplace-compatibility"];
-  assert.equal(window.electronBridge.sendMessageFromView.__codeyPatched, true);
-  assert.equal(status.status, "effective");
-  assert.equal(status.detail, "插件市场桥接已接管");
-  assert.equal(status.error, null);
-  assert.equal(events.length, 1);
-  assert.equal(events[0].type, "codey-injection-status-changed");
-  assert.equal(events[0].detail.status, "effective");
-});
-
-test("plugin bridge does not report a frozen native bridge as patched", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const events = [];
-  let retries = 0;
-  const native = () => Promise.resolve({ status: "ok" });
-  const window = {
-    __codeyInjectionStatus: {
-      "plugin-marketplace-compatibility": { status: "pending", detail: null, error: null },
-    },
-    clearTimeout() {},
-    dispatchEvent(event) { events.push(event); },
-    electronBridge: Object.freeze({ sendMessageFromView: native }),
-    setTimeout() { retries += 1; return 1; },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {
-      constructor(type, options = {}) {
-        this.type = type;
-        this.detail = options.detail;
-      }
-    },
-    console,
-    window,
-  });
-  const status = window.__codeyInjectionStatus["plugin-marketplace-compatibility"];
-  assert.equal(window.electronBridge.sendMessageFromView, native);
-  assert.equal(status.status, "inactive");
-  assert.equal(status.detail, "Codex 插件桥接不可替换，桥接兼容未生效");
-  assert.equal(events.at(-1).detail.status, "inactive");
-  assert.equal(retries, 0, "a frozen bridge is not retried");
-});
-
-test("local plugins are merged only into plugin lists, not other nested arrays", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const window = { clearTimeout() {}, dispatchEvent() {}, setTimeout() { return 1; } };
-  window.window = window;
-  vm.runInNewContext(source, { CustomEvent: class {}, console, window });
-  window.__codeyLocalPlugins = [{ id: "local@codey", name: "local", marketplaceName: "codey" }];
-  const patched = window.__codeyPatchPluginResponse({
-    marketplaces: [{
-      name: "openai-curated",
-      plugins: [{ id: "a@openai-curated", name: "a", interface: { capabilities: ["Read"], screenshots: [] } }],
-    }],
-  });
-  assert.equal(patched.marketplaces.length, 1);
-  const [plugin, local] = patched.marketplaces[0].plugins;
-  assert.equal(JSON.stringify(plugin.interface.capabilities), "[\"Read\"]");
-  assert.equal(plugin.interface.screenshots.length, 0);
-  assert.equal(local.id, "local@codey");
-  const flat = window.__codeyPatchPluginResponse([{ id: "remote", name: "remote", hidden: true }]);
-  assert.equal(flat.some((entry) => entry.id === "local@codey"), true);
-});
-
-test("a stalled local plugin refresh cannot block the native marketplace list", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  let timeoutCallback;
-  const window = {
-    __codeyCall() {
-      return new Promise(() => {});
-    },
-    clearTimeout() {},
-    dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ plugins: [{ id: "native-tool", hidden: true }] });
-      },
-    },
-    setTimeout(callback) {
-      timeoutCallback = callback;
-      return 1;
-    },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {},
-    console,
-    window,
-  });
-
-  const responsePromise = window.electronBridge.sendMessageFromView({
-    channel: "list-plugins",
-  });
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(typeof timeoutCallback, "function");
-  timeoutCallback();
-  const response = await responsePromise;
-  assert.equal(response.plugins[0].hidden, false);
-});
-
-test("ordinary conversation app requests do not refresh the local plugin marketplace", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const localCalls = [];
-  const window = {
-    __codeyCall(...args) {
-      localCalls.push(args);
-      return Promise.resolve({ plugins: [] });
-    },
-    clearTimeout() {},
-    dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ status: "ok" });
-      },
-    },
-    setTimeout() {
-      return 1;
-    },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {},
-    console,
-    window,
-  });
-
-  await window.electronBridge.sendMessageFromView({
-    type: "mcp-request",
-    request: {
-      id: "tool-call-1",
-      method: "tools/call",
-      params: { name: "calendar_lookup" },
-    },
-  });
-  await window.electronBridge.sendMessageFromView({
-    channel: "thread-update",
-    payload: { text: "please use the installed app" },
-  });
-  assert.equal(localCalls.length, 0);
-});
-
-test("plugin response normalization handles cyclic bridge payloads", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const window = {
-    __codeyLocalPlugins: [],
-    clearTimeout() {},
-    dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ status: "ok" });
-      },
-    },
-    setTimeout() {
-      return 1;
-    },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {},
-    console,
-    window,
-  });
-  const response = { plugins: [{ id: "local", hidden: true }] };
-  response.self = response;
-
-  const patched = window.__codeyPatchPluginResponse(response);
-
-  assert.equal(patched.self, patched);
-  assert.equal(patched.plugins[0].hidden, false);
-});
-
-test("plugin mutations queue one trailing list refresh while a refresh is in flight", async () => {
-  const source = await readSource("public/plugin-marketplace-fix.js");
-  const listResolvers = [];
-  let listCalls = 0;
-  const window = {
-    __codeyCall() {
-      listCalls += 1;
-      return new Promise((resolve) => listResolvers.push(resolve));
-    },
-    clearTimeout() {},
-    dispatchEvent() {},
-    electronBridge: {
-      sendMessageFromView() {
-        return Promise.resolve({ status: "ok" });
-      },
-    },
-    setTimeout() {
-      return 1;
-    },
-  };
-  window.window = window;
-  vm.runInNewContext(source, {
-    CustomEvent: class {},
-    console,
-    window,
-  });
-
-  await window.electronBridge.sendMessageFromView({ method: "install-plugin" });
-  assert.equal(listCalls, 1);
-  await window.electronBridge.sendMessageFromView({ method: "uninstall-plugin" });
-  assert.equal(listCalls, 1);
-  listResolvers.shift()({ plugins: [] });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(listCalls, 2);
-
-  listResolvers.shift()({ plugins: [] });
-  await Promise.resolve();
 });
 
 test("adjacent message rows are collected from live sibling collections", async () => {

@@ -324,7 +324,7 @@ pub(crate) fn rewrite_if_unchanged(
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut output = options.open(&temporary)?;
+        let mut output = io::BufWriter::new(options.open(&temporary)?);
         serde_json::to_writer(
             &mut output,
             &RolloutRecovery {
@@ -335,7 +335,8 @@ pub(crate) fn rewrite_if_unchanged(
                 replacement: std::str::from_utf8(contents)?,
             },
         )?;
-        output.sync_all()?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
         drop(output);
         let mut current = fs::OpenOptions::new()
             .read(true)

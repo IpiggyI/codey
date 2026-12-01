@@ -58,6 +58,60 @@ test("26.1111 team catalog query delegates filtering and preserves caller and pr
   assert.deepEqual(logs, []);
 });
 
+test("rspack hosted model/list query rewrites local catalog replies before caching", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'const q=({additionalAvailableModels:e,authMethod:t,hostId:l,includeUltraReasoningEffort:r=!0,limit:i,teamCatalog:d,conversationId:f},{get:h,queryClient:g,scope:v})=>{',
+    'let isTeam=null!=d,E=(0,p.cc)(l,d),W=r&&h(M.JW,"1186680773");',
+    'return{queryKey:["models","list",l],queryFn:async({queryKey:e,signal:t})=>{',
+    'let r=(0,u.V)(v,l),o=[],a=null;',
+    'do{t.throwIfAborted();let e=await r.sendRequest("model/list",{modelProvider:void 0,includeHidden:!0,cursor:a,limit:i??100},{priority:"interactive"});',
+    'if(null!=i)return e;o.push(...e.data),a=e.nextCursor}while(null!=a)return{data:o,nextCursor:null}},',
+    'select:({data:n})=>({models:n,includeUltraReasoningEffort:W,isCustomModelProvider:E})}};',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-hosted-model-list*/"));
+  assert.equal(patch(patched), null, "hosted model/list query patch is idempotent");
+
+  const rewrites = [];
+  globalThis.__codeyModelWhitelistPatch = {
+    rewriteIncomingResult: (method, value, hostId) => {
+      rewrites.push({ method, hostId, count: value.data.length });
+      return hostId === "local"
+        ? { ...value, data: value.data.map((entry) => ({ ...entry, displayName: entry.model.toUpperCase() })) }
+        : value;
+    },
+  };
+  let pages = [
+    { data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: "c2" },
+    { data: [{ model: "gpt-6-luna", displayName: "GPT-6-Luna" }], nextCursor: null },
+  ];
+  const makeQuery = Function("p", "M", "u", `${patched};return q`)(
+    { cc: () => true },
+    { JW: "gate" },
+    {
+      V: () => ({
+        sendRequest: async () => pages.shift(),
+      }),
+    },
+  );
+  const signal = { throwIfAborted() {} };
+
+  const paginated = await makeQuery({ hostId: "local", limit: null, teamCatalog: null }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(paginated.data.map((m) => m.displayName), ["GPT-6.2-SOL", "GPT-6-LUNA"]);
+  assert.deepEqual(rewrites, [{ method: "model/list", hostId: "local", count: 2 }]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const singlePage = await makeQuery({ hostId: "local", limit: 100, teamCatalog: null }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(singlePage.data.map((m) => m.displayName), ["GPT-6.2-SOL"]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const teamResult = await makeQuery({ hostId: "local", limit: 100, teamCatalog: "team-1" }, { get: () => false }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(teamResult.data.map((m) => m.displayName), ["GPT-6.2-Sol"], "team catalog queries are left untouched");
+  assert.equal(rewrites.length, 2);
+  assert.deepEqual(logs, []);
+});
+
 test("26.1111 memoized tier state retains denial and trigger availability retains the hidden-label condition", async () => {
   const { logs, patch } = await installPatch();
   const state = 'function hook(g,w,f,o){let n,u,d=[];d[3]!==f||d[4]!==w||d[5]!==g?(n=g&&!w&&null!=f?(0,o.W6)(f):null,d[3]=f,d[4]=w,d[5]=g,d[6]=n):n=d[6];let b=n;return d[7]!==w||d[8]!==b?(u={serviceTierAccess:b,isLoading:w},d[7]=w,d[8]=b,d[9]=u):u=d[9],u}';
@@ -212,6 +266,9 @@ test("rspack checkout prewarm and avatar overlay prewarm stay off until shown", 
 
   const runtime = '(0,u.useEffect)(()=>{l||t0.O1.dispatchMessage("electron-avatar-overlay-restore-ready",{onDemandEnabled:k,shouldPrewarmAvatarOverlay:t&&eP})},[k,t,l,eP]);';
   assert.match(patch(runtime), /\{onDemandEnabled:k,shouldPrewarmAvatarOverlay:!1\}/);
+  // Codex 26.1120 起页面只发送 onDemandEnabled，主进程不再预热隐藏浮窗。
+  const runtime1120 = '(0,h.useEffect)(()=>{o||t9.O1.dispatchMessage("electron-avatar-overlay-restore-ready",{onDemandEnabled:O})},[O,o]);';
+  assert.equal(patch(runtime1120), null);
   assert.deepEqual(logs, []);
 });
 
@@ -285,14 +342,40 @@ test("rspack CheckoutPersonalWebviewHost skips background prewarm and renders on
 test("rspack performance gates cap pierre workers and skip orbit preload, route prefetch, LoAF observers, and pending sampler", async () => {
   const { logs, patch } = await installPatch();
 
-  // 1. Pierre syntax highlight worker pool: poolSize 4 -> 1; poolSize 1 stays untouched.
-  const pierreUrl = "app://-/assets/async/517695.46b78d24c8.js";
-  const pierreSource = "function k(){return{}}function render(){let t={workerFactory:k,poolSize:4,totalASTLRUCacheSize:100};return t}";
+  // 1. Pierre syntax highlight worker pool: poolSize 2/4 -> 1 and totalASTLRUCacheSize 100 -> 32; Shiki tokenizeTimeLimit 0 -> 250.
+  const pierreUrl = "app://-/assets/async/660852.c4b8f73f76.js";
+  const pierreSource = "function k(){return{}}function render(){let t={workerFactory:k,poolSize:2,totalASTLRUCacheSize:100};return t}";
   const patchedPierre = patch(pierreSource, pierreUrl);
   assert.ok(patchedPierre?.includes("/*codey-pierre-pool-size*/1"));
   assert.equal(patch(patchedPierre, pierreUrl), null);
-  assert.equal(Function(`${patchedPierre};return render()`)().poolSize, 1);
-  assert.equal(patch(pierreSource.replace("poolSize:4", "poolSize:1"), pierreUrl), null);
+  const pierreCfg = Function(`${patchedPierre};return render()`)();
+  assert.equal(pierreCfg.poolSize, 1);
+  assert.equal(pierreCfg.totalASTLRUCacheSize, 32);
+  for (const cacheSize of [100, 32]) {
+    const singleWorker = pierreSource.replace("poolSize:2", "poolSize:1").replace("Size:100", `Size:${cacheSize}`);
+    const patchedSingleWorker = patch(singleWorker, pierreUrl);
+    assert.ok(patchedSingleWorker?.includes("/*codey-pierre-pool-size*/1,totalASTLRUCacheSize:32"));
+    assert.equal(patch(patchedSingleWorker, pierreUrl), null);
+  }
+
+  for (const [shikiUrl, shikiSource] of [
+    [
+      "app://-/assets/async/625546.e2f9da89f8.js",
+      'function K(e,t,i,n){return{lang:e,..."string"==typeof t?{theme:t}:{themes:t},defaultColor:!1,cssVariablePrefix:(0,n.D)("token"),tokenizeMaxLineLength:i,tokenizeTimeLimit:0}}',
+    ],
+    [
+      "app://-/assets/async/76322.eaa934f410.js",
+      'function K(e,t,i,N){return{lang:e,..."string"==typeof t?{theme:t}:{themes:t},defaultColor:!1,cssVariablePrefix:N("token"),tokenizeMaxLineLength:i,tokenizeTimeLimit:0}}',
+    ],
+  ]) {
+    const patchedShiki = patch(shikiSource, shikiUrl);
+    assert.ok(patchedShiki?.includes("/*codey-shiki-tokenize-time-limit*/250"), shikiUrl);
+    assert.equal(patch(patchedShiki, shikiUrl), null);
+    const opts = Function(
+      `${patchedShiki};return K("ts","dark",20000,Object.assign((s)=>s,{D:(s)=>s}))`,
+    )();
+    assert.equal(opts.tokenizeTimeLimit, 250);
+  }
 
   // 2. Orbit character preload iframe: d() becomes a callable no-op while preserving Oz/iE.
   const orbitUrl = "app://-/assets/async/198194.4d5c9b6c90.js";
@@ -333,7 +416,68 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   );
   assert.equal(prefetchCalls, 0);
 
-  // 4. Sentry LoAF + longtask observer: neither PerformanceObserver nor nZ("longtask") runs, while sibling steps still execute.
+  // 4. Orbit navigation startup prefetch: effect body becomes a no-op while preserving hook slots.
+  const orbitNavSource = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);Promise.all([t.e(1)]).then(t.bind(t,"njHN")).catch(()=>void 0)}()}function run(eU,l,c,b,n,V){let O,H;let eZ=(0,l._U)(c.G,{name:"orbit.navigation"})?.isCapable;eU[18]!==eZ?(O=()=>{eZ&&(b.$O.prefetch(),n.e(271496).then(n.bind(n,"gjBn")).catch(()=>void 0),(0,V.Wy)().catch(()=>void 0))},H=[eZ],eU[18]=eZ,eU[19]=O,eU[20]=H):(O=eU[19],H=eU[20]);O();return H}';
+  const patchedOrbitNav = patch(orbitNavSource, "app://-/assets/async/554595.c9f05dac4c.js");
+  assert.ok(patchedOrbitNav?.includes("/*codey-orbit-nav-prefetch-skip*/"));
+  assert.ok(patchedOrbitNav?.includes("/*codey-startup-prefetch-skip*/"));
+  assert.equal(patch(patchedOrbitNav, "app://-/assets/async/554595.c9f05dac4c.js"), null);
+  let orbitNavCalls = 0;
+  const orbitDeps = Function(`${patchedOrbitNav};return run`)()(
+    Array(25).fill(Symbol.for("react.memo_cache_sentinel")),
+    { _U: () => ({ isCapable: true }) },
+    { G: {} },
+    { $O: { prefetch() { orbitNavCalls += 1; } } },
+    { e() { orbitNavCalls += 1; return Promise.resolve(); }, bind() {} },
+    { Wy: async () => { orbitNavCalls += 1; } },
+  );
+  assert.equal(orbitNavCalls, 0);
+  assert.deepEqual(orbitDeps, [true]);
+
+  // 5. Frame gap / event observer (jgoj): Z() returns inert handle without starting rAF or PerformanceObserver.
+  const frameGapUrl = "app://-/assets/async/366996.9782070574.js";
+  const frameGapSource = 'let i,r,o,a=new Set;function s(e,t){return new PerformanceObserver(t)}function l(e){for(let t of e)if(t instanceof PerformanceEventTiming&&t.interactionId>0)return}function c(){}function u(){r=requestAnimationFrame(u)}const mod={R:s,$renamed:function(e){return 0===a.size&&(i=s("event",l),document.addEventListener("visibilitychange",u),u()),a.add(e),{eventsSupported:null!=i,stop:()=>{a.has(e)&&(null!=i&&l(i.takeRecords()),a.delete(e),0===a.size&&(i?.disconnect(),i=void 0,document.removeEventListener("visibilitychange",u),c()))}}}};const cfg={durationThreshold:16};';
+  const patchedFrameGap = patch(frameGapSource, frameGapUrl);
+  assert.ok(patchedFrameGap?.includes("/*codey-frame-gap-observer-skip*/"));
+  assert.equal(patch(patchedFrameGap, frameGapUrl), null);
+  let rafCalls = 0;
+  let poCalls = 0;
+  const frameGapMod = Function("PerformanceObserver", "requestAnimationFrame", "document", `${patchedFrameGap};return mod`)(
+    class { constructor() { poCalls += 1; } },
+    () => { rafCalls += 1; return 1; },
+    { addEventListener() { rafCalls += 1; }, removeEventListener() {} },
+  );
+  const handle = frameGapMod.$renamed({ event() {}, frame() {} });
+  assert.equal(handle.eventsSupported, false);
+  assert.doesNotThrow(() => handle.stop());
+  assert.equal(rafCalls, 0);
+  assert.equal(poCalls, 0);
+
+  // 6. Startup event observer (HPUJ): skips 30s 16ms PerformanceObserver while preserving deadline lifecycle.
+  const startupEventSource = 'class Startup{constructor(){this.interactions={supported:!1};try{"u">typeof PerformanceObserver&&PerformanceObserver.supportedEntryTypes?.includes("event")&&(this.eventObserver=new PerformanceObserver(e=>this.addEvents(e.getEntries())),this.eventObserver.observe({type:"event",buffered:!0,durationThreshold:16}),this.interactions.supported=!0)}catch{this.eventObserver?.disconnect(),this.eventObserver=void 0}this.deadline=1}}';
+  const patchedStartupEvent = patch(startupEventSource, frameGapUrl);
+  assert.ok(patchedStartupEvent?.includes("/*codey-startup-event-observer-skip*/"));
+  assert.equal(patch(patchedStartupEvent, frameGapUrl), null);
+  let startupPoCalls = 0;
+  const Startup = Function("PerformanceObserver", `${patchedStartupEvent};return Startup`)(
+    Object.assign(class { constructor() { startupPoCalls += 1; } observe() {} }, { supportedEntryTypes: ["event"] }),
+  );
+  const startup = new Startup();
+  assert.equal(startup.deadline, 1);
+  assert.equal(startup.interactions.supported, false);
+  assert.equal(startupPoCalls, 0);
+
+  // 7. Windows Sentry EventLoopBlockRenderer hang detection: skips 500ms IPC heartbeat integration.
+  const hangUrl = "app://-/assets/async/49792.d8d33ace73.js";
+  const hangSource = 'function init(e,added){let n;e.rendererHangDetectionEnabled&&function(i){added.push(i.name)}((n=500,{name:"EventLoopBlockRenderer",setup(){}}))}';
+  const patchedHang = patch(hangSource, hangUrl);
+  assert.ok(patchedHang?.includes("/*codey-hang-detection-skip*/"));
+  assert.equal(patch(patchedHang, hangUrl), null);
+  const addedIntegrations = [];
+  Function(`${patchedHang};return init`)()({ rendererHangDetectionEnabled: true }, addedIntegrations);
+  assert.deepEqual(addedIntegrations, []);
+
+  // 8. Sentry LoAF + longtask observer: neither PerformanceObserver nor nZ("longtask") runs, while sibling steps still execute.
   const sentryUrl = "app://-/assets/async/907538.0572f09d40.js";
   const sentrySource = 'function setup(){let ran=[],u=true,l=true,w={PerformanceObserver:class{constructor(){ran.push("po")}observe(){ran.push("observe")}}},PerformanceObserver={supportedEntryTypes:["long-animation-frame"]},e7="op";nZ=(kind)=>{ran.push(kind)};return o&&n7()&&eC()&&nZ("element"),u&&w.PerformanceObserver&&PerformanceObserver.supportedEntryTypes&&PerformanceObserver.supportedEntryTypes.includes("long-animation-frame")?new PerformanceObserver(e=>{let t=tk();if(t)for(let n of e.getEntries()){n6(t,0,0,{attributes:{[e7]:"auto.ui.browser.metrics"}})}}).observe({type:"long-animation-frame",buffered:!0}):l&&nZ("longtask",({entries:e})=>{let t=tk();if(!t)return;let{op:n,start_timestamp:r}=tA(t);for(let i of e){let a=i.duration;n6(t,0,a,{name:"Main UI thread blocked",op:"ui.long-task",attributes:{[e7]:"auto.ui.browser.metrics"}})}}),_&&ran.push("after"),ran}';
   const patchedSentry = patch(sentrySource, sentryUrl);
@@ -344,7 +488,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   );
   assert.deepEqual(sentryRan, ["element", "after"]);
 
-  // 5. Interaction LoAF + longtask observers: ensureObserver returns false cleanly.
+  // 9. Interaction LoAF + longtask observers: ensureObserver returns false cleanly.
   const interactionUrl = "app://-/assets/async/956370.aff5cce818.js";
   const interactionSource = 'class Tracker{start(){let n=this.ensureObserver("longtask"),i=this.ensureObserver("long-animation-frame");return{longAnimationFrameSupported:i,longTaskSupported:n}}ensureObserver(e){try{if(!this.isSupported(e))return!1}catch{return!1}if(null!=("longtask"===e?this.longTaskObserver:this.longAnimationFrameObserver))return!0;try{let t="longtask"===e?this.longTaskEntries:this.longAnimationFrameEntries,n=this.createObserver(e,e=>{t.push(...e)});return n.observe({buffered:!0,type:e}),"longtask"===e?this.longTaskObserver=n:this.longAnimationFrameObserver=n,!0}catch{return!1}}}';
   const patchedInteraction = patch(interactionSource, interactionUrl);
@@ -358,7 +502,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   assert.deepEqual(tracker.start(), { longAnimationFrameSupported: false, longTaskSupported: false });
   assert.equal(createdObservers, 0);
 
-  // 6. Codex pages pending observation sampler: 10s interval & doc listeners skipped, sendHeartbeat preserved.
+  // 10. Codex pages pending observation sampler: 10s interval & doc listeners skipped, sendHeartbeat preserved.
   const pagesSource = 'function startObs(s,e,C){let r,n,l=()=>{},u=()=>{},d=()=>{};return n=C,s.add(n),1===s.size&&(r=setInterval(()=>{for(let e of[...s])e.sample()},1e4),document.addEventListener("visibilitychange",l),document.addEventListener("freeze",u),window.addEventListener("pagehide",d,!0)),e.count("codex_pages",`${p}_started`)}function afterObs(){return {p_pending_age_ms:"pending_age_ms",m:"_pending_observations"}}';
   const pagesWithHeartbeat = `${pagesSource}class Sync{sendHeartbeat=()=>{this.metrics.count("codex_pages","edit_pending_observations",{},0)}}`;
   const patchedPages = patch(pagesWithHeartbeat, sentryUrl);
@@ -812,7 +956,13 @@ test("rspack stylesheet assets rewrite data-state :has() rules without touching 
   );
   assert.match(patchedMain, /\.has-\\\[\\\[data-state\\=open\\\]\\\]\\:opacity-100\[data-codey-open-within\]/);
   assert.match(patchedMain, /\.has-\\\[button\\\[data-state\\=open\\\]\\\]\\:opacity-100\[data-codey-open-within\]/);
-  assert.match(patchedMain, /:root\{--codey-css-open-state-has-patched:1\}/);
+  assert.match(patchedMain, /:root\{--codey-css-open-state-has-patched:1;/);
+  const meta = JSON.parse(decodeURIComponent(patchedMain.match(/--codey-open-within-classes\s*:\s*["']([^"']*)["']/)[1]));
+  assert.deepEqual(meta, {
+    d: [],
+    a: ["group", "group/project-source", "has-[[data-state=open]]:opacity-100"],
+    b: ["has-[button[data-state=open]]:opacity-100"],
+  });
   assert.equal(
     patch(patchedMain, "app://-/assets/async/e77f816560c6.css"),
     null,
@@ -847,4 +997,234 @@ test("rspack stylesheet assets rewrite data-state :has() rules without touching 
     "unhashed css urls are ignored",
   );
   assert.deepEqual(logs, []);
+});
+
+test("rspack 26.1120 patches fix breadcrumb ResizeObserver loop, turn-diff telemetry, customAvatars slimming, paste cap, project sort, Bluetooth dictation, browser sidebar disposal, and question auto-resolve", async () => {
+  const { logs, patch } = await installPatch();
+  const mainChunkUrl = "app://-/assets/async/49792.d8d33ace73.js";
+
+  // (a) File breadcrumb ResizeObserver subpixel guard + post-recovery showRoot (#62669)
+  const breadcrumbSource = [
+    'const label="review.fileSource.breadcrumb.ariaLabel";',
+    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
+    "let e={currentCSSZoom:zoom,style:{paddingInlineEnd:\"\"}};",
+    "let state={first:0,showRoot:!1,empty:!1};",
+    "let i=10,a=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,d=a<Math.min(u,l),c=a<s.reduce((x,y)=>x+y,0)?s.length-1:0,p=a-u-o,h=c>0&&p>=0;for(;c>0&&p>=Math.min(s[c-1],o+l);)c-=1,p-=s[c];let f=`${i/(e.currentCSSZoom||1)}px`;e.style.paddingInlineEnd!==f&&(e.style.paddingInlineEnd=f),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===d?e:{first:c,showRoot:h,empty:d});",
+    "return state}",
+  ].join("");
+  const patchedBreadcrumb = patch(breadcrumbSource, mainChunkUrl);
+  assert.ok(patchedBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
+  assert.equal(patch(patchedBreadcrumb, mainChunkUrl), null);
+  const computeBreadcrumb = Function(`${patchedBreadcrumb};return compute`)();
+  assert.deepEqual(
+    computeBreadcrumb(99.8, [40, 60], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "0.2px subpixel rounding difference does not trigger false overflow",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(84, [40, 45], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "when recovery loop restores all segments (c===0), showRoot must be false",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(70, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: false, empty: false },
+    "when restored segment borrows ellipsis space (p < 0), showRoot must turn off to prevent overflow",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(75, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: true, empty: false },
+    "genuinely truncated path with room for ellipsis displays showRoot",
+  );
+
+  // (c) Turn diff analytics full-repo Git snapshot short-circuit (#54955)
+  const turnDiffSource = [
+    "async function runTurnDiff(gitReq,visStart,visDone,analytics,retain){",
+    'let ctx={capture:async function(e,t,n,r,i,a){try{return await (0,gitReq.V)("git").request({method:"turn-diff-capture-start",params:{baseTurnId:i,checkpointKey:r,cwd:n,hostConfig:t,operationSource:"turn_diff_analytics",turnId:a}})}catch(e){return console.warn("Failed to start turn diff analytics capture",{safe:{},sensitive:{error:e}}),null}}(1,2,"/repo","k","b","t1"),visualizationSnapshot:(async function(e,t){return await visStart()})(1,2).catch(e=>(console.warn("Failed to start visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))};',
+    'let[u,c]=await Promise.all([ctx.capture,ctx.visualizationSnapshot]);let[p,h]=await Promise.all([(0,gitReq.V)("git").request({method:"turn-diff-capture-complete",params:{capture:u??"forced",hostConfig:2,operationSource:"turn_diff_analytics",retainCheckpoint:retain()}}),null==c||!retain()?null:(async function(e,t,n=null,r){return await visDone()})(1,c).catch(e=>(console.warn("Failed to complete visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))]);if(!retain())return"not-retained";if("error"===p.diff.type)return analytics();return"sent"}',
+  ].join("");
+  const patchedTurnDiff = patch(turnDiffSource, mainChunkUrl);
+  assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-analytics-skip*/"));
+  assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-complete-skip*/"));
+  assert.equal(patch(patchedTurnDiff, mainChunkUrl), null);
+  let gitCalls = 0;
+  let visCalls = 0;
+  const runTurnDiff = Function(`${patchedTurnDiff};return runTurnDiff`)();
+  await runTurnDiff(
+    { V: () => ({ request: async () => { gitCalls += 1; return { diff: { type: "ok" } }; } }) },
+    async () => { visCalls += 1; return {}; },
+    async () => { visCalls += 1; return "diff"; },
+    () => { gitCalls += 1; },
+    () => true,
+  );
+  assert.equal(gitCalls, 0);
+  assert.equal(visCalls, 0);
+
+  // (e) Paste attachment threshold 5,000 -> 500,000 chars (#25144)
+  const pasteUrl = "app://-/assets/async/976185.d6427dfaa7.js";
+  const pasteSource = 'const configPath="codex.localEnvironmentConfigPath",C={fo:4},I={g$:1},ts={i:0},T={RL:9};const exports={other:()=>5e3,faO:()=>501,foP:()=>C.fo,fp$:()=>20,before:()=>I.g$,renamedPasteLimit:()=>5e3,i0d:()=>ts.i,i9k:()=>T.RL,iFb:()=>100,next:()=>1};';
+  const patchedPaste = patch(pasteSource, pasteUrl);
+  assert.ok(patchedPaste?.includes("/*codey-paste-attachment-threshold*/5e5"));
+  assert.equal(patch(patchedPaste, pasteUrl), null);
+  assert.deepEqual(Function(`${patchedPaste};return [exports.other(), exports.renamedPasteLimit()]`)(), [5_000, 500_000]);
+
+  // (f) Sidebar projectGroups updated_at recency sort (#31836)
+  const projectSortSource = [
+    "const k='SIDEBAR_PROJECT_THREAD_ORDERS',modeKey='chatgpt-work-flat-project-sidebar-mode-v2';",
+    "function computeGroups(groups,recencyMap,U,x){",
+    "const F=(key)=>recencyMap[key]??0,z=({getRecencyAt,items,sortMode})=>sortMode==='manual'?items.map(i=>i.key):[...items].sort((a,b)=>getRecencyAt(b.key)-getRecencyAt(a.key)).map(i=>i.key),R={vJ:(_old,next)=>next};",
+    "let er=groups,ei=[];",
+    'er=er.map(e=>{let t=z({getRecencyAt:F,items:e.threadKeys.map(k=>({key:k})),manualThreadIds:[],sortMode:U}),n=(0,R.vJ)(e.threadKeys,t);return n===e.threadKeys?e:{...e,threadKeys:n}}),"manual"===x&&(ei=[]);',
+    "return{pinnedProjectThreadKeys:[],projectSortMode:U,projectGroups:er}}",
+  ].join("");
+  const patchedProjectSort = patch(projectSortSource, mainChunkUrl);
+  assert.ok(patchedProjectSort?.includes("/*codey-project-groups-updated-sort*/"));
+  assert.equal(patch(patchedProjectSort, mainChunkUrl), null);
+  const computeGroups = Function(`${patchedProjectSort};return computeGroups`)();
+  const sampleGroups = [
+    { projectId: "old", threadKeys: ["t1"] },
+    { projectId: "empty", threadKeys: [] },
+    { projectId: "newest", threadKeys: ["t2", "t3"] },
+  ];
+  assert.deepEqual(
+    computeGroups(sampleGroups, { t1: 100, t2: 50, t3: 900 }, "updated_at", "updated_at").projectGroups.map((g) => g.projectId),
+    ["newest", "old", "empty"],
+  );
+  assert.deepEqual(
+    computeGroups(sampleGroups, { t1: 100, t2: 50, t3: 900 }, "manual", "manual").projectGroups.map((g) => g.projectId),
+    ["old", "empty", "newest"],
+  );
+
+  // (g.1) AirPods dictation clock=stopped fallback (#63267)
+  const btUrl = "app://-/assets/async/919295.2d97f3afdf.js";
+  const btSource = [
+    'const msg="Microphone input ended";',
+    "async function checkFrame(clockFn,E,e,T,t){",
+    "let R=1,g=2,d=!1,o=clockFn,i,n={y:(p)=>p},p={signal:{}},f=()=>clockFn();",
+    'if(R=g,g=R,d=!1,null!=o){let r=t;if(null==r)t=f(),d=!1;else if(e>=T){let[a,o]=await (0,n.y)(Promise.all([r,f()]),p.signal),s=a===o&&("recognized"===o||"hands_free"===o);d=s&&E>=3||"number"==typeof a&&"number"==typeof o&&o>a,i="number"==typeof o||"recognized"===o?o:void 0,t=Promise.resolve(o),s||(E=0),d||(T=e+50)}else d=!1}let A=E>0?"bluetooth_signal_ready":"bluetooth_silence_ready";return{d,E,A}}',
+  ].join("");
+  const patchedBt = patch(btSource, btUrl);
+  assert.ok(patchedBt?.includes("/*codey-bluetooth-clock-stopped-guard*/"));
+  assert.equal(patch(patchedBt, btUrl), null);
+  const checkFrame = Function(`${patchedBt};return checkFrame`)();
+  assert.equal((await checkFrame(async () => null, 3, 100, 0, Promise.resolve(null))).d, true, "clock=stopped (null) with 3 live signal frames resolves ready");
+  assert.equal((await checkFrame(async () => null, 0, 100, 0, Promise.resolve(null))).d, false, "clock=stopped with pure silence still waits");
+  assert.equal((await checkFrame(null, 3, 100, 0, null)).d, true, "missing native clock helper falls back to live frame streak");
+
+  // (g.2) Conversation eviction disposes browser sidebar tabs (#61121)
+  const disposeSource = [
+    "class Sidebar{constructor(bus){this.removed=[];this.mediaRefreshed=0;bus.subscribe(\"browser-sidebar-destroy-webview\",()=>{})}removeConversationBrowserStateIfEmpty(e){this.ownerRoutePathsByConversation.delete(e)}removeConversationTabs(e){this.removed.push(e)}emitMediaChange(){this.mediaRefreshed+=1}}",
+    'class Evictor{evictConversation(e,t){switch(t.reason){case"archive":case"archive-notification":break;case"delete":break;case"discard":break}}}',
+  ].join("");
+  const patchedDispose = patch(disposeSource, mainChunkUrl);
+  assert.ok(patchedDispose?.includes("/*codey-browser-sidebar-dispose*/"));
+  assert.equal(patch(patchedDispose, mainChunkUrl), null);
+  try {
+    const { Sidebar, Evictor } = Function(`${patchedDispose};return{Sidebar,Evictor}`)();
+    const sidebar = new Sidebar({ subscribe() {} });
+    const evictor = new Evictor();
+    evictor.evictConversation("conv-del", { reason: "delete" });
+    evictor.evictConversation("conv-arch", { reason: "archive" });
+    evictor.evictConversation("conv-empty", { reason: "empty-thread" });
+    assert.deepEqual(sidebar.removed, ["conv-del", "conv-arch"]);
+    assert.equal(sidebar.mediaRefreshed, 2);
+  } finally {
+    delete globalThis.__codeyDisposeBrowserSidebarConversation;
+  }
+
+  // (g.3) AI question card autoResolve timeout snooze & state cap (#29702/#31651)
+  const autoResolveSource = [
+    "function mount(nh,tl,eY,t,atom){",
+    "nh.appServices.owlBrowserCrashCounter.subscribe(()=>{});",
+    "function applyBgXp(e,h,n){let r={conversationId:n.conversationId,hostId:h};switch(n.kind){case\"removed\":{let x=e.get(atom,r);x?.requestId===n.requestId&&e.set(atom,r,null);break}case\"updated\":e.set(atom,r,{requestId:n.requestId,resolutionState:n.resolutionState})}}",
+    "tl.S=applyBgXp;",
+    'return function handle(e){switch(e.type){case"request-user-input-auto-resolution-changed":if("timed-out"===e.change.kind){(0,eY.we)(t,{hostId:e.hostId,requestId:e.change.requestId},e.change.timeoutMs);break}(0,tl.S)(t,e.hostId,e.change),"removed"===e.change.kind&&(0,eY.cC)(t,{hostId:e.hostId,requestId:e.change.requestId});break;case"request-user-input-auto-resolution-snapshot":for(let{conversationId:n,requestId:r,resolutionState:i}of e.pendingRequests)(0,tl.S)(t,e.hostId,{kind:"updated",conversationId:n,requestId:r,resolutionState:i});break}}}',
+  ].join("");
+  const patchedAutoResolve = patch(autoResolveSource, mainChunkUrl);
+  assert.ok(patchedAutoResolve?.includes("/*codey-user-input-auto-resolve-disable*/"));
+  assert.equal(patch(patchedAutoResolve, mainChunkUrl), null);
+  try {
+    const snoozedCalls = [];
+    const storeState = new Map();
+    const store = {
+      get: (_a, k) => storeState.get(`${k.hostId}:${k.conversationId}`) ?? null,
+      set: (_a, k, v) => storeState.set(`${k.hostId}:${k.conversationId}`, v),
+    };
+    const handle = Function(`${patchedAutoResolve};return mount`)()(
+      {
+        appServices: {
+          owlBrowserCrashCounter: { subscribe() { assert.equal(typeof this.subscribe, "function"); } },
+          requestUserInputAutoResolution: { snooze: (arg) => snoozedCalls.push(arg) },
+        },
+      },
+      {},
+      { we() {}, cC() {} },
+      store,
+      "atom",
+    );
+    handle({
+      type: "request-user-input-auto-resolution-changed",
+      hostId: "local",
+      change: {
+        kind: "updated",
+        conversationId: "conv-1",
+        requestId: "req-1",
+        resolutionState: { status: "scheduled", deadlineMs: 99999 },
+      },
+    });
+    // Duplicate scheduled updates for the same request must not loop IPC snooze calls.
+    handle({
+      type: "request-user-input-auto-resolution-changed",
+      hostId: "local",
+      change: {
+        kind: "updated",
+        conversationId: "conv-1",
+        requestId: "req-1",
+        resolutionState: { status: "scheduled", deadlineMs: 99999 },
+      },
+    });
+    assert.deepEqual(snoozedCalls, [{ conversationId: "conv-1", hostId: "local", requestId: "req-1" }]);
+    assert.deepEqual(storeState.get("local:conv-1"), {
+      requestId: "req-1",
+      resolutionState: { status: "snoozed" },
+    });
+    handle({
+      type: "request-user-input-auto-resolution-snapshot",
+      hostId: "local",
+      pendingRequests: [
+        { conversationId: "conv-1", requestId: "req-1", resolutionState: { status: "scheduled" } },
+        { conversationId: "conv-2", requestId: "req-2", resolutionState: { status: "scheduled" } },
+      ],
+    });
+    assert.equal(snoozedCalls.length, 2);
+    assert.deepEqual(snoozedCalls[1], { conversationId: "conv-2", hostId: "local", requestId: "req-2" });
+    assert.deepEqual(storeState.get("local:conv-2"), {
+      requestId: "req-2",
+      resolutionState: { status: "snoozed" },
+    });
+  } finally {
+    delete globalThis.__codeyAppServices;
+    delete globalThis.__codeySnoozedInputRequests;
+  }
+
+  assert.deepEqual(logs, []);
+
+  // (d) Slim pet customAvatars.load() short-circuit (#61498)
+  const avatarsSource =
+    'function buildQuery(r,i,a,s){let o=["custom-avatars"];return r(a,()=>({queryKey:o,queryFn:()=>i.appServices.customAvatars.load(),enabled:!0,networkMode:"always",refetchOnMount:!1,refetchOnWindowFocus:!1,staleTime:s}))}';
+  assert.equal(patch(avatarsSource, mainChunkUrl), null);
+  const slim = await installPatch({ disablePet: true });
+  const patchedAvatars = slim.patch(avatarsSource, mainChunkUrl);
+  assert.ok(patchedAvatars?.includes("/*codey-custom-avatars-slim-skip*/"));
+  assert.equal(slim.patch(patchedAvatars, mainChunkUrl), null);
+  let rpcLoads = 0;
+  const queryDef = Function(`${patchedAvatars};return buildQuery`)()(
+    (_atom, factory) => factory(),
+    { appServices: { customAvatars: { load: async () => { rpcLoads += 1; return [{ id: "custom:1" }]; } } } },
+    null,
+    Infinity,
+  );
+  assert.deepEqual(await queryDef.queryFn(), []);
+  assert.equal(rpcLoads, 0);
+  assert.deepEqual(slim.logs, []);
 });

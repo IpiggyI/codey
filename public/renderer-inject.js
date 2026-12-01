@@ -32,14 +32,13 @@
     "[data-app-action-sidebar-project-row]",
     "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
   ].join(", ");
-  const headerSelector = "header, nav";
   const subagentHeaderSelector = ".h-12.shrink-0.border-b";
   // Codex 把左侧图标栏收进 nav[data-app-navigation-rail]，图标栏底部的贴底
   // 堆栈里放着帮助与个人资料按钮，Codey 入口跟随它们落在这里。
-  const navigationRailSelector = '[data-app-navigation-rail="true"]';
+  const navigationRailSelector = "[data-app-navigation-rail]";
   const railHelpLabelPattern = /帮助|help/i;
   const railProfileLabelPattern = /个人资料|账户|账号|profile|account/i;
-  const bootstrapProbeSelector = `${headerSelector}, ${sidebarSelector}, ${navigationRailSelector}`;
+  const bootstrapProbeSelector = `${navigationRailSelector}, ${sidebarSelector}`;
   const settingsIcon = `
     <img class="codey-settings-icon" src="__CODEY_APP_ICON_DATA_URL__" alt="" aria-hidden="true" draggable="false">
   `;
@@ -58,7 +57,6 @@
   let openStateObserver = null;
   let ensureOpenStateObserver = null;
   let headerMountDirty = true;
-  let navigationRailSeen = false;
   let accountUsageTimer = 0;
   let accountUsageCheckInFlight = false;
   let accountUsagePollingEnabled = true;
@@ -66,6 +64,7 @@
 
   const openWithinAttribute = "data-codey-open-within";
   const openStateCssPatchedMarker = "--codey-css-open-state-has-patched";
+  const openWithinClassesMetaPattern = /--codey-open-within-classes\s*:\s*["']([^"']*)["']/;
   const openStateCssPatchedDatasetKey = "data-codey-open-state-patched";
   const openWithinAncestorClasses = [
     "group",
@@ -102,6 +101,9 @@
   };
 
   const callBridge = (path, payload = {}, options = {}) => {
+    if (typeof window.__codeySharedRuntime?.callBridge === "function") {
+      return window.__codeySharedRuntime.callBridge(path, payload, options);
+    }
     if (typeof window.__codexSessionDeleteBridge === "function") {
       return window.__codexSessionDeleteBridge(path, payload, options);
     }
@@ -124,7 +126,6 @@
       /* Codex 原生小按钮：28×28、圆角 12.5px、图标继承按钮前景色，
          图标栏入口为 36×36，前景色与相邻帮助按钮一致。 */
       #${buttonId} { --codey-icon-size: 16px; --codey-icon-color: currentColor; -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; z-index: 2147483641; display: inline-grid; place-items: center; flex: 0 0 auto; width: 32px; height: 32px; border: 0; border-radius: 12.5px; padding: 0; margin-inline-start: 8px; margin-inline-end: 18px; background: transparent; color: inherit; cursor: pointer; opacity: .86; user-select: none; transition: background .15s ease, opacity .15s ease, transform .15s ease; }
-      #${buttonId}[data-codey-header-actions="true"] { width: 28px; height: 28px; margin-inline-start: 0; margin-inline-end: 6px; }
       #${buttonId}[data-codey-rail-slot="true"] { --codey-icon-size: 20px; box-sizing: border-box; flex: 0 0 auto; width: 36px; height: 36px; margin: 0; border-radius: 12.5px; color: color-mix(in srgb, CanvasText 52%, transparent); }
       #${buttonId}[data-codey-rail-slot="true"] .codey-settings-icon { width: 20px; height: 20px; }
       #${buttonId}[data-codey-rail-slot="true"]:hover { color: CanvasText; }
@@ -156,14 +157,14 @@
       #${accountUsageId}[data-window-count="1"] .codey-usage-segment[data-window="weekly"] .codey-usage-reset { grid-area: 3 / 1 / 4 / 2; }
       #${accountUsageId} .codey-usage-segment + .codey-usage-segment { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--codey-usage-line); }
       #${accountUsageId}[data-window-count="2"] .codey-usage-list { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
+      #${accountUsageId}[data-window-count="2"] .codey-usage-segment { grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 3; }
       #${accountUsageId}[data-window-count="2"] .codey-usage-segment + .codey-usage-segment { margin-top: 0; padding-top: 0; border-top: 0; padding-inline-start: 12px; border-inline-start: 1px solid var(--codey-usage-line); }
-      #${accountUsageId}[data-window-count="2"] .codey-usage-value { font-size: 26px; }
-      #${accountUsageId}[data-window-count="2"] .codey-usage-list:has(.codey-usage-plan-tag) { grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); }
+      #${accountUsageId}[data-window-count="2"] .codey-usage-value { grid-area: 2 / 1; align-self: start; font-size: 24px; }
+      #${accountUsageId}[data-window-count="2"] .codey-usage-reset { grid-area: 3 / 1; }
       #${accountUsageId} .codey-usage-overview > * { flex-shrink: 0; }
-      #${accountUsageId} .codey-usage-overview .codey-usage-window-label { flex-shrink: 1; }
-      #${accountUsageId} .codey-usage-overview { display: flex; grid-area: 1 / 1; min-width: 0; min-height: 18px; align-items: center; gap: 6px; }
-      #${accountUsageId} .codey-usage-window-label { min-width: 0; overflow: hidden; color: var(--codey-usage-ink); font-size: 12px; font-weight: 600; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
-      #${accountUsageId} .codey-usage-plan-tag { flex: 0 0 auto; overflow: hidden; max-width: 48%; border: 1px solid color-mix(in srgb, #0a84ff 28%, transparent); border-radius: 999px; padding: 1.5px 6.5px; background: color-mix(in srgb, #0a84ff 13%, transparent); color: light-dark(#0068cc, #69b1ff); font-size: 10px; font-weight: 650; letter-spacing: .01em; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, .65), rgba(255, 255, 255, .14)); }
+      #${accountUsageId} .codey-usage-overview { display: flex; grid-area: 1 / 1; flex-wrap: wrap; min-width: 0; min-height: 18px; align-items: center; gap: 2px 6px; }
+      #${accountUsageId} .codey-usage-window-label { color: var(--codey-usage-ink); font-size: 12px; font-weight: 600; line-height: 1.3; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-plan-tag { flex: 0 0 auto; max-width: 100%; overflow-wrap: anywhere; border: 1px solid color-mix(in srgb, #0a84ff 28%, transparent); border-radius: 999px; padding: 1.5px 6.5px; background: color-mix(in srgb, #0a84ff 13%, transparent); color: light-dark(#0068cc, #69b1ff); font-size: 10px; font-weight: 650; letter-spacing: .01em; line-height: 1.3; box-shadow: inset 0 1px 0 light-dark(rgba(255, 255, 255, .65), rgba(255, 255, 255, .14)); }
       #${accountUsageId} .codey-usage-plan-tag[data-plan="plus"] { border-color: light-dark(#8fd1c1, #37695e); background: linear-gradient(135deg, light-dark(#ebfaf6, #1f4a42), light-dark(#d5f2ea, #15352f)); color: light-dark(#0d6e66, #99e2ce); }
       #${accountUsageId} .codey-usage-plan-tag[data-pro-tier] { display: inline-flex; align-items: center; gap: 3px; padding-inline: 5.5px 6.5px; }
       #${accountUsageId} .codey-usage-plan-tag[data-pro-tier]::before { content: ""; flex: 0 0 auto; width: 10.5px; height: 10.5px; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6'/%3E%3C/svg%3E") no-repeat center / contain; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2m-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6'/%3E%3C/svg%3E") no-repeat center / contain; }
@@ -174,7 +175,7 @@
       #${accountUsageId} .codey-usage-unit { margin-inline-start: 1.5px; font-size: .56em; font-weight: 700; letter-spacing: 0; opacity: .78; }
       #${accountUsageId} .codey-usage-meter { display: block; box-sizing: border-box; width: 100%; height: 3px; min-height: 3px; max-height: 3px; margin-top: 6px; overflow: hidden; border-radius: 999px; background: var(--codey-usage-track); contain: size; line-height: 0; }
       #${accountUsageId} .codey-usage-meter > span { display: block; box-sizing: border-box; width: 100%; height: 100%; border-radius: inherit; background: var(--codey-usage-accent); transform: scaleX(var(--codey-usage-remaining)); transform-origin: left center; transition: transform .25s ease-out; }
-      #${accountUsageId} .codey-usage-reset { display: block; grid-area: 2 / 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--codey-usage-muted); font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 450; line-height: 1.3; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-reset { display: block; grid-area: 2 / 1; min-width: 0; overflow-wrap: anywhere; color: var(--codey-usage-muted); font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 450; line-height: 1.3; }
       #${accountUsageId} [data-tone="normal"] { --codey-usage-accent: light-dark(#2e6be6, #6ba4ff); --codey-usage-accent-bg: light-dark(rgba(46, 107, 230, .11), rgba(107, 164, 255, .18)); }
       #${accountUsageId} [data-tone="warning"] { --codey-usage-accent: light-dark(#c87600, #f5b34c); --codey-usage-accent-bg: light-dark(rgba(200, 118, 0, .13), rgba(245, 179, 76, .20)); }
       #${accountUsageId} [data-tone="critical"] { --codey-usage-accent: light-dark(#dc3545, #ff6b78); --codey-usage-accent-bg: light-dark(rgba(220, 53, 69, .13), rgba(255, 107, 120, .20)); }
@@ -182,17 +183,17 @@
       #${accountUsageId}:hover .codey-usage-details, #${accountUsageId}:focus-visible .codey-usage-details { opacity: 1; transform: translateY(0) scale(1); visibility: visible; pointer-events: auto; }
       #${accountUsageId} .codey-usage-details::after { content: ""; position: absolute; inset: 100% 0 auto; height: 9px; }
       #${accountUsageId}:focus-visible { outline: 2px solid color-mix(in srgb, #0a84ff 72%, transparent); outline-offset: -2px; }
-      #${accountUsageId} .codey-usage-details-heading { position: relative; z-index: 1; display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 11px; }
+      #${accountUsageId} .codey-usage-details-heading { position: relative; z-index: 1; display: flex; flex-wrap: wrap; min-width: 0; align-items: center; justify-content: space-between; gap: 2px 8px; padding-bottom: 11px; }
       #${accountUsageId} .codey-usage-details-title { font-size: 12px; font-weight: 650; letter-spacing: -.01em; }
       #${accountUsageId} .codey-usage-details-updated { margin-inline-start: auto; color: var(--codey-usage-muted); font-size: 9.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
       #${accountUsageId} .codey-usage-details-list { position: relative; z-index: 1; display: grid; min-width: 0; gap: 12px; }
       #${accountUsageId} .codey-usage-detail-row { position: relative; padding-block-start: 11px; border-block-start: 1px solid var(--codey-usage-line); }
-      #${accountUsageId} .codey-usage-detail-main, #${accountUsageId} .codey-usage-detail-meta { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; }
-      #${accountUsageId} .codey-usage-detail-label { overflow: hidden; font-size: 11.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-detail-main, #${accountUsageId} .codey-usage-detail-meta { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; justify-content: space-between; gap: 2px 8px; }
+      #${accountUsageId} .codey-usage-detail-label { min-width: 0; overflow-wrap: anywhere; font-size: 11.5px; font-weight: 600; }
       #${accountUsageId} .codey-usage-detail-value { margin-inline-start: auto; font-size: 13px; font-variant-numeric: tabular-nums; font-weight: 650; white-space: nowrap; }
       #${accountUsageId} .codey-usage-detail-row[data-tone] .codey-usage-detail-value { padding: 1.5px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--codey-usage-accent) 30%, transparent); background: linear-gradient(180deg, light-dark(rgba(255, 255, 255, .35), rgba(255, 255, 255, .12)) 0%, transparent 100%), var(--codey-usage-accent-bg); color: var(--codey-usage-accent); font-size: 10.5px; font-weight: 650; box-shadow: inset 0 1px 0.5px light-dark(rgba(255, 255, 255, .7), rgba(255, 255, 255, .25)), 0 1px 3px light-dark(rgba(0, 0, 0, .05), rgba(0, 0, 0, .2)); }
       #${accountUsageId} .codey-usage-detail-row .codey-usage-meter { height: 5px; min-height: 5px; max-height: 5px; border-radius: 999px; background: var(--codey-usage-track); }
-      #${accountUsageId} .codey-usage-detail-reset { flex: 0 1 auto; margin-inline-start: auto; overflow: hidden; color: color-mix(in srgb, var(--codey-usage-ink) 78%, transparent); font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-detail-reset { flex: 0 1 auto; margin-inline-start: auto; min-width: 0; overflow-wrap: anywhere; color: color-mix(in srgb, var(--codey-usage-ink) 78%, transparent); font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 550; }
       #${accountUsageId} .codey-usage-detail-gauge { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 14px; margin-top: 7px; }
       #${accountUsageId} .codey-usage-detail-gauge .codey-usage-meter { flex: 0 1 74%; min-width: 0; margin-top: 0; }
       #${accountUsageId} .codey-usage-detail-percent { flex: 0 0 auto; min-width: 4ch; color: var(--codey-usage-accent); font-family: "Codey Chakra Petch", "DIN Alternate", "Bahnschrift", monospace; font-size: 19px; font-variant-numeric: tabular-nums; font-weight: 700; line-height: 1; text-align: right; white-space: nowrap; }
@@ -202,12 +203,17 @@
       #${accountUsageId} .codey-usage-detail-meta .is-expiring { color: var(--codey-usage-accent); font-weight: 600; }
       #${accountUsageId} .codey-usage-credit-dot { flex: 0 0 auto; width: 6px; height: 6px; margin-inline-start: -2px; border-radius: 999px; background: currentColor; color: light-dark(#d70015, #ff453a); animation: codey-usage-breathe 1.6s ease-in-out infinite; }
       @keyframes codey-usage-breathe { 0%, 100% { opacity: .3; transform: scale(.72); box-shadow: 0 0 0 0 rgba(255, 59, 48, .5); } 50% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 5px rgba(255, 59, 48, .06); } }
-      @container (max-width: 260px) {
-        #${accountUsageId}[data-window-count="2"] .codey-usage-list { column-gap: 10px; }
-        #${accountUsageId}[data-window-count="2"] .codey-usage-segment { column-gap: 4px; }
-        #${accountUsageId}[data-window-count="2"] .codey-usage-segment + .codey-usage-segment { padding-inline-start: 10px; }
-        #${accountUsageId}[data-window-count="2"] .codey-usage-value { font-size: 24px; }
-        #${accountUsageId}[data-window-count="2"] .codey-usage-reset { font-size: 10.5px; }
+      /* 两个额度默认分两列，每列纵向放标签、百分比和重置时间，窄到 180px 的卡片仍能完整显示；
+         卡片内容宽度达到 292px 后，每列恢复为标签在左、百分比在右。 */
+      @container (min-width: 292px) {
+        #${accountUsageId}[data-window-count="2"] .codey-usage-list:has(.codey-usage-plan-tag) { grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); }
+        #${accountUsageId}[data-window-count="2"] .codey-usage-segment { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: none; grid-row: auto; column-gap: 8px; }
+        #${accountUsageId}[data-window-count="2"] .codey-usage-value { grid-area: 1 / 2 / 3 / 3; align-self: center; font-size: 26px; }
+        #${accountUsageId}[data-window-count="2"] .codey-usage-reset { grid-area: 2 / 1; }
+      }
+      @container (max-width: 172px) {
+        #${accountUsageId}[data-window-count="1"] .codey-usage-segment[data-window="weekly"] { column-gap: 8px; }
+        #${accountUsageId}[data-window-count="1"] .codey-usage-segment[data-window="weekly"] .codey-usage-value { font-size: 26px; }
       }
       :root[data-reduced-motion="true"] { ${reducedMotion} }
       @media (prefers-reduced-motion: reduce) { ${reducedMotion} }
@@ -418,11 +424,6 @@
       : null;
   };
 
-  const visibleMountRect = (element) =>
-    element instanceof HTMLElement && element.closest("[hidden], [aria-hidden=true]")
-      ? null
-      : mountableRect(element);
-
   // Codex 打开模态对话框时只给图标栏等背景内容补 aria-hidden，布局不变；
   // 把它当成隐藏会让对话框弹出期间的扫描把入口当成失效挂载卸载。
   const railMountRect = (element) =>
@@ -430,57 +431,11 @@
       ? null
       : mountableRect(element);
 
-  const isTopChromeMountTarget = (element) => {
-    const rect = visibleMountRect(element);
-    if (!rect) return false;
-    const viewportWidth = Math.max(
-      window.innerWidth || 0,
-      document.documentElement?.clientWidth || 0,
-      document.documentElement?.getBoundingClientRect?.().width || 0,
-      rect.right,
-    );
-    return rect.top <= 96
-      && rect.height <= 120
-      && rect.width >= 48
-      && rect.right >= viewportWidth - 48;
-  };
-
-  const findHeaderMount = () => {
-    const header = [...document.querySelectorAll("header")].find(isTopChromeMountTarget)
-      || [...document.querySelectorAll("nav")].find(isTopChromeMountTarget);
-    if (!header) return null;
-
-    const rightmostControl = [...header.querySelectorAll("button, [role=button], a[href]")]
-      .reduce((rightmost, control) => {
-        if (control.id === buttonId) return rightmost;
-        const rect = visibleMountRect(control);
-        if (!rect || (rightmost && rect.right <= rightmost.right)) return rightmost;
-        return { control, right: rect.right };
-      }, null)?.control || null;
-    if (!rightmostControl) return { header, target: header };
-
-    let headerChild = rightmostControl;
-    while (headerChild.parentElement && headerChild.parentElement !== header) {
-      headerChild = headerChild.parentElement;
-    }
-    const headerRect = header.getBoundingClientRect();
-    const childRect = headerChild.getBoundingClientRect();
-    const hasTrailingActionRegion = headerChild !== rightmostControl
-      && childRect.width <= 240
-      && childRect.right >= headerRect.right - 24;
-    return {
-      header,
-      target: header,
-      before: hasTrailingActionRegion ? headerChild : null,
-    };
-  };
-
   // 图标栏底部的贴底堆栈：nav 的最后一个可见子容器 → 它的 flex 列容器，
   // 里面依次是帮助菜单与个人资料菜单。Codey 入口插在帮助菜单之前。
   const findRailFooterMount = () => {
     const rail = document.querySelector(navigationRailSelector);
     if (!(rail instanceof HTMLElement)) return null;
-    navigationRailSeen = true;
     if (!railMountRect(rail)) return null;
     const cluster = [...rail.children]
       .filter((child) => railMountRect(child))
@@ -504,48 +459,23 @@
       return false;
     }
     const parent = button.parentElement;
-    if (!(parent instanceof HTMLElement)) {
+    if (!(parent instanceof HTMLElement) || button.dataset.codeyRailSlot !== "true") {
       return false;
     }
-    if (button.dataset.codeyRailSlot === "true") {
-      // 模态对话框给背景补的 aria-hidden 不算真实隐藏，与 railMountRect 一致。
-      if (button.closest("[hidden]")) return false;
-      const rail = button.closest?.(navigationRailSelector);
-      return !!rail
-        && rail.isConnected !== false
-        && parent === button.__codeyRailStack
-        && button.nextElementSibling === button.__codeyRailAnchor;
-    }
-    if (button.closest("[hidden], [aria-hidden=true]")) {
-      return false;
-    }
-    // 页面先渲染顶部、后渲染侧栏时，已挂载的顶部入口也需要迁移。
-    if (document.querySelector(navigationRailSelector)) return false;
-    if (button.dataset.codeyNativeSlot === "true") {
-      const measure = document.getElementById(buttonMeasureId);
-      return parent === button.__codeyActionRow
-        && button.nextElementSibling === null
-        && !!parent.closest('[data-test-id="header-shell-slot"]')
-        && (!button.__codeyMeasureRow || (
-          measure?.parentElement === button.__codeyMeasureRow
-          && measure?.isConnected === true
-        ));
-    }
-    const validParent = parent.matches?.(headerSelector);
-    const anchored = button.dataset.codeyHeaderActions !== "true"
-      || (
-        !!button.nextElementSibling
-        && button.nextElementSibling === button.__codeyHeaderAnchor
-      );
-    return !!validParent && anchored;
+    // 模态对话框给背景补的 aria-hidden 不算真实隐藏，与 railMountRect 一致。
+    if (button.closest("[hidden]")) return false;
+    const rail = button.closest?.(navigationRailSelector);
+    return !!rail
+      && rail.isConnected !== false
+      && parent === button.__codeyRailStack
+      && button.nextElementSibling === button.__codeyRailAnchor;
   };
 
   const mountButton = () => {
     addStyle();
     const existingButton = document.getElementById(buttonId);
     if (mountedButtonIsUsable(existingButton)) return;
-    const railMount = findRailFooterMount();
-    const mount = railMount || (!navigationRailSeen ? findHeaderMount() : null);
+    const mount = findRailFooterMount();
     if (!mount) {
       existingButton?.remove?.();
       return;
@@ -568,35 +498,12 @@
       button.addEventListener("pointerdown", preloadSettingsOverlay, { passive: true });
       button.addEventListener("focus", preloadSettingsOverlay);
     }
-    if (railMount) {
-      button.dataset.codeyRailSlot = "true";
-      delete button.dataset.codeyHeaderActions;
-      button.__codeyHeaderAnchor = null;
-      button.__codeyRailStack = mount.target;
-      button.__codeyRailAnchor = mount.before;
-      if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
-        mount.target.insertBefore(button, mount.before);
-      }
-      applyRuntimeBadge(button);
-      headerMountDirty = false;
-      return;
+    button.dataset.codeyRailSlot = "true";
+    button.__codeyRailStack = mount.target;
+    button.__codeyRailAnchor = mount.before;
+    if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
+      mount.target.insertBefore(button, mount.before);
     }
-    delete button.dataset.codeyRailSlot;
-    button.__codeyRailStack = null;
-    button.__codeyRailAnchor = null;
-    if (mount.before) {
-      button.dataset.codeyHeaderActions = "true";
-    } else {
-      delete button.dataset.codeyHeaderActions;
-    }
-    if (mount.before) {
-      if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
-        mount.target.insertBefore(button, mount.before);
-      }
-    } else if (button.parentElement !== mount.target) {
-      mount.target.appendChild(button);
-    }
-    button.__codeyHeaderAnchor = mount.before || null;
     applyRuntimeBadge(button);
     headerMountDirty = false;
   };
@@ -1005,6 +912,14 @@
 
   // Codex 把侧边栏底部内容收进贴底的绝对定位 footer 容器后，容器内容由 Codex
   // 自己渲染，可能暂时为空，所以不能再要求它一定含控件。
+  const visibleMountRect = (element) => {
+    if (!(element instanceof HTMLElement)) return null;
+    const style = window.getComputedStyle(element);
+    if (!style || style.display === "none" || style.visibility === "hidden") return null;
+    const rect = element.getBoundingClientRect();
+    return rect && rect.width > 0 && rect.height > 0 ? rect : null;
+  };
+
   const sidebarFooterSlot = (element) => {
     const style = window.getComputedStyle(element);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
@@ -1531,28 +1446,11 @@
     return false;
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
-  const codeyTimed = (name, count, run) => {
-    const now = () =>
-      typeof performance === "object" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-    const stats = (window.__codeyObserverStats ||= {});
-    const entry = (stats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = now();
-    try {
-      return run();
-    } finally {
-      const elapsed = now() - startedAt;
-      entry.calls += 1;
-      entry.items += count;
-      entry.totalMs += elapsed;
-      if (elapsed > entry.maxMs) entry.maxMs = elapsed;
-    }
-  };
+  const codeyTimed = (name, count, run) => (
+    typeof window.__codeySharedRuntime?.codeyTimed === "function"
+      ? window.__codeySharedRuntime.codeyTimed(name, count, run)
+      : run()
+  );
   const elementClassText = (element) => {
     if (!element) return "";
     if (typeof element.className === "string" && element.className) {
@@ -1825,6 +1723,43 @@
     }
     return false;
   };
+  const harvestOpenWithinClassesFromMeta = (ruleText) => {
+    const match = openWithinClassesMetaPattern.exec(ruleText);
+    if (!match) return { found: false, added: false };
+    try {
+      const parsed = JSON.parse(decodeURIComponent(match[1]));
+      if (!parsed || typeof parsed !== "object") return { found: false, added: false };
+      let added = false;
+      for (const token of Array.isArray(parsed.d) ? parsed.d : []) {
+        if (typeof token !== "string" || !token) continue;
+        if (!openWithinDynamicDirectClasses.has(token)) {
+          openWithinDynamicDirectClasses.add(token);
+          added = true;
+        }
+        if (!openWithinDynamicAncestorClasses.has(token)) {
+          openWithinDynamicAncestorClasses.add(token);
+          added = true;
+        }
+      }
+      for (const token of Array.isArray(parsed.a) ? parsed.a : []) {
+        if (typeof token !== "string" || !token) continue;
+        if (!openWithinDynamicAncestorClasses.has(token)) {
+          openWithinDynamicAncestorClasses.add(token);
+          added = true;
+        }
+      }
+      for (const token of Array.isArray(parsed.b) ? parsed.b : []) {
+        if (typeof token !== "string" || !token) continue;
+        if (!openWithinDynamicButtonAncestorClasses.has(token)) {
+          openWithinDynamicButtonAncestorClasses.add(token);
+          added = true;
+        }
+      }
+      return { found: true, added };
+    } catch {
+      return { found: false, added: false };
+    }
+  };
   const patchLoadedOpenStateStylesheets = () => {
     const sheets = document.styleSheets;
     if (!sheets || typeof sheets.length !== "number") return 0;
@@ -1852,7 +1787,10 @@
       }
       const lastRuleText = String(rules[rules.length - 1]?.cssText || "");
       if (lastRuleText.includes(openStateCssPatchedMarker)) {
-        if (harvestOpenWithinClassesFromRuleList(rules)) {
+        const metaResult = harvestOpenWithinClassesFromMeta(lastRuleText);
+        if (metaResult.found) {
+          if (metaResult.added) harvestedNewClasses = true;
+        } else if (harvestOpenWithinClassesFromRuleList(rules)) {
           harvestedNewClasses = true;
         }
         ownerNode.setAttribute?.(openStateCssPatchedDatasetKey, "true");
@@ -1940,6 +1878,7 @@
   }
   collectOpenStateElements(document);
   const handleOpenStateMutationsImpl = (mutations) => {
+    let needsSync = false;
     for (const mutation of mutations) {
       const target = mutation.target instanceof HTMLElement
         ? mutation.target
@@ -1956,28 +1895,24 @@
           if (target?.getAttribute?.("data-state") === "open") {
             if (!openStateElements.has(target)) {
               openStateElements.add(target);
-              syncOpenWithinContainers();
+              needsSync = true;
             }
           } else if (target && openStateElements.delete(target)) {
-            syncOpenWithinContainers();
+            needsSync = true;
           }
         }
         continue;
       }
+      if (mutation.type !== "childList") continue;
+      const conversationTurn = target?.closest?.("[data-turn-key]");
+      if (conversationTurn && conversationTurn.isConnected !== false) {
+        continue;
+      }
       if (
-        mutation.type === "childList"
-        && openStateElements.size > 0
+        openStateElements.size > 0
         && (mutation.removedNodes?.length ?? 0) > 0
       ) {
-        syncOpenWithinContainers();
-      }
-      const conversationTurn = target?.closest?.("[data-turn-key]");
-      if (
-        mutation.type === "childList"
-        && conversationTurn
-        && conversationTurn.isConnected !== false
-      ) {
-        continue;
+        needsSync = true;
       }
       if (
         target?.id === accountUsageId
@@ -1985,13 +1920,11 @@
       ) {
         continue;
       }
-      if (
-        mutation.type === "childList"
-        && (mutation.addedNodes?.length ?? 0) > 0
-      ) {
+      if ((mutation.addedNodes?.length ?? 0) > 0) {
         collectAddedOpenStateElements(mutation.addedNodes);
       }
     }
+    if (needsSync) syncOpenWithinContainers();
   };
   const handleOpenStateMutations = (mutations) =>
     codeyTimed(
@@ -2041,7 +1974,7 @@
             && target
             && (openStateElements.has(target) || target.hasAttribute?.("data-state"))
           )
-          && !target?.matches?.(headerSelector)
+          && !target?.matches?.(navigationRailSelector)
           && !target?.matches?.(sidebarSelector)
         ) {
           continue;
@@ -2079,23 +2012,23 @@
         return;
       }
       if (mutation.type === "attributes") {
-        if (target?.matches?.(headerSelector) || target?.matches?.(sidebarSelector)) {
-          if (target.matches?.(headerSelector)) headerMountDirty = true;
+        if (target?.matches?.(navigationRailSelector) || target?.matches?.(sidebarSelector)) {
+          if (target.matches?.(navigationRailSelector)) headerMountDirty = true;
           scheduleScan(target);
           return;
         }
         continue;
       }
-      const targetHeader = target?.matches?.(headerSelector)
+      const targetRail = target?.matches?.(navigationRailSelector)
         ? target
-        : target?.closest?.(headerSelector);
-      const headerChildrenChanged = targetHeader && (
+        : target?.closest?.(navigationRailSelector);
+      const railChildrenChanged = targetRail && (
         headerNodesChanged(mutation.addedNodes)
         || headerNodesChanged(mutation.removedNodes)
       );
-      if (headerChildrenChanged) {
+      if (railChildrenChanged) {
         headerMountDirty = true;
-        scheduleScan(targetHeader);
+        scheduleScan(targetRail);
         return;
       }
       for (const node of mutation.addedNodes || []) {
@@ -2107,7 +2040,7 @@
           ? element
           : element.querySelector?.(bootstrapProbeSelector);
         if (!matched) continue;
-        if (element.matches?.(headerSelector) || element.querySelector?.(headerSelector)) {
+        if (element.matches?.(navigationRailSelector) || element.querySelector?.(navigationRailSelector)) {
           headerMountDirty = true;
         }
         scheduleScan(element);
@@ -2118,6 +2051,7 @@
   const bootstrapMutationOptions = {
     attributes: true,
     attributeFilter: [
+      "data-app-navigation-rail",
       "data-app-action-sidebar-scroll",
       "data-app-action-sidebar-section",
       "data-app-action-sidebar-thread-id",

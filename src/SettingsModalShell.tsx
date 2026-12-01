@@ -89,7 +89,7 @@ export function SettingsModalShell({
     >
       <Modal.Container placement="center" className="p-3 max-[760px]:p-1.5">
         <Modal.Dialog
-          className="settings-modal-shell relative flex h-[min(880px,calc(100dvh-24px))] w-[min(1220px,calc(100vw-24px))] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[18px] p-0 text-sm [-webkit-app-region:no-drag] max-[760px]:h-[calc(100dvh-12px)] max-[760px]:max-h-[calc(100dvh-12px)] max-[760px]:max-w-[calc(100vw-12px)]"
+          className="settings-modal-shell relative flex h-[min(720px,calc(100dvh-24px))] w-[min(1060px,calc(100vw-24px))] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[22px] p-0 text-sm [-webkit-app-region:no-drag] max-[760px]:h-[calc(100dvh-12px)] max-[760px]:max-h-[calc(100dvh-12px)] max-[760px]:max-w-[calc(100vw-12px)]"
           aria-label="Codey 配置"
           data-codey-settings-shell="true"
         >

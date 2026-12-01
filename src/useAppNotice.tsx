@@ -14,10 +14,12 @@ import {
   IconX as X,
 } from "@tabler/icons-react";
 
-import type { Notice } from "./App.types";
+import type { ConfigApplyStatus, Notice } from "./App.types";
 import { Button } from "./components/ui";
+import { configApplyFailureToast, type ConfigApplyFailureToast } from "./configApply";
 
 const NOTICE_AUTO_DISMISS_MS = 5_000;
+const CONFIG_APPLY_ERROR_TOAST_TIMEOUT_MS = 8_000;
 const INITIAL_NOTICE: Notice = {
   tone: "info",
   text: "正在连接 Codey…",
@@ -112,14 +114,10 @@ export const NoticeToast = memo(function NoticeToast({
   ]);
 
   if (!notice.text) return null;
-  const toneBorder = notice.tone === "success"
-    ? "border-l-[var(--codey-green)]"
-    : notice.tone === "error"
-      ? "border-l-[var(--codey-red)]"
-      : "border-l-[var(--codey-blue)]";
   return (
     <div
-      className={`absolute bottom-6 right-6 z-[90] flex max-w-[min(420px,calc(100%_-_48px))] items-center gap-2.5 rounded-[16px] border border-[var(--codey-border)] border-l-4 bg-[var(--codey-surface-elevated)] px-4 py-3 text-[13px] text-[var(--codey-text)] shadow-[var(--codey-popover-shadow)] ${toneBorder}`}
+      className="codey-toast"
+      data-tone={notice.tone}
       role="status"
       aria-live="polite"
       onMouseEnter={() => setAutoDismissPaused(true)}
@@ -134,9 +132,11 @@ export const NoticeToast = memo(function NoticeToast({
       ) : (
         <Activity size={17} />
       )}
-      <span className="min-w-0 break-words">{notice.text}</span>
+      <div className="codey-toast-body">
+        <span className="codey-toast-text">{notice.text}</span>
+      </div>
       <Button
-        className="ml-auto shrink-0"
+        className="codey-toast-close"
         variant="ghost"
         size="icon-sm"
         aria-label="关闭提示"
@@ -144,6 +144,93 @@ export const NoticeToast = memo(function NoticeToast({
           setAutoDismissPaused(false);
           controller.setNotice({ tone: "info", text: "" });
         }}
+      >
+        <X aria-hidden="true" />
+      </Button>
+    </div>
+  );
+});
+
+type ConfigApplyErrorToastProps = {
+  active: boolean;
+  configApply?: ConfigApplyStatus | null;
+  configApplyError?: string | null;
+  onRetry: () => void;
+};
+
+// 配置应用失败或状态无法确认时显示 8 秒浮动提示；同一失败只提示一次，恢复后重置。
+export const ConfigApplyErrorToast = memo(function ConfigApplyErrorToast({
+  active,
+  configApply,
+  configApplyError,
+  onRetry,
+}: ConfigApplyErrorToastProps) {
+  const failure = configApplyFailureToast(configApply, configApplyError);
+  const failureRef = useRef(failure);
+  failureRef.current = failure;
+  const lastShownSignatureRef = useRef<string | null>(null);
+  const [shown, setShown] = useState<ConfigApplyFailureToast | null>(null);
+  const [paused, setPaused] = useState(false);
+  const signature = failure?.signature ?? null;
+
+  useEffect(() => {
+    if (!active) {
+      // 关闭控制台时收起提示，但不重置去重，重新打开不会重复提示同一失败。
+      setShown(null);
+      return;
+    }
+    if (!signature) {
+      setShown(null);
+      lastShownSignatureRef.current = null;
+      return;
+    }
+    if (lastShownSignatureRef.current === signature) return;
+    lastShownSignatureRef.current = signature;
+    setPaused(false);
+    setShown(failureRef.current);
+  }, [active, signature]);
+
+  useEffect(() => {
+    if (!shown || paused) return undefined;
+    const timeout = window.setTimeout(() => setShown(null), CONFIG_APPLY_ERROR_TOAST_TIMEOUT_MS);
+    return () => window.clearTimeout(timeout);
+  }, [paused, shown]);
+
+  if (!shown) return null;
+  return (
+    <div
+      className="codey-toast"
+      data-tone="error"
+      role="alert"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
+    >
+      <CircleAlert size={17} aria-hidden="true" />
+      <div className="codey-toast-body">
+        <strong className="codey-toast-title">{shown.title}</strong>
+        <span className="codey-toast-text">{shown.text}</span>
+      </div>
+      {shown.retry && (
+        <Button
+          className="codey-toast-action"
+          size="sm"
+          variant="secondary"
+          onPress={() => {
+            setShown(null);
+            onRetry();
+          }}
+        >
+          重新查询状态
+        </Button>
+      )}
+      <Button
+        className="codey-toast-close"
+        variant="ghost"
+        size="icon-sm"
+        aria-label="关闭提示"
+        onPress={() => setShown(null)}
       >
         <X aria-hidden="true" />
       </Button>

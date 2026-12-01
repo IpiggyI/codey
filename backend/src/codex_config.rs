@@ -430,14 +430,14 @@ fn apply_isolated_runtime_router_config(
     } = options;
     fs::create_dir_all(home)?;
     let config_path = home.join("config.toml");
-    let original_config = read_codex_config(&config_path)?;
-    let existing = str::from_utf8(original_config.as_deref().unwrap_or_default())
-        .context("Codex config.toml 不是 UTF-8")?;
+    let snapshot = ConfigManager::new(&config_path).load()?;
+    let original_config = snapshot.exists().then(|| snapshot.raw());
+    let mut effective_document = snapshot.document().clone();
     // Codex resolves this path from the app-server working directory, which is
     // `/` for the packaged macOS app, rather than from CODEX_HOME.
     let catalog_dir = marker.with_file_name("model-catalogs");
-    let effective = patch_config_with_fastctx_mode(
-        existing,
+    patch_document_with_fastctx_mode(
+        &mut effective_document,
         RouterPatchOptions {
             config_path: &config_path,
             catalog_dir: &catalog_dir,
@@ -450,7 +450,6 @@ fn apply_isolated_runtime_router_config(
             scope_guard,
         },
     )?;
-    let mut effective_document = parse_document(&effective).context("解析 Codey 运行时约束失败")?;
     update_model_catalog_reference(
         &mut effective_document,
         home,
@@ -513,7 +512,7 @@ fn apply_isolated_runtime_router_config(
         fastctx_instructions.as_deref(),
         collaboration_hint.as_deref(),
     )?;
-    let original_document = parse_document(existing)?;
+    let original_document = snapshot.document();
     for path in [
         &["developer_instructions"][..],
         &[
@@ -522,7 +521,7 @@ fn apply_isolated_runtime_router_config(
             "subagent_developer_instructions",
         ][..],
     ] {
-        if document_item_at(&original_document, path).is_some()
+        if document_item_at(original_document, path).is_some()
             && document_item_at(&effective_document, path).is_none()
         {
             if path.len() == 1 {
@@ -559,17 +558,13 @@ fn apply_isolated_runtime_router_config(
     } else {
         Vec::new()
     };
-    let mut runtime_config_overrides = build_isolated_runtime_overrides(
+    let runtime_config_overrides = build_isolated_runtime_overrides(
         &effective_document,
         &runtime_agents,
         model_catalog_path,
         fastctx_namespace,
         &hook_overrides,
     )?;
-    runtime_config_overrides.extend(crate::computer_use::runtime_overrides(
-        home,
-        marker.parent().context("Codey 运行租约缺少父目录")?,
-    )?);
 
     create_private_dir_all(backup_root)?;
     prune_stale_backup_dirs(backup_root, marker);
@@ -602,7 +597,7 @@ fn apply_isolated_runtime_router_config(
         return Err(error);
     }
 
-    let inputs_unchanged = codex_config_matches(&config_path, original_config.as_deref())?;
+    let inputs_unchanged = codex_config_matches(&config_path, original_config)?;
     if !inputs_unchanged {
         discard_runtime_lease(home, marker, &backup_dir).with_context(|| {
             "Codex 配置在 Codey 保存隔离约束快照后发生变化；取消启动时清理租约失败，恢复备份已保留"
@@ -1425,6 +1420,16 @@ fn patch_config_with_fastctx(
     )
 }
 
+#[cfg(test)]
+fn patch_config_with_fastctx_mode(
+    existing: &str,
+    options: RouterPatchOptions<'_>,
+) -> Result<String> {
+    let mut doc = parse_document(existing)?;
+    patch_document_with_fastctx_mode(&mut doc, options)?;
+    document_string(&doc)
+}
+
 struct RouterPatchOptions<'a> {
     config_path: &'a Path,
     catalog_dir: &'a Path,
@@ -1437,10 +1442,10 @@ struct RouterPatchOptions<'a> {
     subagent_reasoning_effort: &'a str,
 }
 
-fn patch_config_with_fastctx_mode(
-    existing: &str,
+fn patch_document_with_fastctx_mode(
+    doc: &mut DocumentMut,
     options: RouterPatchOptions<'_>,
-) -> Result<String> {
+) -> Result<()> {
     let RouterPatchOptions {
         config_path,
         catalog_dir,
@@ -1452,22 +1457,21 @@ fn patch_config_with_fastctx_mode(
         subagent_model,
         subagent_reasoning_effort,
     } = options;
-    let mut doc = parse_document(existing)?;
-    remove_codey_owned_agent_roles(&mut doc);
+    remove_codey_owned_agent_roles(doc);
     let home = config_path.parent().unwrap_or_else(|| Path::new("."));
-    update_model_catalog_reference(&mut doc, home, catalog_dir, model_catalog_path);
-    set_model_selection(&mut doc, default_model);
-    enable_desktop_reasoning_efforts(&mut doc)?;
-    ensure_default_service_tier(&mut doc);
+    update_model_catalog_reference(doc, home, catalog_dir, model_catalog_path);
+    set_model_selection(doc, default_model);
+    enable_desktop_reasoning_efforts(doc)?;
+    ensure_default_service_tier(doc);
     let fastctx_namespace = if let Some(command) = fastctx_command {
-        enable_fast_context_tools(&mut doc, command)?
+        enable_fast_context_tools(doc, command)?
     } else {
-        disable_fast_context_tools(&mut doc);
+        disable_fast_context_tools(doc);
         None
     };
     if subagent_optimization {
         enable_subagent_optimization(
-            &mut doc,
+            doc,
             subagent_model,
             subagent_reasoning_effort,
             fastctx_namespace.as_deref(),
@@ -1475,9 +1479,9 @@ fn patch_config_with_fastctx_mode(
     }
     if fastctx_namespace.is_some() || scope_guard {
         // Hook 定义与信任项由单条运行期覆盖提供，此处只启用功能开关。
-        enable_hooks_feature(&mut doc)?;
+        enable_hooks_feature(doc)?;
     }
-    document_string(&doc)
+    Ok(())
 }
 
 fn remove_codey_owned_agent_roles(doc: &mut DocumentMut) {

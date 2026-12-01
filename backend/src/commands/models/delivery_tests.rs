@@ -62,7 +62,6 @@ async fn background_subagent_changes_apply_without_explicit_reconciliation() {
         runtime: tokio::sync::Mutex::new(Some(runtime.clone())),
         slow_apply_test: TestHooks {
             subagents: Some(Arc::new(|_| Ok(Default::default()))),
-            ..Default::default()
         },
         ..AppState::default()
     });

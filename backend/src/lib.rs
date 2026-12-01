@@ -9,11 +9,9 @@ mod codex_provider;
 mod codex_startup_patch;
 mod codey_router_session_migrate;
 mod commands;
-mod computer_use;
 mod config;
 mod context_recovery;
 mod conversation_stats;
-mod crashpad_pending_guard;
 #[cfg(windows)]
 mod desktop_instance;
 mod error_log;
@@ -62,8 +60,6 @@ mod subagent_overview;
 mod subagent_policy;
 mod system_proxy_client;
 mod target_prefetch;
-mod trace_log_guard;
-mod trace_log_stats;
 #[cfg(any(windows, test))]
 mod windows_session;
 
@@ -93,7 +89,6 @@ mod test_state_isolation {
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
 
@@ -285,8 +280,14 @@ fn build_async_runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 async fn run(lifecycle: Arc<DesktopLifecycle>) -> Result<()> {
-    error_log::initialize();
-    let state = Arc::new(AppState::default());
+    let state = Arc::new(
+        tokio::task::spawn_blocking(|| {
+            error_log::initialize();
+            AppState::default()
+        })
+        .await
+        .context("读取 Codey 启动配置任务异常退出")?,
+    );
     // 系统证书加载与应用发现、会话维护并行；首次使用共用同一初始化任务。
     let http_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -299,14 +300,23 @@ async fn run(lifecycle: Arc<DesktopLifecycle>) -> Result<()> {
             );
         }
     });
-    if let Err(error) = state.sync_official_accounts_at_startup(codex_config::codex_home()) {
-        eprintln!("启动时同步官方账号失败：{error:#}");
-    }
+    let account_state = Arc::clone(&state);
+    let account_sync = tokio::task::spawn_blocking(move || {
+        account_state.sync_official_accounts_at_startup(codex_config::codex_home())
+    });
     let configured_codex_app_path = state.config.read().await.codex_app_path.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let app_version = tokio::task::spawn_blocking(move || {
         error_log::refresh_codex_app_version(None, Some(&configured_codex_app_path));
-    })
-    .await;
+    });
+    let (account_sync, app_version) = tokio::join!(account_sync, app_version);
+    match account_sync {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("启动时同步官方账号失败：{error:#}"),
+        Err(error) => eprintln!("启动时同步官方账号任务异常退出：{error}"),
+    }
+    if let Err(error) = app_version {
+        eprintln!("读取 Codex 应用版本任务异常退出：{error}");
+    }
     let codex_home = codex_config::codex_home();
     if let Err(error) = launcher::restore_previous_runtime_state(codex_home).await {
         error_log::record_failure_with_metadata(

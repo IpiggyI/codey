@@ -18,10 +18,7 @@
   // 会话元素属性、活动侧边栏项，最后退回 URL。
   const sessionIdAttributes = [
     conversationAttribute,
-    "data-session-id",
     "data-conversation-id",
-    "data-thread-id",
-    "data-request-user-input-auto-resolution-conversation-id",
     "data-response-annotation-conversation",
   ];
   const sessionAttributeSelector = sessionIdAttributes
@@ -74,6 +71,10 @@
   let composerHost = null;
   let observedHost = null;
   let hostResizeObserver = null;
+  let barPositionedForHost = null;
+  let barGeometryDirty = true;
+  let cachedAnchor = null;
+  let contextDirty = true;
   let currentDensity = "full";
   let breakpointDensity = "full";
   let lastBarWidth = 0;
@@ -96,6 +97,10 @@
   let lastStatsKey = "";
   let watchUntil = 0;
   let disposed = false;
+  const invalidateContext = () => {
+    contextDirty = true;
+    barGeometryDirty = true;
+  };
   let providerId = "";
   // 设置返回前保持 undefined；身份接口带回同名字段时以身份接口为准。
   let providerUsesOfficialAuth;
@@ -188,6 +193,9 @@
   };
 
   const callBridge = (path, payload = {}, options = {}) => {
+    if (typeof window.__codeySharedRuntime?.callBridge === "function") {
+      return window.__codeySharedRuntime.callBridge(path, payload, options);
+    }
     if (typeof window.__codexSessionDeleteBridge === "function") {
       return window.__codexSessionDeleteBridge(path, payload, options);
     }
@@ -229,9 +237,34 @@
     return normalizeSessionId(params.get("conversation_id") || params.get("session_id"));
   };
 
-  // 只在同一同步阶段复用查询结果；跨过桥接请求后重新确认当前 composer。
-  const resolveSessionContext = () => {
+  const cachedAnchorStillValid = (anchor) => {
+    if (!anchor || anchor.isConnected === false) return false;
+    const host = anchor.parentElement || anchor;
+    if (!host || host.isConnected === false || (composerHost && host !== composerHost)) return false;
+    const cachedInput = anchor.__codeyVisibleComposerInput;
+    if (
+      !(cachedInput instanceof HTMLElement)
+      || cachedInput.isConnected === false
+      || host.contains?.(cachedInput) === false
+      || cachedInput.closest?.("[hidden], [aria-hidden='true']")
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  // DOM 与窗口状态未变动时复用已确认的可见 composer 锚点，避免 1.1s 轮询
+  // 反复扫描全页并触发 getBoundingClientRect；sessionId 仍实时从属性读取。
+  const resolveSessionContext = (force = false) => {
+    if (!force && !contextDirty && cachedAnchorStillValid(cachedAnchor)) {
+      return {
+        anchor: cachedAnchor,
+        sessionId: normalizeSessionId(cachedAnchor.getAttribute(conversationAttribute)),
+      };
+    }
     const anchor = findVisibleComposerAnchor();
+    cachedAnchor = anchor;
+    contextDirty = false;
     return { anchor, sessionId: resolveSessionId(anchor) };
   };
 
@@ -310,6 +343,7 @@
     if (typeof Observer !== "function") return;
     hostResizeObserver ||= new Observer(() => {
       if (disposed || !statsElement || statsElement.hidden) return;
+      barGeometryDirty = true;
       resizePending = true;
       schedulePanelPosition();
     });
@@ -356,15 +390,32 @@
   // 状态条常驻挂载在 body 并固定在会话底部，避免随会话切换反复从旧
   // composer 容器卸载并重新插入新容器；水平范围跟随当前可见 composer。
   // 返回档位是否变化，由调用方决定是否重写摘要文字。
-  const positionBar = (host = composerHost?.isConnected ? composerHost : findVisibleComposerAnchor()?.parentElement, anchor = null) => {
+  const positionBar = (
+    host = composerHost?.isConnected ? composerHost : findVisibleComposerAnchor()?.parentElement,
+    anchor = null,
+    force = false,
+  ) => {
     if (!statsElement || !host) {
       syncHostObserver(null);
+      barPositionedForHost = null;
+      barGeometryDirty = true;
       return false;
     }
     composerHost = host;
     syncHostObserver(host);
+    if (
+      !force
+      && !barGeometryDirty
+      && host === barPositionedForHost
+      && host.isConnected !== false
+      && statsElement.isConnected
+    ) {
+      return false;
+    }
     const rect = host.getBoundingClientRect?.();
     if (!rect || rect.width <= 0) return false;
+    barPositionedForHost = host;
+    barGeometryDirty = false;
     const width = Math.round(rect.width);
     // 宽度或断点档位变化时从断点档位重新按内容适配；否则沿用上次适配结果。
     const nextBreakpoint = resolveDensity(width);
@@ -507,6 +558,7 @@
       refs.rows.cost.hidden = true;
       bar.__codeyCs = refs;
     }
+    const needsMeasure = bar.parentElement !== root || bar.hidden === true;
     if (bar.parentElement !== root) {
       if (statsElement) setExpanded(false);
       root.appendChild(bar);
@@ -517,7 +569,7 @@
       root.appendChild(overlay);
     }
     statsElement = bar;
-    positionBar(host, anchor);
+    positionBar(host, anchor, needsMeasure);
     return bar;
   };
 
@@ -586,7 +638,7 @@
     const shouldPositionBar = resizePending;
     resizePending = false;
     if (disposed) return;
-    const densityChanged = shouldPositionBar ? positionBar() : false;
+    const densityChanged = shouldPositionBar ? positionBar(undefined, null, true) : false;
     if (densityChanged && statsElement && !clearTimer) syncSummaryText(statsElement);
     if (fitPending) {
       fitPending = false;
@@ -603,7 +655,10 @@
   // 窗口缩放或 composer 尺寸变化时同一帧里先重新定位状态条，再适配档位，最后定位浮层。
   const schedulePanelPosition = (event) => {
     if (disposed) return;
-    if (event?.type === "resize" && statsElement && !statsElement.hidden) resizePending = true;
+    if (event?.type === "resize" && statsElement && !statsElement.hidden) {
+      barGeometryDirty = true;
+      resizePending = true;
+    }
     const active = Boolean(statsElement?.__codeyCs?.active);
     if (positionFrame || (!active && !resizePending && !fitPending)) return;
     // 浮层内部滚动不会移动入口。
@@ -660,9 +715,10 @@
   const switchSession = (sessionId, anchor) => {
     const hadStats = stats !== null;
     resetSession(sessionId);
+    barGeometryDirty = true;
     if (hadStats && sessionId && anchor && statsElement) {
       setHidden(statsElement, false);
-      positionBar(anchor.parentElement, anchor);
+      positionBar(anchor.parentElement, anchor, true);
       clearTimer = setTimeout(() => {
         clearTimer = 0;
         if (!disposed && !fetchAttempted) render();
@@ -886,6 +942,9 @@
     if (disposed) return;
     const bar = ensureBar(anchor);
     if (!bar) {
+      syncHostObserver(null);
+      barPositionedForHost = null;
+      barGeometryDirty = true;
       // 输入框不可见（例如离开会话页）时，若旧宿主仍在隐藏会话里，显式
       // 隐藏状态条，避免恢复可见时短暂展示过期数据。
       if (statsElement) { setHidden(statsElement, true); setExpanded(false); }
@@ -1169,6 +1228,7 @@
 
   // 页面重新可见、获得焦点或用户发送消息时，空闲退避作废并尽快刷新。
   const wake = (delay = 0, watch = false) => {
+    invalidateContext();
     idleStreak = 0;
     if (watch) watchUntil = Date.now() + SUBMIT_WATCH_MS;
     schedulePoll(delay);
@@ -1506,7 +1566,10 @@
     if (sessionId !== currentSessionId) {
       switchSession(sessionId, anchor);
     }
-    void subscribeNotifications(visibleComposerInput(anchor));
+    // 锚点缓存仍有效时直接复用已确认的输入框，避免每次轮询重新测量布局。
+    void subscribeNotifications(
+      cachedAnchorStillValid(anchor) ? anchor.__codeyVisibleComposerInput : visibleComposerInput(anchor),
+    );
     if (!currentSessionId) {
       schedulePoll(POLL_IDLE_MS);
       return;
@@ -1558,10 +1621,12 @@
   };
 
   const scheduleRescan = () => {
-    if (disposed || rescanTimer) return;
+    if (disposed) return;
+    invalidateContext();
+    if (rescanTimer) return;
     rescanTimer = setTimeout(() => {
       rescanTimer = 0;
-      const { anchor, sessionId } = resolveSessionContext();
+      const { anchor, sessionId } = resolveSessionContext(true);
       if (sessionId !== currentSessionId) {
         switchSession(sessionId, anchor);
         // 会话切换立即拉取，不等下一轮轮询。
@@ -1676,7 +1741,7 @@
     const activeComposerHost = () => !statsElement?.hidden && composerHost?.isConnected ? composerHost : null;
     const inComposer = (target) => Boolean(target && !containsStats(target) && activeComposerHost()?.contains(target));
     listen(document, "keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && inComposer(event.target)) {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && inComposer(event.target)) {
         wake(SUBMIT_POLL_DELAY_MS, true);
       }
     }, true);
@@ -1743,6 +1808,10 @@
         statsElement?.__codeyCs?.overlay.remove();
         statsElement?.remove();
         composerHost = null;
+        barPositionedForHost = null;
+        barGeometryDirty = true;
+        cachedAnchor = null;
+        contextDirty = true;
         document.getElementById(styleId)?.remove();
         window[PROBE_KEY].installed = false;
       },

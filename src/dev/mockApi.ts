@@ -21,10 +21,6 @@ import {
 import { validateNtfyTopic } from "../notifications/types";
 import { createCodexExtensionsPreview } from "./codexExtensionsMock";
 import { previewOfficialModels, previewUpstreamModels } from "./previewModels";
-import {
-  previewCrashpadPendingStats,
-  previewTraceLogStats,
-} from "./previewTraceLogStats";
 
 const OFFICIAL_ACCOUNT_COMMANDS = new Set<string>([
   "list_official_accounts",
@@ -83,7 +79,6 @@ if (import.meta.env.DEV) {
       supportsAutoReview: boolean;
     };
     let previewActiveProfileId = "primary";
-    let previewComputerUseReady = false;
     // 预览中保存后先返回应用中，下一次运行状态查询时完成应用。
     let previewConfigApply: ConfigApplyStatus | null = null;
     let previewRoutes: PreviewProfile[] = [
@@ -215,8 +210,6 @@ if (import.meta.env.DEV) {
         backup: ["claude-sonnet-4-5", "claude-opus-4-1"],
       },
       defaultModel: "provider-fast-coder",
-      disableTraceLogWrites: true,
-      protectCrashpadPending: true,
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
@@ -424,10 +417,6 @@ if (import.meta.env.DEV) {
       const profile = activePreviewProfile();
       if (profile) previewModelState = previewModelStateForProfile(profile);
     };
-    let previewTraceStats: typeof previewTraceLogStats | undefined;
-    let previewCrashpadStats:
-      | typeof previewCrashpadPendingStats
-      | undefined = previewCrashpadPendingStats;
     const previewRouteRequestLogs = Array.from({ length: 47 }, (_, index) => {
       const primary = index % 3 !== 1;
       const failed = index % 9 === 4;
@@ -633,10 +622,8 @@ if (import.meta.env.DEV) {
       }
       if (
         command === "plugin_marketplace_status" ||
-        command === "repair_plugin_marketplace" ||
-        command === "prepare_computer_use"
+        command === "repair_plugin_marketplace"
       ) {
-        if (command === "prepare_computer_use") previewComputerUseReady = true;
         return {
           status: "ready",
           needsRepair: false,
@@ -644,7 +631,6 @@ if (import.meta.env.DEV) {
           remoteMarketplace: true,
           remoteRegistered: true,
           managedConfigCompatible: true,
-          computerUse: { supported: true, ready: previewComputerUseReady },
         };
       }
       if (command === "runtime_status") {
@@ -739,44 +725,12 @@ if (import.meta.env.DEV) {
               status: "effective",
               detail: "渲染器控制与按需加载 API 可用",
             },
-            {
-              id: "plugin-marketplace-compatibility",
-              name: "插件市场兼容",
-              source: "builtin",
-              visibility: "internal",
-              status: "effective",
-              detail: "插件市场桥接已接管",
-            },
           ],
           fastContextToolsActive: previewConfig.fastContextTools,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadDiskProtectionActive:
-            previewClientPlatform === "macos" &&
-            previewConfig.protectCrashpadPending,
-          ...(previewTraceStats ? { traceLogStats: previewTraceStats } : {}),
-          ...(previewCrashpadStats
-            ? { crashpadPendingStats: previewCrashpadStats }
-            : {}),
         };
-      }
-      if (command === "refresh_diagnostic_storage_stats") {
-        previewTraceStats = previewTraceLogStats;
-        previewCrashpadStats = {
-          ...previewCrashpadPendingStats,
-          protectionEnabled: previewConfig.protectCrashpadPending,
-        };
-        return {
-          status: "ok",
-          traceLogStats: previewTraceStats,
-          crashpadPendingStats: previewCrashpadStats,
-        };
-      }
-      if (command === "refresh_trace_log_stats") {
-        previewTraceStats = previewTraceLogStats;
-        return { status: "ok", traceLogStats: previewTraceStats };
       }
       if (command === "query_route_request_logs") {
         const page = Math.max(1, Number(args.page) || 1);
@@ -1148,57 +1102,6 @@ if (import.meta.env.DEV) {
           models,
           restartRequired: false,
           modelHotReloaded: true,
-        };
-      }
-      if (command === "clear_diagnostic_storage") {
-        previewTraceStats = {
-          ...previewTraceLogStats,
-          databaseBytes: 49152,
-          rowCount: 0,
-          estimatedLogBytes: 0,
-        };
-        previewCrashpadStats = {
-          ...previewCrashpadPendingStats,
-          protectionEnabled: previewConfig.protectCrashpadPending,
-          reportsFound: 0,
-          completeReports: 0,
-          filesFound: 0,
-          managedFiles: 0,
-          pendingBytes: 0,
-          managedBytes: 0,
-        };
-        return {
-          status: "ok",
-          traceProtectionEnabled: previewConfig.disableTraceLogWrites,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadProtectionEnabled: previewConfig.protectCrashpadPending,
-          errors: [],
-          traceCleanup: {
-            databasesFound: 1,
-            databasesCleaned: 1,
-            rowsDeleted: 30141,
-            bytesBefore: 406921216,
-            bytesAfter: 49152,
-            bytesReclaimed: 406872064,
-          },
-          crashpadCleanup: {
-            directoriesFound: 2,
-            reportsFound: 13,
-            reportsDeleted: 13,
-            filesFound: 26,
-            filesDeleted: 26,
-            orphanFilesDeleted: 0,
-            unmanagedFiles: 0,
-            skippedRecentReports: 0,
-            bytesBefore: 3448832,
-            bytesAfter: 0,
-            bytesReclaimed: 3448832,
-            limitApplied: false,
-            stillOverLimit: false,
-            errors: [],
-          },
-          traceLogStats: previewTraceStats,
-          crashpadPendingStats: previewCrashpadStats,
         };
       }
       if (command === "save_selected_models") {

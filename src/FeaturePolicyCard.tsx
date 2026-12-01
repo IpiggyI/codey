@@ -1,9 +1,15 @@
 import { memo, type CSSProperties } from "react";
 import {
   IconAdjustmentsHorizontal,
+  IconBellOff,
+  IconCpu2,
+  IconFileSearch,
   IconHelpCircle,
   IconInfoCircle,
+  IconLockOpen,
   IconNetwork,
+  IconPaw,
+  IconShieldCode,
   IconUsersGroup,
   IconX,
 } from "@tabler/icons-react";
@@ -304,7 +310,6 @@ export const SubagentPolicyCard = memo(SubagentPolicyCardComponent);
 type FeaturePolicyCardProps = {
   config: Config;
   fastContextToolsStatus: FastContextToolsStatus;
-  isMacClient: boolean;
   isWindowsClient: boolean;
   popupContainer: HTMLElement | null;
   tooltipContainer: HTMLElement | null;
@@ -353,7 +358,6 @@ const LAUNCH_PROXY_TOOLTIP_CONTENT = (
 function FeaturePolicyCardComponent({
   config,
   fastContextToolsStatus,
-  isMacClient,
   isWindowsClient,
   configEditingDisabled,
   onConfigChange,
@@ -501,6 +505,9 @@ function FeaturePolicyCardComponent({
               <div
                 className={`feature-card gpu-mode-card full-width-card ${gpuLaunchMode.value !== "off" ? "active" : ""}`}
               >
+                <span className="feature-card-icon" aria-hidden="true">
+                  <IconCpu2 size={15} />
+                </span>
                 <div className="feature-card-header">
                   <div className="feature-card-title">
                     <strong>GPU 渲染模式</strong>
@@ -552,6 +559,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.slimCodexPet ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconPaw size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>精简 Codex 宠物模块</strong>
                 <Switch
@@ -575,6 +585,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconFileSearch size={15} />
+              </span>
               <div className="feature-card-header">
                 <div className="feature-card-title">
                   <strong>FastCtx 上下文工具</strong>
@@ -613,6 +626,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.scopeGuard ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconShieldCode size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>防御性编程控制</strong>
                 <Switch
@@ -634,57 +650,11 @@ function FeaturePolicyCardComponent({
             </div>
 
             <div
-              className={`feature-card ${config.disableTraceLogWrites ? "active" : ""}`}
-            >
-              <div className="feature-card-header">
-                <strong>Trace 日志写盘保护</strong>
-                <Switch
-                  checked={config.disableTraceLogWrites}
-                  disabled={configEditingDisabled}
-                  onCheckedChange={(checked) =>
-                    onConfigChange({
-                      ...config,
-                      disableTraceLogWrites: checked,
-                    })
-                  }
-                  aria-label="启用 Codex Trace 日志写盘保护"
-                />
-              </div>
-              <div className="feature-card-body">
-                <small>阻止Trace日志持续写入数据库影响硬盘寿命</small>
-              </div>
-            </div>
-
-            {isMacClient && (
-              <div
-                className={`feature-card ${config.protectCrashpadPending ? "active" : ""}`}
-              >
-                <div className="feature-card-header">
-                  <strong>Crashpad 磁盘保护</strong>
-                  <Switch
-                    checked={config.protectCrashpadPending}
-                    disabled={configEditingDisabled}
-                    onCheckedChange={(checked) =>
-                      onConfigChange({
-                        ...config,
-                        protectCrashpadPending: checked,
-                      })}
-                    aria-label="启用 Codex Crashpad 磁盘保护"
-                  />
-                </div>
-                <div className="feature-card-body">
-                  <small>
-                    {config.protectCrashpadPending
-                      ? "待处理崩溃报告超过安全上限时自动收敛，并保留最近写入"
-                      : "仅显示占用和提供手动清理，不执行自动容量保护"}
-                  </small>
-                </div>
-              </div>
-            )}
-
-            <div
               className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconBellOff size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>屏蔽完全访问安全提示</strong>
                 <Switch
@@ -708,6 +678,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.quotaUnlockEnabled ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconLockOpen size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>额度用尽后仍可发送</strong>
                 <Switch

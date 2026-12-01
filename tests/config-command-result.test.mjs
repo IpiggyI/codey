@@ -197,8 +197,9 @@ test("the shared boundary adopts configs only by revision", () => {
   assert.equal(isStaleConfig(baseConfig(3), baseConfig(4)), false);
 });
 
-test("App renders the apply banner through the shared visibility rule", () => {
-  assert.match(appSource, /configApplyBannerVisible\(status\.configApply, configApplyError\)/);
+test("App reports apply failures through the floating failure toast", () => {
+  assert.match(appSource, /<ConfigApplyErrorToast[\s\S]*?configApply=\{status\.configApply\}[\s\S]*?configApplyError=\{configApplyError\}[\s\S]*?onRetry=\{handleRetryConfigApply\}/);
+  assert.doesNotMatch(appSource, /configApplyBannerVisible/);
   assert.match(appSource, /configApplyCompletionNotice\(previousConfigApplyRef\.current, status\.configApply\)/);
 });
 
@@ -336,13 +337,13 @@ function saveHarnessRejecting() {
     config: { settingsRevision: 1 }, dirty: true, saveInFlightRef,
     runOperation: async (_name, action) => { await action(); },
     persist: async () => { throw new Error("boom"); },
-    setNotice: () => {}, configApplyNotice: () => ({}),
+    setNotice: () => {}, notifyConfigApply: () => {},
   };
   const compiled = ts.transpileModule(appFunctions.get("saveCurrent"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   return { saveCurrent: new Function(...Object.keys(dependencies), `${compiled}; return saveCurrent;`)(...Object.values(dependencies)), saveInFlightRef };
 }
 
-test("the save button reports progress while editing stays open for feature controls", () => {
-  assert.match(appSource, /const saving = busy === "save";\s+const saveButtonText = saving \? "保存中" : dirty \? "保存更改" : "已保存"/);
-  assert.match(appSource, /aria-label=\{saving \? "正在保存设置" : saveButtonText\}[\s\S]{0,200}loading=\{saving\}/);
+test("the save bar reports progress while editing stays open for feature controls", () => {
+  assert.match(appSource, /const saving = busy === "save";[\s\S]{0,120}const saveBar = \(dirty \|\| saving\) && \(/);
+  assert.match(appSource, /aria-label=\{saving \? "正在保存设置" : "保存更改"\}[\s\S]{0,200}loading=\{saving\}/);
 });

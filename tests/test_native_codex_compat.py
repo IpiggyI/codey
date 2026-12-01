@@ -182,6 +182,38 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertTrue(result["mock_closed"])
         self.assertEqual(result["cleanup"], [])
 
+    def test_resume_uses_saved_provider_despite_different_process_default(self):
+        for provider in ("fixture", "fixture-default"):
+            with self.subTest(provider=provider):
+                seed, resumed = mock.Mock(), mock.Mock()
+                seed.rpc.return_value = {"thread": {"id": "saved-thread"}}
+                seed.turn.return_value = resumed.turn.return_value = "completed"
+                resumed.rpc.return_value = {
+                    "modelProvider": provider, "model": compat.NEW, "reasoningEffort": "low",
+                }
+                directory = self.root / provider
+                with (
+                    mock.patch.object(compat, "Client", side_effect=(seed, resumed)) as client,
+                    mock.patch.object(compat, "expect_requests"),
+                    mock.patch.object(compat, "rollout_snapshot", return_value={"seed.jsonl": "unchanged"}),
+                ):
+                    result = compat.run_scenario("unused", directory, "resume-missing-hash", 0.2)
+
+                self.assertEqual(client.call_count, 2, result)
+                self.assertEqual(client.call_args.args[0][-2:], ["-c", 'model_provider="fixture-default"'])
+                method, params = resumed.rpc.call_args.args
+                self.assertEqual(method, "thread/resume")
+                self.assertEqual(params["threadId"], "saved-thread")
+                self.assertEqual(params["modelProvider"], "fixture")
+                self.assertEqual(params["model"], compat.NEW)
+                self.assertEqual(params["config"]["model_reasoning_effort"], "low")
+                if provider == "fixture":
+                    self.assertTrue(result["passed"], result)
+                else:
+                    self.assertFalse(result["passed"])
+                    self.assertIn("resume changed the saved provider", result["error"])
+                    resumed.turn.assert_not_called()
+
     def test_proxy_never_opens_external_tunnels(self):
         server = compat.MockResponses()
         connection = http.client.HTTPConnection("127.0.0.1", server.server.server_port, timeout=2)

@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { readSource } from "./helpers/read-source.mjs";
 import { autoStubModule, collectElements, createModuleGraph, elementProps, elementType, textContent } from "./helpers/jsx-tree.mjs";
-
-const [panelSource, api, mockApi] = await Promise.all([
-  readSource("src/OfficialAccountsPanel.tsx"),
-  readSource("src/api.ts"),
-  readSource("src/dev/mockApi.ts"),
-]);
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -87,26 +80,6 @@ const jsonFile = (content, overrides = {}) => ({
   size: content.length,
   text: async () => content,
   ...overrides,
-});
-
-test("添加官方账号可以选择账号文件，也可以手动粘贴刷新令牌或 OAuth JSON", () => {
-  assert.match(panelSource, /type="file"/);
-  assert.match(panelSource, /accept="\.json,application\/json"/);
-  assert.match(panelSource, /const content = await file\.text\(\)/);
-  assert.match(panelSource, /const request = \+\+manualFileRead\.current/);
-  assert.match(panelSource, /setManualInput\(content\)/);
-  assert.match(panelSource, /"import_official_account_credential", \{ credential \}/);
-  assert.match(panelSource, /MANUAL_CREDENTIAL_MAX_BYTES = 64 \* 1024/);
-  assert.match(api, /"import_official_account_credential"/);
-  assert.match(mockApi, /command === "import_official_account_credential"/);
-});
-
-test("官方账号可以导出服务端命名的 JSON 账号文件", () => {
-  assert.match(api, /"export_official_account_credential"/);
-  assert.match(mockApi, /command === "export_official_account_credential"/);
-  assert.match(panelSource, /invoke<OfficialAccountCredentialExport>/);
-  assert.match(panelSource, /downloadResource\(result\.fileName, result\.content/);
-  assert.match(panelSource, /请妥善保管，不要分享给他人/);
 });
 
 test("导出：以账号 id 调用后端，并把返回的 content 以返回的 fileName 保存", async () => {

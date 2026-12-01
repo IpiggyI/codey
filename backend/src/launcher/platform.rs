@@ -532,6 +532,9 @@ pub(super) fn normalized_windows_path(path: &std::path::Path) -> String {
 }
 
 #[cfg(any(windows, test))]
+pub(super) const WINDOWS_COMPUTER_USE_ENV: &str = "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE";
+
+#[cfg(any(windows, test))]
 pub(super) fn windows_codex_launch_environment(
     environment: &[(String, String)],
     home: &Path,
@@ -540,25 +543,21 @@ pub(super) fn windows_codex_launch_environment(
     let home = home.to_str().context("Codex 配置目录不是有效 UTF-8")?;
     let mut environment = environment
         .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"))
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("CODEX_HOME")
+                && !name.eq_ignore_ascii_case(WINDOWS_COMPUTER_USE_ENV)
+        })
         .cloned()
         .collect::<Vec<_>>();
     // Store 激活不继承 Codey 进程的环境，显式使用准备配置时的同一目录。
     environment.push(("CODEX_HOME".to_string(), home.to_string()));
+    environment.push((WINDOWS_COMPUTER_USE_ENV.to_string(), "1".to_string()));
     Ok(environment)
 }
 
 #[cfg(any(windows, test))]
 pub(super) fn requires_codex_home_environment(configured_home: Option<&std::ffi::OsStr>) -> bool {
     configured_home.is_some_and(|home| !home.to_string_lossy().trim().is_empty())
-}
-
-#[cfg(any(windows, test))]
-fn windows_packaged_launch_needs_environment(
-    environment: &[(String, String)],
-    configured_home: Option<&std::ffi::OsStr>,
-) -> bool {
-    !environment.is_empty() || requires_codex_home_environment(configured_home)
 }
 
 #[cfg(any(windows, test))]
@@ -580,27 +579,21 @@ pub(super) async fn spawn_windows_codex(
         !require_launch_environment || !environment.is_empty(),
         "Codex 启动环境未能应用，已停止启动"
     );
-    let needs_packaged_environment = windows_packaged_launch_needs_environment(
-        environment,
-        std::env::var_os("CODEX_HOME").as_deref(),
-    );
     let environment_required = require_launch_environment
         || requires_codex_home_environment(std::env::var_os("CODEX_HOME").as_deref());
     let environment =
         windows_codex_launch_environment(environment, crate::codex_config::codex_home())?;
-    if let Some(activation) =
-        codey_runtime_core::launcher::build_packaged_activation(app_dir, debug_port, extra_args)
-        && let codey_runtime_core::launcher::CodexLaunch::PackagedActivation {
-            app_user_model_id,
-            arguments,
-            ..
-        } = activation
+    if let Some(codey_runtime_core::launcher::CodexLaunch::PackagedActivation {
+        app_user_model_id,
+        arguments,
+        ..
+    }) = codey_runtime_core::launcher::build_packaged_activation(app_dir, debug_port, extra_args)
     {
         return activate_windows_codex(
             app_dir,
             &app_user_model_id,
             &arguments,
-            needs_packaged_environment.then_some(environment.as_slice()),
+            &environment,
             environment_required,
         )
         .await;
@@ -652,7 +645,7 @@ pub(super) async fn activate_windows_codex(
     app_dir: &Path,
     app_user_model_id: &str,
     arguments: &str,
-    environment: Option<&[(String, String)]>,
+    environment: &[(String, String)],
     environment_required: bool,
 ) -> Result<(SpawnedCodex, bool)> {
     use super::windows_activation::ActivationSupervisor;
@@ -665,20 +658,19 @@ pub(super) async fn activate_windows_codex(
         atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
-    let (mut package_debug_session, environment_applied) = if let Some(environment) = environment {
-        match WindowsPackageDebugSession::start(app_dir, environment) {
-            Ok(session) => (session, true),
-            Err(error) if windows_can_fallback_to_activation(environment_required, &error) => {
-                let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-                    "launcher.windows_package_environment_unavailable",
-                    serde_json::json!({"detail": format!("{error:#}"), "fallback": "ordinary_activation"}),
-                );
-                (WindowsPackageDebugSession::clean()?, false)
-            }
-            Err(error) => return Err(error),
+    let (mut package_debug_session, environment_applied) = match WindowsPackageDebugSession::start(
+        app_dir,
+        environment,
+    ) {
+        Ok(session) => (session, true),
+        Err(error) if windows_can_fallback_to_activation(environment_required, &error) => {
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "launcher.windows_package_environment_unavailable",
+                serde_json::json!({"detail": format!("{error:#}"), "fallback": "ordinary_activation"}),
+            );
+            (WindowsPackageDebugSession::clean()?, false)
         }
-    } else {
-        (WindowsPackageDebugSession::clean()?, false)
+        Err(error) => return Err(error),
     };
     let feedback = package_debug_session.feedback_path();
     package_debug_session.begin_activation();
@@ -2693,6 +2685,14 @@ mod compatibility_tests {
                 ("CODEY_TEST_WRAPPER".into(), "enabled".into()),
                 ("Codex_Home".into(), "stale-home".into()),
                 ("CODEX_HOME".into(), "another-home".into()),
+                (
+                    "codex_electron_enable_windows_computer_use".into(),
+                    "0".into(),
+                ),
+                (
+                    "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".into(),
+                    "off".into(),
+                ),
             ],
             &home,
         )
@@ -2708,6 +2708,20 @@ mod compatibility_tests {
             "model = 'custom-model'\n"
         );
         assert!(environment.contains(&("CODEY_TEST_WRAPPER".into(), "enabled".into())));
+        let computer_use = environment
+            .iter()
+            .filter(|(name, _)| {
+                name.eq_ignore_ascii_case("CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE")
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            computer_use,
+            vec![(
+                "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".into(),
+                "1".into()
+            )]
+        );
     }
 
     #[test]
@@ -2717,6 +2731,7 @@ mod compatibility_tests {
         let home = Path::new(&environment[0].1);
         assert!(home.is_absolute());
         assert_eq!(home, std::env::current_dir().unwrap().join(relative));
+        assert!(environment.contains(&(WINDOWS_COMPUTER_USE_ENV.into(), "1".into())));
     }
 
     #[test]
@@ -2729,24 +2744,6 @@ mod compatibility_tests {
         for value in [r"D:\Codex 配置", "relative-codex-home"] {
             assert!(requires_codex_home_environment(Some(OsStr::new(value))));
         }
-    }
-
-    #[test]
-    fn windows_store_delivers_optional_wrapper_and_custom_home_environments() {
-        use std::ffi::OsStr;
-
-        for home in [None, Some(OsStr::new("")), Some(OsStr::new("  "))] {
-            assert!(!windows_packaged_launch_needs_environment(&[], home));
-            // 即使没有运行时覆盖，也传递包装器环境以确认执行。
-            assert!(windows_packaged_launch_needs_environment(
-                &[("CODEX_CLI_PATH".into(), "Codey.exe".into())],
-                home,
-            ));
-        }
-        assert!(windows_packaged_launch_needs_environment(
-            &[],
-            Some(OsStr::new("relative-home")),
-        ));
     }
 
     #[test]

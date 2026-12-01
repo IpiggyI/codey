@@ -8,8 +8,8 @@
  */
 @layer theme, base, components, utilities;
 
-@import "tailwindcss";
-@import "tw-animate-css";
+@import "tailwindcss" source(none);
+@import "./tailwind-animate.css";
 
 @import "@heroui/styles/base/base.css" layer(base);
 @import "@heroui/styles/base/scrollbar.css" layer(base);
@@ -63,7 +63,9 @@
 /* 主题由宿主同步后显式设置，避免系统深色覆盖 Codex 手动选择的浅色。 */
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
-/* Tailwind 只需扫描实际导入的 HeroUI 组件源码。 */
+/* Tailwind 只需扫描控制台源码（排除开发 Mock）及实际导入的 HeroUI 组件源码。 */
+@source ".";
+@source not "./dev";
 @source "../node_modules/@heroui/react/dist/utils";
 @source "../node_modules/@heroui/react/dist/hooks";
 @source "../node_modules/@heroui/react/dist/components/button";
@@ -89,69 +91,69 @@
 
 /*
  * Codey 色板映射到 HeroUI 语义色变量；派生的 hover / soft 变体由 HeroUI 主题自动按 --accent 计算。
- * --radius 取 12px：HeroUI 的 rounded-* 工具类按它的倍数派生（sm 6px、md 9px、lg 12px）。
+ * --radius 取 10px：HeroUI 的 rounded-* 工具类按它的倍数派生（sm 5px、md 7.5px、lg 10px）。
  */
 @layer theme {
   :root,
   [data-theme="light"] {
-    --radius: 12px;
-    --accent: #1d8cf0;
+    --radius: 10px;
+    --accent: #0071e3;
     --accent-foreground: #ffffff;
-    --link: #1d8cf0;
-    --danger: #f4212e;
-    --success: #00a36c;
-    --warning: #e08600;
-    --background: #ffffff;
-    --foreground: #0f1419;
+    --link: #0066cc;
+    --danger: #d70015;
+    --success: #1f7a34;
+    --warning: #a85400;
+    --background: #f2f2f7;
+    --foreground: #1d1d1f;
     --surface: #ffffff;
-    --surface-secondary: #f7f9f9;
-    --surface-tertiary: #eff3f4;
+    --surface-secondary: #f2f2f7;
+    --surface-tertiary: #e9e9ee;
     --overlay: #ffffff;
-    --default: #eff3f4;
-    --default-foreground: #0f1419;
-    --muted: #536471;
-    --border: #e6eaed;
-    --divider: #eff3f4;
-    --field-background: #eff3f4;
-    --field-foreground: #0f1419;
-    --field-placeholder: #8b98a5;
-    --field-radius: 12px;
+    --default: #ececf0;
+    --default-foreground: #1d1d1f;
+    --muted: #636366;
+    --border: #e3e3e8;
+    --divider: #ececf0;
+    --field-background: #f3f3f6;
+    --field-foreground: #1d1d1f;
+    --field-placeholder: #68686d;
+    --field-radius: 10px;
     --field-shadow: 0 0 0 0 transparent;
-    --field-border: transparent;
-    --field-border-hover: #cfd9de;
-    --field-border-focus: #1d8cf0;
-    --focus: #1d8cf0;
-    --overlay-shadow: 0 0 15px rgba(101, 119, 134, 0.2), 0 0 3px 1px rgba(101, 119, 134, 0.15);
+    --field-border: #e0e0e6;
+    --field-border-hover: #c7c7cd;
+    --field-border-focus: #0071e3;
+    --focus: #0071e3;
+    --overlay-shadow: 0 18px 50px -12px rgba(0, 0, 0, 0.22), 0 4px 14px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.12);
   }
 
   [data-theme="dark"] {
-    --radius: 12px;
-    --accent: #3b9eff;
+    --radius: 10px;
+    --accent: #0071e3;
     --accent-foreground: #ffffff;
-    --link: #58adff;
-    --danger: #ff5c6c;
-    --success: #24c98b;
-    --warning: #f5b041;
-    --background: #171a20;
-    --foreground: #eceff4;
-    --surface: #1d2129;
-    --surface-secondary: #222731;
-    --surface-tertiary: #282e3a;
-    --overlay: #20252e;
-    --default: #262c37;
-    --default-foreground: #eceff4;
-    --muted: #9aa3b2;
-    --border: #2b313d;
-    --divider: #232833;
-    --field-background: #14171d;
-    --field-foreground: #eceff4;
-    --field-placeholder: #6e7787;
-    --field-radius: 12px;
+    --link: #4da3ff;
+    --danger: #ff6961;
+    --success: #30d158;
+    --warning: #ff9f0a;
+    --background: #0b0b0d;
+    --foreground: #f5f5f7;
+    --surface: #1c1c1e;
+    --surface-secondary: #242427;
+    --surface-tertiary: #2c2c2e;
+    --overlay: #242427;
+    --default: #2c2c2e;
+    --default-foreground: #f5f5f7;
+    --muted: #a1a1a6;
+    --border: #2e2e32;
+    --divider: #29292c;
+    --field-background: #2a2a2d;
+    --field-foreground: #f5f5f7;
+    --field-placeholder: #8e8e93;
+    --field-radius: 10px;
     --field-shadow: 0 0 0 0 transparent;
-    --field-border: #2e3543;
-    --field-border-hover: #3e4759;
-    --field-border-focus: #3b9eff;
-    --focus: #3b9eff;
-    --overlay-shadow: 0 18px 42px rgba(0, 0, 0, 0.46), 0 4px 12px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --field-border: #38383c;
+    --field-border-hover: #4c4c51;
+    --field-border-focus: #4da3ff;
+    --focus: #4da3ff;
+    --overlay-shadow: 0 22px 60px -12px rgba(0, 0, 0, 0.7), 0 4px 14px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.16);
   }
 }

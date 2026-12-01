@@ -795,7 +795,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "64");
+  assert.equal(patch.version, "65");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -920,6 +920,12 @@ test("model list results are patched before the renderer query caches them", asy
     ["gpt-5.6-sol", routeModel],
   );
   assert.equal(runtime.patch.rewriteIncomingResult("thread/list", upstream), upstream);
+  // 托管模式的 model/list 改写会多传一个宿主标识参数。
+  const hosted = runtime.patch.rewriteIncomingResult("model/list", upstream, "local");
+  assert.deepEqual(
+    hosted.data.map((model) => model.model),
+    ["gpt-5.6-sol", routeModel],
+  );
   runtime.patch.dispose();
 });
 
@@ -5092,6 +5098,23 @@ test("CDP accepts a cold picker as deferred rather than requiring a restart", as
   assert.equal(report.ok, true);
   assert.equal(report.delivered, "deferred");
   assert.equal(report.delivery.pendingQueryEntries, 0);
+  runtime.patch.dispose();
+});
+
+test("scheduled refresh discovers a QueryClient mounted after cold catalog delivery", async () => {
+  const catalog = { status: "ok", models: ["gpt-6.2-sol"], default_model: "gpt-6.2-sol" };
+  const body = new FakeElementCore("body", { connected: true });
+  const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
+  const scansAfterColdLoad = runtime.wildcardScanCount();
+  assert.equal(runtime.patch.delivery().queryClients, 0);
+
+  const lateQueryClient = activeModelQueryClient(["stale"]);
+  body.__reactFiber$lateMount = { memoizedProps: { queryClient: lateQueryClient } };
+  await runtime.runPendingTimers();
+
+  assert.equal(runtime.patch.delivery().queryClients, 1);
+  assert.deepEqual(lateQueryClient.models(), ["gpt-6.2-sol"]);
+  assert.equal(runtime.wildcardScanCount(), scansAfterColdLoad, "primary-root discovery must not repeat a full wildcard scan");
   runtime.patch.dispose();
 });
 

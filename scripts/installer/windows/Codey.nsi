@@ -39,8 +39,6 @@ Section "Codey" SEC_CODEY
   File "${PROJECT_ROOT}\README.md"
   File "${PROJECT_ROOT}\LICENSE"
   File "${PROJECT_ROOT}\THIRD_PARTY_NOTICES.md"
-  SetOutPath "$INSTDIR\licenses\ComputerUse"
-  File "${PROJECT_ROOT}\vendor\ComputerUse\LICENSE"
   SetOutPath "$INSTDIR\licenses\FastCtx"
   File "${PROJECT_ROOT}\licenses\FastCtx\LICENSE-APACHE"
   File "${PROJECT_ROOT}\licenses\FastCtx\NOTICE"

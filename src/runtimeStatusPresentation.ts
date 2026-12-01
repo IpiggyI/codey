@@ -6,7 +6,6 @@ import type {
 
 type OptimizationFeatureIcon =
   | "code"
-  | "database"
   | "fastctx"
   | "notifications"
   | "subagent";
@@ -27,8 +26,6 @@ type OptimizationRuntimeStatus = Pick<
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 export type InjectionIssue = {
@@ -52,7 +49,6 @@ const INTERNAL_COMPONENT_IMPACTS: Record<string, string> = {
   "model-whitelist": "Codex 模型列表不会按 Codey 的模型设置过滤和补充。",
   "settings-overlay-loader": "Codex 设置中的 Codey 配置面板可能无法打开。",
   "renderer-controls": "侧栏会话工具、默认中文界面等页面增强可能不可用。",
-  "plugin-marketplace-compatibility": "插件市场可能无法显示和管理 Codey 内置市场的插件。",
 };
 
 const ISSUE_RULES: Array<{
@@ -174,26 +170,6 @@ export function buildEnabledOptimizationFeatures(
       icon: "notifications",
       name: "消息通知",
       detail: `已启用 ${activeNotificationChannelCount} 个通知渠道`,
-      sourceLabel: "Codey",
-    });
-  }
-
-  const traceWriteProtectionActive =
-    status.traceLogWriteProtectionActive === true;
-  const crashpadDiskProtectionActive =
-    status.crashpadDiskProtectionActive === true;
-  if (traceWriteProtectionActive || crashpadDiskProtectionActive) {
-    const protectionDetail =
-      traceWriteProtectionActive && crashpadDiskProtectionActive
-        ? "Codex Trace 日志与 Crashpad 磁盘保护均已生效"
-        : traceWriteProtectionActive
-          ? "Codex Trace 日志写盘保护已生效"
-          : "Codex Crashpad 磁盘保护已生效";
-    appliedFeatures.push({
-      id: "disk-write-protection",
-      icon: "database",
-      name: "写盘保护",
-      detail: protectionDetail,
       sourceLabel: "Codey",
     });
   }

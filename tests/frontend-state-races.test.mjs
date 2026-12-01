@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { createModuleGraph } from "./helpers/jsx-tree.mjs";
 
-const { configApplyBannerVisible } = createModuleGraph(new URL("../src/configApply.ts", import.meta.url)).exports;
+const { configApplyFailureToast } = createModuleGraph(new URL("../src/configApply.ts", import.meta.url)).exports;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {
   let resolve, reject;
@@ -113,7 +113,7 @@ test("two saves in a row poll until the later save finishes and then stop", asyn
   h.current.acceptConfigApply({ revision: 1, state: "pending" });
   h.current.acceptConfigApply({ revision: 2, state: "pending" });
   h.render();
-  assert.equal(configApplyBannerVisible(h.current.status.configApply, h.current.configApplyError), false);
+  assert.equal(configApplyFailureToast(h.current.status.configApply, h.current.configApplyError), null);
   const replies = [
     { revision: 1, state: "applied" },
     { revision: 2, state: "pending" },
@@ -128,11 +128,11 @@ test("two saves in a row poll until the later save finishes and then stop", asyn
   }
   assert.deepEqual(replies, []);
   assert.deepEqual(h.current.status.configApply, { revision: 2, state: "applied" });
-  assert.equal(configApplyBannerVisible(h.current.status.configApply, h.current.configApplyError), false);
+  assert.equal(configApplyFailureToast(h.current.status.configApply, h.current.configApplyError), null);
   assert.equal(h.timers.size, 0);
 });
 
-test("a failed application keeps the banner with its reason and stops polling", async context => {
+test("a failed application reports its reason through the failure toast and stops polling", async context => {
   const h = runtimeStatusHarness(context);
   h.current.acceptConfigApply({ revision: 4, state: "pending" });
   h.render();
@@ -140,6 +140,6 @@ test("a failed application keeps the banner with its reason and stops polling", 
   h.requests.at(-1).resolve({ running: true, configApply: { revision: 4, state: "failed", error: "连接中断" } });
   await flush(); h.render();
   assert.equal(h.current.status.configApply.error, "连接中断");
-  assert.equal(configApplyBannerVisible(h.current.status.configApply, h.current.configApplyError), true);
+  assert.equal(configApplyFailureToast(h.current.status.configApply, h.current.configApplyError)?.text, "连接中断");
   assert.equal(h.timers.size, 0);
 });

@@ -10,11 +10,6 @@
 
     Does not install, start, or stop Codey.
 #>
-param(
-    [string]$ComputerUseGo = '',
-    [switch]$RunComputerUseTests
-)
-
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -165,20 +160,8 @@ try {
     Set-Location -LiteralPath $WorkRoot
 
     $rustcVersion = Assert-WindowsRustc
-    $go = $ComputerUseGo
-    if ([string]::IsNullOrWhiteSpace($go)) { $go = Get-WindowsExePath 'go.exe' }
-    if ([string]::IsNullOrWhiteSpace($go) -or -not (Test-Path -LiteralPath $go)) {
-        throw 'Windows go.exe missing; add Go to PATH or pass -ComputerUseGo with its absolute path'
-    }
-    if ($go -match '(?i)wsl\.localhost|wsl\$' -or $go -notmatch '(?i)\.exe$') {
-        throw 'Computer Use requires native Windows go.exe'
-    }
-    $goVersion = & $go version
-    if ($LASTEXITCODE -ne 0) { throw 'go.exe version failed' }
-    $env:CODEY_COMPUTER_USE_GO = $go
     $makensis = Resolve-Makensis
     Write-NsisLog "rustc=$rustcVersion; makensis=$makensis"
-    Write-NsisLog "go=$goVersion"
     $null = Import-VcVars64
     $link = Get-WindowsExePath 'link.exe'
     if (-not $link) { throw "link.exe missing after vcvars64" }
@@ -201,7 +184,6 @@ try {
     Copy-SmallTree -Source (Join-Path $RepoRoot '.cargo') -Destination (Join-Path $AppCopy '.cargo')
     Copy-SmallTree -Source (Join-Path $RepoRoot 'backend') -Destination (Join-Path $AppCopy 'backend') -ExcludeDirNames @('target')
     Copy-SmallTree -Source (Join-Path $RepoRoot 'vendor\CodeyRuntime') -Destination (Join-Path $AppCopy 'vendor\CodeyRuntime') -ExcludeDirNames @('target')
-    Copy-SmallTree -Source (Join-Path $RepoRoot 'vendor\ComputerUse') -Destination (Join-Path $AppCopy 'vendor\ComputerUse')
     Copy-SmallTree -Source (Join-Path $RepoRoot 'src') -Destination (Join-Path $AppCopy 'src')
     Copy-SmallTree -Source (Join-Path $RepoRoot 'public') -Destination (Join-Path $AppCopy 'public')
     Copy-SmallTree -Source (Join-Path $RepoRoot 'dist-overlay') -Destination (Join-Path $AppCopy 'dist-overlay')
@@ -228,19 +210,6 @@ try {
     Write-NsisLog "cargo build --release in $AppCopy"
     Push-Location $AppCopy
     try {
-        if ($RunComputerUseTests) {
-            $testDebug = $env:CARGO_PROFILE_TEST_DEBUG
-            $testIncremental = $env:CARGO_PROFILE_TEST_INCREMENTAL
-            try {
-                $env:CARGO_PROFILE_TEST_DEBUG = '0'
-                $env:CARGO_PROFILE_TEST_INCREMENTAL = 'false'
-                & (Join-Path $WindowsCargoBin 'cargo.exe') test -p codey computer_use::tests --locked
-                if ($LASTEXITCODE -ne 0) { throw "Computer Use native tests failed: $LASTEXITCODE" }
-            } finally {
-                $env:CARGO_PROFILE_TEST_DEBUG = $testDebug
-                $env:CARGO_PROFILE_TEST_INCREMENTAL = $testIncremental
-            }
-        }
         & (Join-Path $WindowsCargoBin 'cargo.exe') build --release --manifest-path (Join-Path $AppCopy 'Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed: $LASTEXITCODE" }
     } finally {

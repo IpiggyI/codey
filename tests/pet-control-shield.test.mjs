@@ -303,6 +303,17 @@ test("pet slim mode blocks the renamed mini entry points without hiding models",
     null,
     "a model option must never match the mini entry point labels",
   );
+  for (const id of [
+    "settings.overview.pets",
+    "settings.appshots.alwaysSendToMini.label",
+    "settings.appshots.alwaysSendToMini.description",
+    "codex.commandMenu.miniPetSearchAlias",
+    "settings.personalization.avatars.selected",
+  ]) {
+    const control = new FakeElement("打开设置");
+    control.__reactProps$test = { children: { props: { id } } };
+    assert.equal(runtime.window.__codeyPetControlShield.isPetControl(control), true, id);
+  }
 });
 
 test("pet slim mode stops the current settings menu before lazy pet resources load", () => {

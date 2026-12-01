@@ -128,7 +128,7 @@ test("console cards and settings shell use HeroUI without Mantine imports", asyn
   assert.match(sources[5], /<PasswordInput[\s\S]*onVisibilityChange=/);
 });
 
-test("notification channels, notices and trace log use HeroUI without Mantine imports", async () => {
+test("notification channels and notices use HeroUI without Mantine imports", async () => {
   const files = [
     "src/notifications/NotificationChannelDialog.tsx",
     "src/notifications/NotificationChannelsCard.tsx",
@@ -136,7 +136,6 @@ test("notification channels, notices and trace log use HeroUI without Mantine im
     "src/notifications/WebhookChannelEditor.tsx",
     "src/notifications/WechatClawChannelEditor.tsx",
     "src/useAppNotice.tsx",
-    "src/TraceLogModule.tsx",
   ];
   const sources = await Promise.all(
     files.map((file) => readFile(new URL(file, root), "utf8")),
@@ -153,8 +152,6 @@ test("notification channels, notices and trace log use HeroUI without Mantine im
   assert.match(sources[1], /from "\.\.\/components\/ui"/);
   assert.match(sources[5], /from "\.\/components\/ui"/);
   assert.match(sources[5], /autoDismissEnabled/);
-  assert.doesNotMatch(sources[6], /from "@heroui\/react"/);
-  assert.match(sources[6], /from "\.\/components\/ui"/);
 });
 
 test("subagent model picker uses HeroUI ComboBox primitives", async () => {
@@ -272,15 +269,16 @@ test("console surfaces do not erase page spacing with inline padding", async () 
     `${styles}\n${appSource}`,
     /\.config-header-(?:inner|right|actions)|\.config-brand(?:-|\s*\{)/,
   );
-  // 基础功能页的功能开关与通知渠道在描边容器内两列排布，奇数项时最后一项占满整行。
+  // 基础功能页的功能开关与通知渠道是单列平铺行，行间用缩进的发丝线分隔，不再两列排布。
   assert.match(
     styles,
-    /\.overview-config \.feature-grid,\s*\.overview-config \.notification-channel-list\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/,
+    /\.feature-grid > \.feature-card \+ \.feature-card::before\s*\{[^}]*border-top:\s*1px solid var\(--codey-border-subtle\)/,
   );
   assert.match(
     styles,
-    /\.overview-config \.notification-channel-list > li:last-child:nth-child\(odd\)\s*\{\s*grid-column:\s*1 \/ -1;/,
+    /\.notification-channel-list > li \+ li::before\s*\{[^}]*border-top:/,
   );
+  assert.doesNotMatch(styles, /\.overview-config \.feature-grid[^{]*\{[^}]*grid-template-columns:\s*repeat\(2/);
   assert.doesNotMatch(
     styles,
     /\.notification-channel-list > li:only-child/,

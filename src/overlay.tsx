@@ -6,7 +6,6 @@ import coreStyles from "./styles.css?inline";
 import operationsStyles from "./styles.operations.css?inline";
 import modelStyles from "./styles.models.css?inline";
 import featureStyles from "./styles.features.css?inline";
-import diagnosticStyles from "./styles.diagnostics.css?inline";
 import responsiveStyles from "./styles.responsive.css?inline";
 import { codeyApiPath } from "./api";
 import { SETTINGS_OVERLAY_Z_INDEX_CSS } from "./overlay.constants";
@@ -69,7 +68,6 @@ if (!window.__codeySettingsOverlay) {
       operationsStyles,
       modelStyles,
       featureStyles,
-      diagnosticStyles,
       responsiveStyles,
     ),
   ];
@@ -92,6 +90,7 @@ if (!window.__codeySettingsOverlay) {
 
   let hideTimer: number | undefined;
   let visible = false;
+  let mounted = false;
 
   // 关闭或预加载期间让宿主脱离文档，避免 ShadowRoot 的大样式表常驻主文档的全局样式失效集。
   const hide = () => {
@@ -103,13 +102,14 @@ if (!window.__codeySettingsOverlay) {
     host.remove();
   };
   const reactRoot = ReactDOM.createRoot(rootElement);
-  const render = (visible: boolean) => {
+  const render = (nextVisible: boolean) => {
+    mounted = true;
     reactRoot.render(
       <UiProvider container={modalContainer}>
         <App
           embedded
           modalContainer={modalContainer}
-          modalVisible={visible}
+          modalVisible={nextVisible}
           onAfterClose={hide}
           onClose={close}
         />
@@ -125,6 +125,7 @@ if (!window.__codeySettingsOverlay) {
   };
   const open = () => {
     if (visible) return;
+    const alreadyMounted = mounted;
     visible = true;
     window.clearTimeout(hideTimer);
     hideTimer = undefined;
@@ -133,11 +134,15 @@ if (!window.__codeySettingsOverlay) {
     host.style.display = "block";
     host.setAttribute("aria-hidden", "false");
     render(true);
-    window.dispatchEvent(new CustomEvent(SETTINGS_OPENED_EVENT));
+    // 首次打开时 App 挂载即加载配置与状态，只有再次打开才需要通知刷新。
+    if (alreadyMounted) {
+      window.dispatchEvent(new CustomEvent(SETTINGS_OPENED_EVENT));
+    }
   };
   const isOpen = () => visible;
 
-  render(false);
+  // 预加载阶段仅准备 ShadowRoot 与样式表，首次打开时再挂载 React 树，
+  // 避免未打开设置页就触发运行状态探针和配置请求。
   window.__codeySettingsOverlay = {
     open,
     close,

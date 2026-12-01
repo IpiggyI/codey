@@ -23,6 +23,7 @@ function loadPatch() {
   }
   const context = vm.createContext({
     URL,
+    Symbol,
     Map: TrackingMap,
     __codeyPatchLog: (record) => logs.push(JSON.parse(record)),
     console: { error() {} },
@@ -31,8 +32,8 @@ function loadPatch() {
   return {
     logs,
     maps,
-    patch(source) {
-      return context.__codeyRendererPatchEntry(assetUrl, source) ?? source;
+    patch(source, url = assetUrl) {
+      return context.__codeyRendererPatchEntry(url, source) ?? source;
     },
   };
 }
@@ -63,7 +64,7 @@ test("large rewritten assets are not retained in the patch script maps", () => {
   assert.deepEqual(harness.logs, []);
 });
 
-test("failed gate deduplication is isolated by source and repeated patches stay identical", () => {
+test("failed gate deduplication is isolated by asset URL and source length and repeated patches stay identical", () => {
   const harness = loadPatch();
   const incompatible = "supportsIndependentSpeedModes ultrafast_mode";
   assert.equal(harness.patch(incompatible), incompatible);
@@ -83,9 +84,13 @@ test("failed gate deduplication is isolated by source and repeated patches stay 
     ],
   );
 
+  const otherUrl = "app://-/assets/app-primary-other.js";
+  assert.equal(harness.patch(incompatible, otherUrl), incompatible);
+  assert.equal(harness.logs.length, 3);
+
   const first = harness.patch(accessFixture);
   const second = harness.patch(accessFixture);
   assert.equal(first, second);
   assert.match(first, /if\(null==t\)return!0/);
-  assert.equal(harness.logs.length, 2);
+  assert.equal(harness.logs.length, 3);
 });

@@ -705,12 +705,6 @@ pub struct CodeyConfig {
     #[serde(default)]
     pub default_model: String,
     #[serde(default = "default_true")]
-    pub disable_trace_log_writes: bool,
-    /// Keeps Codex/ChatGPT Crashpad pending reports below a bounded disk
-    /// budget. The guard only manages validated report files on macOS.
-    #[serde(default = "default_true")]
-    pub protect_crashpad_pending: bool,
-    #[serde(default = "default_true")]
     pub slim_codex_pet: bool,
     /// Selects at most one Chromium GPU diagnostic argument for the next
     /// Codey-managed Codex launch. Disabled by default and ignored on macOS.
@@ -842,8 +836,6 @@ impl Default for CodeyConfig {
             upstream_models_by_provider: BTreeMap::new(),
             model_alias_history: BTreeMap::new(),
             default_model: String::new(),
-            disable_trace_log_writes: true,
-            protect_crashpad_pending: true,
             slim_codex_pet: true,
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
@@ -3846,7 +3838,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_guards_can_be_disabled_explicitly() {
+    fn legacy_diagnostic_guard_fields_are_ignored_on_load() {
         let config = serde_json::from_str::<CodeyConfig>(
             r#"{"activeProfileId":"","profiles":[],"disableTraceLogWrites":false,"protectCrashpadPending":false}"#,
         )
@@ -3854,16 +3846,8 @@ mod tests {
         .normalize();
         let serialized = serde_json::to_value(&config).unwrap();
 
-        assert!(!config.disable_trace_log_writes);
-        assert!(!config.protect_crashpad_pending);
-        assert_eq!(
-            serialized.get("disableTraceLogWrites"),
-            Some(&serde_json::json!(false))
-        );
-        assert_eq!(
-            serialized.get("protectCrashpadPending"),
-            Some(&serde_json::json!(false))
-        );
+        assert!(serialized.get("disableTraceLogWrites").is_none());
+        assert!(serialized.get("protectCrashpadPending").is_none());
     }
 
     #[test]
@@ -3889,16 +3873,6 @@ mod tests {
         assert!(serialized["webhook"].get("enabled").is_none());
         assert!(serialized["webhook"].get("url").is_none());
         assert!(serialized["webhook"].get("secret").is_none());
-    }
-
-    #[test]
-    fn trace_log_guard_defaults_to_enabled_for_existing_configs() {
-        let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-            .unwrap()
-            .normalize();
-
-        assert!(config.disable_trace_log_writes);
-        assert!(config.protect_crashpad_pending);
     }
 
     #[test]

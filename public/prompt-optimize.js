@@ -24,10 +24,12 @@
   const scanDelayMs = 250;
   const repositionDelayMs = 100;
   const composerAnchorSelector = "[data-above-composer-conversation-id]";
+  const conversationFallbackAttribute = "data-conversation-id";
+  const prosemirrorSelector = ".ProseMirror";
   const composerCandidateSelector =
-    "textarea, [contenteditable='true'], [role='textbox']";
+    ".ProseMirror[contenteditable='true'], [contenteditable='true'], [role='textbox']";
   const composerFallbackSelector =
-    "main textarea, main [contenteditable='true'], main [role='textbox'], textarea, [contenteditable='true'][role='textbox']";
+    "main .ProseMirror[contenteditable='true'], main [contenteditable='true'], main [role='textbox'], .ProseMirror[contenteditable='true'], [contenteditable='true'][role='textbox']";
   const composerControlSelector = "button, [role='button']";
   const ignoredComposerContainerSelector =
     "dialog, [role='dialog'], [aria-modal='true']";
@@ -44,10 +46,14 @@
 
   const publishInjectionStatus = () => {
     if (!ready) return;
-    const entry = window.__codeyInjectionStatus?.[injectionStatusId];
-    if (!entry || entry.status === "pending") return;
     const status = enabled ? "effective" : "inactive";
     const detail = enabled ? "提示词优化按钮已就绪" : "提示词优化已关闭";
+    if (typeof window.__codeySharedRuntime?.publishInjectionStatus === "function") {
+      window.__codeySharedRuntime.publishInjectionStatus(injectionStatusId, status, detail);
+      return;
+    }
+    const entry = window.__codeyInjectionStatus?.[injectionStatusId];
+    if (!entry || entry.status === "pending") return;
     if (entry.status === status && entry.detail === detail && !entry.error) return;
     entry.status = status;
     entry.detail = detail;
@@ -71,12 +77,16 @@
   let configLoadAttempts = 0;
   let observer = null;
   let observerActive = false;
+  let listenersBound = false;
   let unsubscribeMutations = null;
   const pendingOptimizations = new Map();
 
   const MAX_CONFIG_LOAD_ATTEMPTS = 10;
 
   const callBridge = (path, payload = {}) => {
+    if (typeof window.__codeySharedRuntime?.callBridge === "function") {
+      return window.__codeySharedRuntime.callBridge(path, payload, { rejectOnUnavailable: true });
+    }
     if (typeof window.__codexSessionDeleteBridge === "function") {
       return window.__codexSessionDeleteBridge(path, payload);
     }
@@ -222,7 +232,6 @@
 
   const isComposerInput = (element) => {
     if (!element) return false;
-    if (element.tagName === "TEXTAREA") return true;
     if (element.isContentEditable === true) return true;
     if (element.getAttribute?.("contenteditable") === "true") return true;
     return element.getAttribute?.("role") === "textbox";
@@ -397,7 +406,7 @@
       element?.getAttribute?.("aria-label"),
       element?.getAttribute?.("title"),
       element?.getAttribute?.("data-testid"),
-      element?.textContent || element?.innerText,
+      typeof element?.textContent === "string" ? element.textContent : "",
     ]
       .filter((value) => typeof value === "string" && value.trim())
       .join(" ")
@@ -412,9 +421,7 @@
       return Number.NEGATIVE_INFINITY;
     }
     const descriptor = controlDescriptor(control);
-    const visibleText = [control.textContent, control.innerText]
-      .filter((value) => typeof value === "string" && value.trim())
-      .join(" ")
+    const visibleText = (typeof control.textContent === "string" ? control.textContent : "")
       .replace(/\s+/g, " ")
       .trim();
     const hasModelHint = /(^|[^a-z])model([^a-z]|$)|模型/i.test(descriptor);
@@ -556,10 +563,46 @@
     updateButtonState();
   };
 
+  const extractProseMirrorView = (node) => {
+    let desc = node?.pmViewDesc;
+    let depth = 0;
+    while (desc && depth < 16) {
+      const view = desc.view;
+      if (
+        view &&
+        typeof view.dispatch === "function" &&
+        typeof view.state?.tr?.insertText === "function" &&
+        typeof view.state?.doc?.content?.size === "number"
+      ) {
+        return view;
+      }
+      desc = desc.parent;
+      depth += 1;
+    }
+    return null;
+  };
+
+  const resolveProseMirrorView = (element) => {
+    if (!element || typeof element !== "object") return null;
+    const direct = extractProseMirrorView(element);
+    if (direct) return direct;
+    const child = element.querySelector?.(prosemirrorSelector);
+    const fromChild = child ? extractProseMirrorView(child) : null;
+    if (fromChild) return fromChild;
+    const ancestor = element.closest?.(prosemirrorSelector);
+    return ancestor && ancestor !== element
+      ? extractProseMirrorView(ancestor)
+      : null;
+  };
+
   const readComposerText = (element = inputElement) => {
     if (!element) return "";
-    if (element.tagName === "TEXTAREA") {
-      return element.value;
+    const view = resolveProseMirrorView(element);
+    if (view && typeof view.state?.doc?.textBetween === "function") {
+      return view.state.doc.textBetween(0, view.state.doc.content.size, "\n", "\n");
+    }
+    if (typeof view?.state?.doc?.textContent === "string") {
+      return view.state.doc.textContent;
     }
     return element.innerText || "";
   };
@@ -577,7 +620,9 @@
           : null;
       }
     }
-    return null;
+    const fallbackOwner = element.closest?.(`[${conversationFallbackAttribute}]`);
+    const fallbackId = fallbackOwner?.getAttribute?.(conversationFallbackAttribute);
+    return typeof fallbackId === "string" && fallbackId ? fallbackId : null;
   };
 
   const currentLocationKey = () =>
@@ -671,16 +716,12 @@
 
   const replaceComposerText = (text, element = inputElement) => {
     if (!element) return;
-    if (element.tagName === "TEXTAREA") {
-      const prototype = window.HTMLTextAreaElement?.prototype;
-      const setter =
-        prototype && Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-      if (setter) {
-        setter.call(element, text);
-      } else {
-        element.value = text;
-      }
-      element.dispatchEvent(new Event("input", { bubbles: true }));
+    const view = resolveProseMirrorView(element);
+    if (view) {
+      view.dispatch(
+        view.state.tr.insertText(text, 0, view.state.doc.content.size),
+      );
+      scheduleButtonStateUpdate(element);
       return;
     }
     element.innerText = text;
@@ -757,8 +798,8 @@
         }
         const shouldFocus = isCurrentComposerContext(context);
         deliverOptimization(context, optimized);
-        if (shouldFocus && context.element?.focus) {
-          context.element.focus();
+        if (shouldFocus) {
+          (resolveProseMirrorView(context.element) || context.element)?.focus?.();
         }
       })
       .catch((error) => {
@@ -865,18 +906,13 @@
 
   const editableStateAttributes = new Set([
     "aria-multiline",
-    "cols",
     "contenteditable",
     "dir",
-    "maxlength",
-    "minlength",
     "placeholder",
     "readonly",
     "role",
-    "rows",
     "spellcheck",
     "tabindex",
-    "wrap",
   ]);
 
   const isPlainTrackedInputMutation = (mutation) => {
@@ -899,7 +935,7 @@
     );
   };
 
-  const composerRegionChanged = (mutation) => {
+  const composerRegionChanged = (mutation, cachedAnchorParent) => {
     const changedNodes = [
       ...(mutation?.addedNodes || []),
       ...(mutation?.removedNodes || []),
@@ -914,8 +950,7 @@
     if (
       mutation?.type === "childList" &&
       (mutation.target === inputElement?.parentElement ||
-        mutation.target ===
-          document.querySelector(composerAnchorSelector)?.parentElement)
+        (cachedAnchorParent !== null && mutation.target === cachedAnchorParent))
     ) {
       return true;
     }
@@ -930,7 +965,8 @@
     if (nodeInsideComposerRegion(mutation?.target)) return true;
     if (
       mutation?.type === "attributes" &&
-      mutation.attributeName === "data-above-composer-conversation-id"
+      (mutation.attributeName === "data-above-composer-conversation-id" ||
+        mutation.attributeName === conversationFallbackAttribute)
     ) {
       return true;
     }
@@ -943,34 +979,18 @@
     );
   };
 
-  const mutationRequiresComposerScan = (mutation) => {
+  const mutationRequiresComposerScan = (mutation, getAnchorParent) => {
     if (!inputElement?.isConnected || !button?.isConnected) return true;
-    if (buttonHiddenWithoutTarget) return composerRegionChanged(mutation);
+    if (buttonHiddenWithoutTarget) return composerRegionChanged(mutation, getAnchorParent());
     if (isPlainTrackedInputMutation(mutation)) return false;
-    return composerRegionChanged(mutation);
+    return composerRegionChanged(mutation, getAnchorParent());
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
   const codeyTimed = (name, count, run) => {
-    const now = () =>
-      typeof performance === "object" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-    const stats = (window.__codeyObserverStats ||= {});
-    const entry = (stats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = now();
-    try {
-      return run();
-    } finally {
-      const elapsed = now() - startedAt;
-      entry.calls += 1;
-      entry.items += count;
-      entry.totalMs += elapsed;
-      if (elapsed > entry.maxMs) entry.maxMs = elapsed;
+    if (typeof window.__codeySharedRuntime?.codeyTimed === "function") {
+      return window.__codeySharedRuntime.codeyTimed(name, count, run);
     }
+    return run();
   };
   const handleComposerMutations = (mutations) =>
     codeyTimed("prompt-optimize.composerMutations", mutations?.length ?? 0, () => handleComposerMutationsImpl(mutations));
@@ -984,6 +1004,15 @@
       (!buttonConnected || !inputConnected) ||
       (button.style.display === "none" && !buttonHiddenWithoutTarget);
     if (!buttonConnected || !inputConnected) composerChanged = true;
+    let anchorParent;
+    const getAnchorParent = () => {
+      if (anchorParent === undefined) {
+        anchorParent = inputConnected
+          ? findClosestComposerAnchorNode(inputElement?.parentElement)?.parentElement ?? null
+          : document.querySelector(composerAnchorSelector)?.parentElement ?? null;
+      }
+      return anchorParent;
+    };
     for (const mutation of mutations) {
       const target = mutation?.target;
       if (!target) {
@@ -995,6 +1024,14 @@
         continue;
       }
       if (target.closest?.(`#${buttonId}, #${toastId}`)) continue;
+      if (
+        (mutation.type === "childList" || mutation.type === "characterData") &&
+        !mutationInsideTrackedInput(mutation)
+      ) {
+        const targetEl = target.closest ? target : target.parentElement;
+        const turn = targetEl?.closest?.("[data-turn-key]");
+        if (turn && turn.isConnected !== false) continue;
+      }
       if (
         mutation.type === "attributes" &&
         mutation.attributeName === "style" &&
@@ -1009,12 +1046,13 @@
       }
       if (
         mutation.type === "attributes" &&
-        mutation.attributeName === "data-above-composer-conversation-id"
+        (mutation.attributeName === "data-above-composer-conversation-id" ||
+          mutation.attributeName === conversationFallbackAttribute)
       ) {
         conversationChanged = true;
         continue;
       }
-      if (mutationRequiresComposerScan(mutation)) {
+      if (mutationRequiresComposerScan(mutation, getAnchorParent)) {
         composerChanged = true;
       }
     }
@@ -1032,6 +1070,7 @@
       "class",
       "contenteditable",
       "data-above-composer-conversation-id",
+      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",
@@ -1049,6 +1088,7 @@
       "aria-hidden",
       "contenteditable",
       "data-above-composer-conversation-id",
+      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",
@@ -1144,14 +1184,42 @@
     observerActive = false;
   };
 
+  const handleNavigationScan = () => scheduleScan(true);
+  const handleDocumentInput = (event) => {
+    // innerText 会强制布局；输入事件与 DOM 变化共用一次延后读取。
+    if (nodeInsideTrackedInput(event.target)) scheduleButtonStateUpdate();
+  };
+
+  const bindActiveListeners = () => {
+    if (listenersBound) return;
+    listenersBound = true;
+    window.addEventListener?.("scroll", handleScrollReposition, true);
+    window.addEventListener?.("resize", scheduleReposition);
+    window.addEventListener?.("hashchange", handleNavigationScan);
+    window.addEventListener?.("popstate", handleNavigationScan);
+    document.addEventListener?.("input", handleDocumentInput, true);
+  };
+
+  const unbindActiveListeners = () => {
+    if (!listenersBound) return;
+    listenersBound = false;
+    window.removeEventListener?.("scroll", handleScrollReposition, true);
+    window.removeEventListener?.("resize", scheduleReposition);
+    window.removeEventListener?.("hashchange", handleNavigationScan);
+    window.removeEventListener?.("popstate", handleNavigationScan);
+    document.removeEventListener?.("input", handleDocumentInput, true);
+  };
+
   const applyEnabledState = (nextEnabled) => {
     enabled = nextEnabled;
     if (enabled) {
+      bindActiveListeners();
       observeComposerMutations();
       refreshButton();
       return;
     }
 
+    unbindActiveListeners();
     disconnectComposerObserver();
     clearTimeout(buttonStateTimer);
     clearTimeout(scanTimer);
@@ -1205,18 +1273,6 @@
     ready = false;
     loadConfig();
   });
-  window.addEventListener("scroll", handleScrollReposition, true);
-  window.addEventListener("resize", scheduleReposition);
-  window.addEventListener("hashchange", () => scheduleScan(true));
-  window.addEventListener("popstate", () => scheduleScan(true));
-  document.addEventListener(
-    "input",
-    (event) => {
-      // innerText 会强制布局；输入事件与 DOM 变化共用一次延后读取。
-      if (nodeInsideTrackedInput(event.target)) scheduleButtonStateUpdate();
-    },
-    true,
-  );
 
   addStyle();
   installRuntimeToast();
