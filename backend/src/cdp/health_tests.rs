@@ -94,3 +94,39 @@ async fn live_pump_preserves_busy_renderer_protection() {
     server.await.unwrap();
     assert_eq!(health, TargetHealth::Busy);
 }
+
+#[tokio::test]
+async fn a_stalled_health_probe_preserves_the_live_pump() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _bridge = accept_bridge(&listener).await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut probe = accept_async(stream).await.unwrap();
+        let command = probe.next().await.unwrap().unwrap();
+        let command: serde_json::Value = serde_json::from_str(command.to_text().unwrap()).unwrap();
+        assert_eq!(command["method"], "Runtime.evaluate");
+        std::future::pending::<()>().await;
+    });
+    let pump = install_bridge(
+        &url,
+        codey_runtime_core::bridge::BRIDGE_BINDING_NAME,
+        bridge_handler(|_, _| async { json!({"status": "ok"}) }),
+        &[],
+    )
+    .await
+    .unwrap();
+    let target = InjectedTarget {
+        websocket_url: url.into(),
+        pump,
+        injection_statuses: Arc::from([]),
+    };
+    let error = is_target_healthy_with_timeout(&target, Some(Duration::from_millis(50)))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out waiting for CDP command"));
+    assert!(!target_health_error_requires_rediscovery(&error));
+    assert!(!target.pump.is_finished());
+    server.abort();
+    target.close().await;
+}

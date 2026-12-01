@@ -25,42 +25,25 @@
       }
     } catch {}
   };
-  const maxRendererPatchFingerprints = 64;
-  const rendererPatchFailuresByFingerprint = new Map();
+  const maxRendererPatchFailureKeys = 64;
+  const rendererPatchFailuresByKey = new Map();
   let activeRendererPatchFailures = null;
-  let activeRendererPatchSource = null;
-  // 指纹只作补丁结果缓存键，不需要加密强度；原主进程版用 sha256，
-  // 页面里用双路 32 位 FNV-1a，避免逐字符 BigInt 运算。
-  const rendererPatchFingerprint = (source) => {
-    try {
-      let first = 0x811c9dc5;
-      let second = 0x050c5d1f;
-      for (let index = 0; index < source.length; index += 1) {
-        const code = source.charCodeAt(index);
-        first = Math.imul(first ^ code, 0x01000193);
-        second = Math.imul(second ^ code, 0x5bd1e995);
-      }
-      return `${source.length}:${(first >>> 0).toString(36)}:${(second >>> 0).toString(36)}`;
-    } catch {
-      // 指纹仅用于减少重复计算；无法生成时保留兼容行为，避免错误命中缓存。
-      return null;
-    }
-  };
-  const rendererPatchFailuresForFingerprint = (fingerprint, create) => {
-    if (fingerprint == null) return null;
-    const existing = rendererPatchFailuresByFingerprint.get(fingerprint);
+  let activeRendererPatchKey = null;
+  const rendererPatchFailuresForKey = (key, create = true) => {
+    if (!key) return null;
+    const existing = rendererPatchFailuresByKey.get(key);
     if (existing) {
-      // 更新插入顺序，优先淘汰最久未使用的记录。
-      rendererPatchFailuresByFingerprint.delete(fingerprint);
-      rendererPatchFailuresByFingerprint.set(fingerprint, existing);
+      // 最近访问的条目移到末尾。
+      rendererPatchFailuresByKey.delete(key);
+      rendererPatchFailuresByKey.set(key, existing);
       return existing;
     }
     if (!create) return null;
     const failures = new Set();
-    rendererPatchFailuresByFingerprint.set(fingerprint, failures);
-    while (rendererPatchFailuresByFingerprint.size > maxRendererPatchFingerprints) {
-      const oldest = rendererPatchFailuresByFingerprint.keys().next().value;
-      rendererPatchFailuresByFingerprint.delete(oldest);
+    rendererPatchFailuresByKey.set(key, failures);
+    while (rendererPatchFailuresByKey.size > maxRendererPatchFailureKeys) {
+      const oldest = rendererPatchFailuresByKey.keys().next().value;
+      rendererPatchFailuresByKey.delete(oldest);
     }
     return failures;
   };
@@ -100,6 +83,21 @@
     "getHasInProgressLocalConversation",
     "electron-app-state-snapshot-request",
     "isCustomModelProvider",
+    "orbit.navigation",
+    "durationThreshold:16",
+    "EventLoopBlockRenderer",
+    "tokenizeTimeLimit:0",
+    "review.fileSource.breadcrumb.ariaLabel",
+    "\"custom-avatars\"",
+    "codex.localEnvironmentConfigPath",
+    "chatgpt-work-flat-project-sidebar-mode-v2",
+    "bluetooth_signal_ready",
+    "isComputerUseGateEnabled:",
+    "electron-desktop-features-changed",
+    "model/list",
+    "operationSource:\"turn_diff_analytics\"",
+    "removeConversationBrowserStateIfEmpty(",
+    "request-user-input-auto-resolution-changed",
   ];
   const rendererGateFailureExcerpts = (source, name) => {
     const excerpts = [];
@@ -125,9 +123,9 @@
     return excerpts;
   };
   const recordIncompatibleRendererGate = (source, name, matchCount) => {
-    if (activeRendererPatchFailures === null && activeRendererPatchSource !== null) {
-      activeRendererPatchFailures = rendererPatchFailuresForFingerprint(
-        rendererPatchFingerprint(activeRendererPatchSource), true,
+    if (activeRendererPatchFailures === null && activeRendererPatchKey !== null) {
+      activeRendererPatchFailures = rendererPatchFailuresForKey(
+        activeRendererPatchKey, true,
       );
     }
     activeRendererPatchFailures?.add(name);
@@ -312,6 +310,28 @@
     {"label": "statsig async client init cap", "alternatives": [["useStatsigInternalClientFactoryAsync=function(", ".initializeAsync().catch("]]},
     {"label": "personal checkout webview prewarm", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"]]},
     {"label": "personal checkout prewarm element", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"]]},
+    {"label": "orbit navigation startup prefetch", "alternatives": [["orbit.navigation", ".prefetch()", "general-settings", "appearance", "keyboard-shortcuts"]]},
+    {"label": "frame gap event observer", "alternatives": [["durationThreshold:16", "PerformanceEventTiming", "eventsSupported:"]]},
+    {"label": "startup event observer", "alternatives": [["durationThreshold:16", "this.eventObserver=new PerformanceObserver"]]},
+    {"label": "renderer hang detection", "alternatives": [["EventLoopBlockRenderer", "rendererHangDetectionEnabled"]]},
+    {"label": "shiki tokenize time limit", "alternatives": [["tokenizeTimeLimit:0", "tokenizeMaxLineLength:", "cssVariablePrefix:"]]},
+    {"label": "file breadcrumb resize observer guard", "alternatives": [["review.fileSource.breadcrumb.ariaLabel", "currentCSSZoom", "paddingInlineEnd"]]},
+    {"label": "custom avatars slim short-circuit", "alternatives": [["\"custom-avatars\"", ".appServices.customAvatars.load()"]], "disablePet": true},
+    {"label": "paste attachment character threshold", "alternatives": [["codex.localEnvironmentConfigPath", ":()=>501,"]]},
+    {"label": "sidebar project groups updated_at sort", "alternatives": [["chatgpt-work-flat-project-sidebar-mode-v2", "SIDEBAR_PROJECT_THREAD_ORDERS", "manualThreadIds:"]]},
+    {"label": "bluetooth dictation clock stopped fallback", "alternatives": [["bluetooth_signal_ready", "hands_free", "Microphone input ended"]]},
+    {"label": "windows computer use beta requirement", "alternatives": [["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"]]},
+    {"label": "computer use availability gate", "alternatives": [["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"]]},
+    {"label": "desktop features sync statsig guard", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
+    {"label": "desktop computer use runtime features", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
+    {"label": "hosted model list query rewrite", "alternatives": [["model/list", "includeUltraReasoningEffort:", "isCustomModelProvider:", "teamCatalog:", "1186680773"]]},
+    {"label": "turn diff analytics start capture", "alternatives": [["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"]]},
+    {"label": "turn diff analytics complete capture", "alternatives": [["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"]]},
+    {"label": "browser sidebar conversation disposer export", "alternatives": [["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "evictConversation("]]},
+    {"label": "evict conversation browser sidebar cleanup", "alternatives": [["removeConversationBrowserStateIfEmpty(", "ownerRoutePathsByConversation.delete(", "evictConversation("]]},
+    {"label": "desktop appServices reference for input snooze", "alternatives": [["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"]]},
+    {"label": "user input auto resolution snooze dispatch", "alternatives": [["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"]]},
+    {"label": "user input auto resolution state snoozed", "alternatives": [["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"]]},
     {"label": "stylesheet open state", "alternatives": [[":has([data-state=open])"], [":has(>[data-state=open])"], [":has(button[data-state=open])"], [":has(:is(button[data-state=open]))"], [":has([aria-expanded=true],[data-state=open])"]]}
   ]/*end-codey-renderer-patch-items*/;
   const rendererPatchAnchors = /*codey-renderer-patch-anchors*/[
@@ -347,6 +367,21 @@
     "CodexStatsigProvider.async.identity",
     "useStatsigInternalClientFactoryAsync=function(",
     "checkout-webview-presentation-changed",
+    "orbit.navigation",
+    "durationThreshold:16",
+    "EventLoopBlockRenderer",
+    "tokenizeTimeLimit:0",
+    "review.fileSource.breadcrumb.ariaLabel",
+    "\"custom-avatars\"",
+    "codex.localEnvironmentConfigPath",
+    "chatgpt-work-flat-project-sidebar-mode-v2",
+    "bluetooth_signal_ready",
+    "isComputerUseGateEnabled:",
+    "electron-desktop-features-changed",
+    "model/list",
+    "operationSource:\"turn_diff_analytics\"",
+    "removeConversationBrowserStateIfEmpty(",
+    "request-user-input-auto-resolution-changed",
     ":has(>[data-state=open])",
     ":has(button[data-state=open])",
     ":has([data-state=open])",
@@ -363,6 +398,7 @@
     "avatar-mascot-button",
     "use-avatar-options",
     "shouldPrewarmAvatarOverlay:",
+    '"custom-avatars"',
   ]);
   const activeRendererPatchAnchors = disablePet
     ? rendererPatchAnchors
@@ -595,14 +631,29 @@
     if (
       !source.includes("/*codey-pierre-pool-size*/")
       && source.includes("totalASTLRUCacheSize:")
-      && /poolSize:(?:[2-9]\d*)/.test(source)
+      && source.includes("workerFactory:")
+      && source.includes("poolSize:")
     ) {
-      // 代码高亮与 diff 池默认按 4 个常驻 Web Worker 启动，缩减到 1 个减少内存与线程占用。
+      // 代码高亮与 diff 池收敛到单常驻 Web Worker 且限制 AST LRU 缓存容量，减少线程与内存占用。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\{workerFactory:[$A-Z_a-z][$\w]*,poolSize:)[2-9]\d*(,totalASTLRUCacheSize:\d+\})/g,
-        (_match, prefix, suffix) => `${prefix}/*codey-pierre-pool-size*/1${suffix}`,
+        /(\{workerFactory:[$A-Z_a-z][$\w]*,poolSize:)[1-9]\d*(,totalASTLRUCacheSize:)\d+(\})/g,
+        (_match, prefix, mid, suffix) => `${prefix}/*codey-pierre-pool-size*/1${mid}32${suffix}`,
         "syntax highlight worker pool",
+      );
+    }
+    if (
+      !source.includes("/*codey-shiki-tokenize-time-limit*/")
+      && source.includes("tokenizeTimeLimit:0")
+      && source.includes("tokenizeMaxLineLength:")
+      && source.includes("cssVariablePrefix:")
+    ) {
+      // 恢复 Shiki 单行语法高亮超时上限（250ms），避免超长单行或病理正则让 Worker 持续满载卡死（#55225）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(cssVariablePrefix:(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*)\("token"\),tokenizeMaxLineLength:[$A-Z_a-z][$\w]*,tokenizeTimeLimit:)0\b/g,
+        (_match, prefix) => `${prefix}/*codey-shiki-tokenize-time-limit*/250`,
+        "shiki tokenize time limit",
       );
     }
     if (
@@ -641,6 +692,61 @@
         /[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*\.PerformanceObserver&&PerformanceObserver\.supportedEntryTypes&&PerformanceObserver\.supportedEntryTypes\.includes\([`"]long-animation-frame[`"]\)\?new PerformanceObserver\([\s\S]{0,1200}?\)\.observe\(\{type:[`"]long-animation-frame[`"],buffered:!0\}\):[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*\([`"]longtask[`"],\([\s\S]{0,600}?op:[`"]ui\.long-task[`"][^;]{0,180}?\}\}\)\}\}\)/g,
         "(void 0/*codey-sentry-loaf-skip*/)",
         "sentry loaf observer",
+      );
+    }
+    if (
+      !source.includes("/*codey-orbit-nav-prefetch-skip*/")
+      && source.includes("orbit.navigation")
+      && source.includes(".prefetch()")
+      && /[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]/.test(source)
+    ) {
+      // 启动阶段会为 orbit 导航额外预取多个分包与状态，改为进入页面时再按需拉取。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let ([$A-Z_a-z][$\w]*)=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,\{name:[`"]orbit\.navigation[`"]\}\)\?\.isCapable;[$A-Z_a-z][$\w]*\[\d+\]!==\2\?\(([$A-Z_a-z][$\w]*)=\(\)=>\{)\2&&\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),[\s\S]{0,200}?\.catch\(\(\)=>void 0\)\)(\},)/g,
+        (_match, prefix, _capable, _effectVar, suffix) =>
+          `${prefix}/*codey-orbit-nav-prefetch-skip*/${suffix}`,
+        "orbit navigation startup prefetch",
+      );
+    }
+    if (
+      !source.includes("/*codey-frame-gap-observer-skip*/")
+      && source.includes("durationThreshold:16")
+      && source.includes("PerformanceEventTiming")
+      && source.includes("eventsSupported:")
+    ) {
+      // 交互卡顿采样器在每个交互期间维持全帧率 rAF 循环和 16ms 事件观察器；遥测已关闭，直接返回空句柄。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /([$A-Z_a-z][$\w]*):function\(([$A-Z_a-z][$\w]*)\)\{return 0===([$A-Z_a-z][$\w]*)\.size&&\([$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\([`"]event[`"],[$A-Z_a-z][$\w]*\),document\.addEventListener\([`"]visibilitychange[`"],[$A-Z_a-z][$\w]*\),[$A-Z_a-z][$\w]*\(\)\),\3\.add\(\2\),\{eventsSupported:null!=[$A-Z_a-z][$\w]*,stop:\(\)=>\{\3\.has\(\2\)&&\([\s\S]{0,240}?document\.removeEventListener\([`"]visibilitychange[`"],[$A-Z_a-z][$\w]*\),[$A-Z_a-z][$\w]*\(\)\)\)\}\}\}/g,
+        (_match, exportName) => `${exportName}:function(){/*codey-frame-gap-observer-skip*/return{eventsSupported:!1,stop(){}}}`,
+        "frame gap event observer",
+      );
+    }
+    if (
+      !source.includes("/*codey-startup-event-observer-skip*/")
+      && source.includes("durationThreshold:16")
+      && source.includes("this.eventObserver=new PerformanceObserver")
+    ) {
+      // 启动阶段会创建 30 秒的 16ms 交互事件 PerformanceObserver 收集首屏遥测，停用观察器但保留启动完成流程。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /try\{[`"]u[`"]>typeof PerformanceObserver&&PerformanceObserver\.supportedEntryTypes\?\.includes\([`"]event[`"]\)&&\(this\.eventObserver=new PerformanceObserver\([$A-Z_a-z][$\w]*=>this\.addEvents\([$A-Z_a-z][$\w]*\.getEntries\(\)\)\),this\.eventObserver\.observe\(\{type:[`"]event[`"],buffered:!0,durationThreshold:16\}\),this\.interactions\.supported=!0\)\}catch\{this\.eventObserver\?\.disconnect\(\),this\.eventObserver=void 0\}/g,
+        "/*codey-startup-event-observer-skip*/void 0;",
+        "startup event observer",
+      );
+    }
+    if (
+      !source.includes("/*codey-hang-detection-skip*/")
+      && source.includes("EventLoopBlockRenderer")
+      && source.includes("rendererHangDetectionEnabled")
+    ) {
+      // 禁用渲染进程事件循环卡顿探测（每 500ms 发送 IPC 心跳并触发 V8 栈采样）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /[$A-Z_a-z][$\w]*\.rendererHangDetectionEnabled&&(?=function\([$A-Z_a-z][$\w]*\)\{[\s\S]{0,240}?name:[`"]EventLoopBlockRenderer[`"])/g,
+        "/*codey-hang-detection-skip*/!1&&",
+        "renderer hang detection",
       );
     }
     if (
@@ -995,6 +1101,285 @@
         "interaction heartbeat",
       );
     }
+    if (
+      !source.includes("/*codey-breadcrumb-subpixel-guard*/")
+      && source.includes("review.fileSource.breadcrumb.ariaLabel")
+      && source.includes("currentCSSZoom")
+      && source.includes("paddingInlineEnd")
+    ) {
+      // 文件预览面包屑增加 0.5px 亚像素溢出容差，并在恢复可见路径段循环之后再计算前导省略号 showRoot，防止 ResizeObserver 振荡死循环（#62669）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /,(?<overflow>[$A-Z_a-z][$\w]*)=(?<avail>[$A-Z_a-z][$\w]*)<(?<widths>[$A-Z_a-z][$\w]*)\.reduce\((?<sumFn>[$A-Z_a-z][$\w]*|\([^)]*\)=>[^,]+),0\)\?\k<widths>\.length-1:0,(?<rem>[$A-Z_a-z][$\w]*)=\k<avail>-(?<lastWidth>[$A-Z_a-z][$\w]*)-(?<ellipsisWidth>[$A-Z_a-z][$\w]*),(?<root>[$A-Z_a-z][$\w]*)=\k<overflow>>0&&\k<rem>>=0;(?<loop>for\(;\k<overflow>>0&&\k<rem>>=Math\.min\(\k<widths>\[\k<overflow>-1\],\k<ellipsisWidth>\+[$A-Z_a-z][$\w]*\);\)\k<overflow>-=1,\k<rem>-=\k<widths>\[\k<overflow>\];)(?=let [$A-Z_a-z][$\w]*=`\$\{[$A-Z_a-z][$\w]*\/(?:\()?[$A-Z_a-z][$\w]*\.currentCSSZoom)/g,
+        (...args) => {
+          const { overflow, avail, widths, sumFn, rem, lastWidth, ellipsisWidth, root, loop } = args.at(-1);
+          return `,${overflow}=/*codey-breadcrumb-subpixel-guard*/(${avail}+.5)<${widths}.reduce(${sumFn},0)?${widths}.length-1:0,${rem}=${avail}-${lastWidth}-${ellipsisWidth};${loop}let ${root}=${overflow}>0&&${rem}>=0;`;
+        },
+        "file breadcrumb resize observer guard",
+      );
+    }
+    if (
+      !source.includes("/*codey-turn-diff-analytics-skip*/")
+      && source.includes("operationSource:\"turn_diff_analytics\"")
+      && source.includes("turn-diff-capture-start")
+      && source.includes("turn-diff-capture-complete")
+      && source.includes("visualizationSnapshot:")
+    ) {
+      // 跳过遥测启动时的 Git 快照和可视化文件扫描，保留手动审阅。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /capture:async function\([$\w,]+\)\{try\{return await \(0,[$\w]+\.[$\w]+\)\("git"\)\.request\(\{method:"turn-diff-capture-start",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\)\}catch\([$\w]+\)\{return [$\w.]+\("Failed to start turn diff analytics capture",[\s\S]{0,160}?,null\}\}\([^;]{0,200}?\),visualizationSnapshot:\(async function\([$\w,]+\)\{[\s\S]{0,2400}?"Failed to start visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)/g,
+        "capture:/*codey-turn-diff-analytics-skip*/Promise.resolve(null),visualizationSnapshot:Promise.resolve(null)",
+        "turn diff analytics start capture",
+      );
+    }
+    if (
+      !source.includes("/*codey-turn-diff-complete-skip*/")
+      && source.includes("operationSource:\"turn_diff_analytics\"")
+      && source.includes("turn-diff-capture-start")
+      && source.includes("turn-diff-capture-complete")
+      && source.includes("visualizationSnapshot:")
+    ) {
+      // 遥测停用后，完成阶段也跳过快照对比。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let\[(?<diffResult>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\]=await Promise\.all\(\[)\(0,[$\w]+\.[$\w]+\)\("git"\)\.request\(\{method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics"[^{}]*\}\}\),null==[$A-Z_a-z][$\w]*\|\|![$A-Z_a-z][$\w]*\(\)\?null:\(async function\([$\w,=]+\)\{[\s\S]{0,2400}?"Failed to complete visualization turn diff snapshot",\{safe:\{\},sensitive:\{error:[$\w]+\}\}\),null\)\)\](\);if\()(?![\s\S]{0,24}null==)/g,
+        (...args) => {
+          const [, prefix, , suffix] = args;
+          const { diffResult } = args.at(-1);
+          return `${prefix}/*codey-turn-diff-complete-skip*/Promise.resolve(null),null]${suffix}null==${diffResult}||`;
+        },
+        "turn diff analytics complete capture",
+      );
+    }
+    if (
+      disablePet
+      && !source.includes("/*codey-custom-avatars-slim-skip*/")
+      && source.includes(".appServices.customAvatars.load()")
+      && source.includes("\"custom-avatars\"")
+    ) {
+      // 宠物精简时跳过自定义头像加载，避免启动时解码大型精灵图。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\{queryKey:[$A-Z_a-z][$\w]*,queryFn:\(\)=>)(?<call>[$A-Z_a-z][$\w]*\.appServices\.customAvatars\.load\(\))(?=,enabled:!0,networkMode:"always")/g,
+        (_match, prefix) => `${prefix}/*codey-custom-avatars-slim-skip*/Promise.resolve([])`,
+        "custom avatars slim short-circuit",
+      );
+    }
+    if (
+      !source.includes("/*codey-paste-attachment-threshold*/")
+      && source.includes("codex.localEnvironmentConfigPath")
+      && source.includes(":()=>501,")
+    ) {
+      // 将粘贴文本自动转 .txt/.md 附件的阈值从 5,000 字提升至 500,000 字（#25144）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(:\(\)=>501,[$A-Z_a-z][$\w]*:\(\)=>[$\w.]+,[$A-Z_a-z][$\w]*:\(\)=>20,(?:[$A-Z_a-z][$\w]*:\(\)=>[$\w]+\.[$\w]+,){1,16}[$A-Z_a-z][$\w]*:\(\)=>)5e3\b(?=,(?:[$A-Z_a-z][$\w]*:\(\)=>[$\w]+\.[$\w]+,){1,6}[$A-Z_a-z][$\w]*:\(\)=>100,)/g,
+        (_match, prefix) => `${prefix}/*codey-paste-attachment-threshold*/5e5`,
+        "paste attachment character threshold",
+      );
+    }
+    if (
+      !source.includes("/*codey-project-groups-updated-sort*/")
+      && source.includes("chatgpt-work-flat-project-sidebar-mode-v2")
+      && source.includes("SIDEBAR_PROJECT_THREAD_ORDERS")
+      && source.includes("manualThreadIds:")
+    ) {
+      // 侧边栏切换为按最近更新排序（updated_at）时，同步按组内最新会话时间排列未固定项目组（#31836）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<groupsMap>\b(?<groups>[$A-Z_a-z][$\w]*)=\k<groups>\.map\([$A-Z_a-z][$\w]*=>\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\{getRecencyAt:(?<recency>[$A-Z_a-z][$\w]*),items:[\s\S]{0,320}?,sortMode:(?<sortMode>[$A-Z_a-z][$\w]*)\}\),[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\([$A-Z_a-z][$\w]*\.threadKeys,[$A-Z_a-z][$\w]*\);return [$A-Z_a-z][$\w]*===[$A-Z_a-z][$\w]*\.threadKeys\?[$A-Z_a-z][$\w]*:\{\.\.\.[$A-Z_a-z][$\w]*,threadKeys:[$A-Z_a-z][$\w]*\}\}\)),(?="manual"===[$A-Z_a-z][$\w]*&&)/g,
+        (...args) => {
+          const { groupsMap, groups, recency, sortMode } = args.at(-1);
+          return `${groupsMap},/*codey-project-groups-updated-sort*/("updated_at"===${sortMode}&&(${groups}=${groups}.map((__g,__i)=>({__g,__i,__r:__g.threadKeys.length>0?${recency}(__g.threadKeys[0]):-1/0})).sort((__a,__b)=>__b.__r-__a.__r||__a.__i-__b.__i).map(__e=>__e.__g))),`;
+        },
+        "sidebar project groups updated_at sort",
+      );
+    }
+    if (
+      !source.includes("/*codey-bluetooth-clock-stopped-guard*/")
+      && source.includes("bluetooth_signal_ready")
+      && source.includes("hands_free")
+      && source.includes("Microphone input ended")
+    ) {
+      // AirPods 等蓝牙麦克风已持续产出有效非静音 PCM 帧（E>=3）但 CoreAudio 时钟回报 stopped/unavailable 时立即放行，避免 10s 误超时（#63267）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>if\([$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*,(?<ready>[$A-Z_a-z][$\w]*)=!1,null!=[$A-Z_a-z][$\w]*\)\{[\s\S]{0,240}?)(?<stable>[$A-Z_a-z][$\w]*)=(?<prev>[$A-Z_a-z][$\w]*)===(?<curr>[$A-Z_a-z][$\w]*)&&\("recognized"===\k<curr>\|\|"hands_free"===\k<curr>\)(?<mid>;\k<ready>=\k<stable>&&(?<streak>[$A-Z_a-z][$\w]*)>=3\|\|"number"==typeof \k<prev>&&"number"==typeof \k<curr>&&\k<curr>>\k<prev>[\s\S]{0,180}?else \k<ready>=!1\})/g,
+        (...args) => {
+          const { head, ready, stable, prev, curr, mid, streak } = args.at(-1);
+          return `${head}${stable}=/*codey-bluetooth-clock-stopped-guard*/${prev}===${curr}&&(null===${curr}||"unavailable"===${curr}||"recognized"===${curr}||"hands_free"===${curr})${mid}else ${ready}=${streak}>=3;`;
+        },
+        "bluetooth dictation clock stopped fallback",
+      );
+    }
+    if (
+      !source.includes("/*codey-browser-sidebar-disposer-export*/")
+      && source.includes("removeConversationBrowserStateIfEmpty(")
+      && source.includes("ownerRoutePathsByConversation.delete(")
+      && source.includes("evictConversation(")
+    ) {
+      // 导出浏览器侧栏的清理入口。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /([$\w.]+\.subscribe\("browser-sidebar-destroy-webview",)/g,
+        (_match, subscribeCall) =>
+          `/*codey-browser-sidebar-disposer-export*/globalThis.__codeyDisposeBrowserSidebarConversation=__id=>{try{this.removeConversationTabs(__id),this.emitMediaChange()}catch{}},${subscribeCall}`,
+        "browser sidebar conversation disposer export",
+      );
+    }
+    if (
+      !source.includes("/*codey-browser-sidebar-dispose*/")
+      && source.includes("removeConversationBrowserStateIfEmpty(")
+      && source.includes("ownerRoutePathsByConversation.delete(")
+      && source.includes("evictConversation(")
+    ) {
+      // 会话删除、归档或丢弃时关闭侧栏标签页并刷新媒体状态。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(evictConversation\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)\)\{)(?=switch\(\3\.reason\)\{case"archive":case"archive-notification":)/g,
+        (_match, prefix, convId, opts) =>
+          `${prefix}/*codey-browser-sidebar-dispose*/("delete"===${opts}.reason||"archive"===${opts}.reason||"archive-notification"===${opts}.reason||"discard"===${opts}.reason)&&globalThis.__codeyDisposeBrowserSidebarConversation?.(${convId});`,
+        "evict conversation browser sidebar cleanup",
+      );
+    }
+    if (
+      !source.includes("/*codey-input-snooze-app-services*/")
+      && source.includes("request-user-input-auto-resolution-changed")
+      && source.includes("request-user-input-auto-resolution-snapshot")
+      && source.includes("owlBrowserCrashCounter")
+    ) {
+      // 保存宿主服务引用，供提问卡片暂停倒计时。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(([$A-Z_a-z][$\w]*)\.appServices\.owlBrowserCrashCounter)(?=\.subscribe\()/g,
+        (_match, expr, servicesHolder) => `(/*codey-input-snooze-app-services*/globalThis.__codeyAppServices=${servicesHolder}.appServices,${expr})`,
+        "desktop appServices reference for input snooze",
+      );
+    }
+    if (
+      !source.includes("/*codey-user-input-auto-resolve-disable*/")
+      && source.includes("request-user-input-auto-resolution-changed")
+      && source.includes("request-user-input-auto-resolution-snapshot")
+      && source.includes("owlBrowserCrashCounter")
+    ) {
+      // 对状态变化和初始快照都暂停倒计时，同一请求只登记一次。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(case"request-user-input-auto-resolution-changed":)(if\("timed-out"===([$A-Z_a-z][$\w]*)\.change\.kind\)\{[\s\S]{0,240}?;break\}\(0,([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\)\(([$A-Z_a-z][$\w]*),\3\.hostId,\3\.change\),"removed"===\3\.change\.kind&&\([^;]+\);break;case"request-user-input-auto-resolution-snapshot":for\(let\{conversationId:([$A-Z_a-z][$\w]*),requestId:([$A-Z_a-z][$\w]*),resolutionState:([$A-Z_a-z][$\w]*)\}of \3\.pendingRequests\)\(0,\4\)\(\5,\3\.hostId,\{kind:"updated",conversationId:\6,requestId:\7,resolutionState:\8\}\);break)/g,
+        (_match, caseHead, body, msg, _applyState, _store, snapConv, snapReq, snapState) =>
+          `${caseHead}/*codey-user-input-auto-resolve-disable*/(()=>{let __s=globalThis.__codeySnoozedInputRequests??(globalThis.__codeySnoozedInputRequests=new Set),__k=\`\${${msg}.hostId}:\${${msg}.change.requestId}\`;if("removed"===${msg}.change.kind)__s.delete(__k);else if("updated"===${msg}.change.kind&&"snoozed"!==${msg}.change.resolutionState?.status&&!__s.has(__k)){__s.size>=256&&__s.clear(),__s.add(__k);try{globalThis.__codeyAppServices?.requestUserInputAutoResolution?.snooze?.({conversationId:${msg}.change.conversationId,hostId:${msg}.hostId,requestId:${msg}.change.requestId})}catch{}}})();${body.replace(`for(let{conversationId:${snapConv},requestId:${snapReq},resolutionState:${snapState}}of ${msg}.pendingRequests)`, `for(let{conversationId:${snapConv},requestId:${snapReq},resolutionState:${snapState}}of ${msg}.pendingRequests){let __s=globalThis.__codeySnoozedInputRequests??(globalThis.__codeySnoozedInputRequests=new Set),__k=\`\${${msg}.hostId}:\${${snapReq}}\`;if("snoozed"!==${snapState}?.status&&!__s.has(__k)){__s.size>=256&&__s.clear(),__s.add(__k);try{globalThis.__codeyAppServices?.requestUserInputAutoResolution?.snooze?.({conversationId:${snapConv},hostId:${msg}.hostId,requestId:${snapReq}})}catch{}}`).replace(/;break$/, ";}break")}`,
+        "user input auto resolution snooze dispatch",
+      );
+    }
+    if (
+      !source.includes("/*codey-input-state-snoozed*/")
+      && source.includes("request-user-input-auto-resolution-changed")
+      && source.includes("request-user-input-auto-resolution-snapshot")
+      && source.includes("owlBrowserCrashCounter")
+    ) {
+      // 提问卡片按已暂停状态渲染。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(case"removed":\{let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\.get\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*\);[$A-Z_a-z][$\w]*\?\.requestId===([$A-Z_a-z][$\w]*)\.requestId&&[$A-Z_a-z][$\w]*\.set\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*,null\);break\}case"updated":[$A-Z_a-z][$\w]*\.set\([$A-Z_a-z][$\w]*,[$A-Z_a-z][$\w]*,\{requestId:\2\.requestId,resolutionState:)\2\.resolutionState(\}\))/g,
+        (_match, prefix, _change, suffix) => `${prefix}/*codey-input-state-snoozed*/{status:"snoozed"}${suffix}`,
+        "user input auto resolution state snoozed",
+      );
+    }
+    if (
+      !source.includes("/*codey-computer-use-win-beta*/") &&
+      source.includes("isComputerUseGateEnabled:") &&
+      source.includes("areRequiredFeaturesEnabled:") &&
+      source.includes("windows_computer_use")
+    ) {
+      // 解锁 Codex 内置 Computer Use（macOS / Windows）：放行客户端 Statsig 灰度门禁
+      // 与 Windows 账号侧 beta_settings 检查，保留管理员 allowBrowserAndComputerUse
+      // 策略及用户 config.toml 中显式关闭 computer_use 的开关。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /,(?<winBeta>[$A-Z_a-z][$\w]*)="windows"===[$A-Z_a-z][$\w]*&&![$A-Z_a-z][$\w]*,(?<winGate>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*&&\k<winBeta>;(?=[\s\S]{0,1600}?beta_settings\?\.windows_computer_use)/g,
+        (...args) => {
+          const { winBeta, winGate } = args.at(-1);
+          return `,${winBeta}=/*codey-computer-use-win-beta*/!1,${winGate}=!1;`;
+        },
+        "windows computer use beta requirement",
+      );
+    }
+    if (
+      !source.includes("/*codey-computer-use-gate*/") &&
+      source.includes("isComputerUseGateEnabled:") &&
+      source.includes("areRequiredFeaturesEnabled:") &&
+      source.includes("windows_computer_use")
+    ) {
+      // 解锁 Codex 内置 Computer Use（macOS / Windows）：放行客户端 Statsig 灰度门禁
+      // 与 Windows 账号侧 beta_settings 检查，保留管理员 allowBrowserAndComputerUse
+      // 策略及用户 config.toml 中显式关闭 computer_use 的开关。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\{areRequirementsPending:[$A-Z_a-z][$\w]*,areRequiredFeaturesEnabled:[$A-Z_a-z][$\w]*,[^{}]{0,240}?isComputerUseGateEnabled:)[$A-Z_a-z][$\w]*(?<suffix>,isHostCompatiblePlatform:"macOS"===[$A-Z_a-z][$\w]*\|\|"windows"===[$A-Z_a-z][$\w]*,isPlatformLoading:[$A-Z_a-z][$\w]*,windowType:"electron"\})/g,
+        (...args) => {
+          const { prefix, suffix } = args.at(-1);
+          return `${prefix}/*codey-computer-use-gate*/!0${suffix}`;
+        },
+        "computer use availability gate",
+      );
+    }
+    if (
+      !source.includes("/*codey-desktop-features-sync*/") &&
+      source.includes("electron-desktop-features-changed") &&
+      source.includes("browserUseTinysky:") &&
+      source.includes("nodeReplEnforceModelCheck:") &&
+      source.includes("deferCuaTools:")
+    ) {
+      // 确保离线或 API Key / 本地路由模式下及时向 Electron 主进程同步桌面特性，
+      // 启用 unified-computer-use（cua_repl）直出工具并关闭 node_repl 官方模型名限制。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>\.isLoading\|\|)(?:![$A-Z_a-z][$\w]*&&"statsig-disabled"===[$A-Z_a-z][$\w]*\.reason\|\|)(?=[\s\S]{0,300}?\.dispatchMessage\("electron-desktop-features-changed",\{)/g,
+        (...args) => `${args.at(-1).head}/*codey-desktop-features-sync*/`,
+        "desktop features sync statsig guard",
+      );
+    }
+    if (
+      !source.includes("/*codey-cua-features*/") &&
+      source.includes("electron-desktop-features-changed") &&
+      source.includes("browserUseTinysky:") &&
+      source.includes("nodeReplEnforceModelCheck:") &&
+      source.includes("deferCuaTools:")
+    ) {
+      // 确保离线或 API Key / 本地路由模式下及时向 Electron 主进程同步桌面特性，
+      // 启用 unified-computer-use（cua_repl）直出工具并关闭 node_repl 官方模型名限制。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>\.dispatchMessage\("electron-desktop-features-changed",\{[\s\S]{0,600}?\bdeferCuaTools:)[$A-Z_a-z][$\w]*(?<mid1>,[\s\S]{0,600}?\bbrowserUseTinysky:)[$A-Z_a-z][$\w]*(?<mid2>,[\s\S]{0,600}?\bcomputerUse:[$A-Z_a-z][$\w]*\.available,[\s\S]{0,240}?\bnodeReplEnforceModelCheck:)[$A-Z_a-z][$\w]*(?=,)/g,
+        (...args) => {
+          const { head, mid1, mid2 } = args.at(-1);
+          return `${head}/*codey-cua-features*/!1${mid1}!0${mid2}!1`;
+        },
+        "desktop computer use runtime features",
+      );
+    }
+    if (
+      !source.includes("/*codey-hosted-model-list*/") &&
+      source.includes("includeUltraReasoningEffort:") &&
+      source.includes("isCustomModelProvider:") &&
+      source.includes("teamCatalog:") &&
+      source.includes("1186680773") &&
+      source.includes("model/list")
+    ) {
+      // 宿主托管 AppServerManager 时 model/list 经 RPC 存根直达宿主，不再经过
+      // AppServerRequestClient.onResult；在查询函数出口同步改写本地目录结果，
+      // 避免原生列表覆盖当前模型目录。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\(\{(?=[^{}]*\bhostId\s*:\s*(?<host>[$A-Z_a-z][$\w]*))(?=[^{}]*\bteamCatalog\s*:\s*(?<team>[$A-Z_a-z][$\w]*))[^{}]*\bincludeUltraReasoningEffort\s*:[^{}]*\}\s*,\s*\{[^{}]*\}\)\s*=>\s*\{[\s\S]{0,2400}?\bqueryFn\s*:\s*)(?<queryFn>async\s*(?:\(\{[^{}]*\}\)|[$A-Z_a-z][$\w]*)\s*=>\s*\{[\s\S]{0,1200}?\.sendRequest\(\s*(?<quote>["'`])model\/list\k<quote>[\s\S]{0,600}?\})(?=\s*,\s*select\s*:)/g,
+        (...args) => {
+          const { prefix, host, team, queryFn } = args.at(-1);
+          return `${prefix}/*codey-hosted-model-list*/(...__codeyArgs)=>(${queryFn})(...__codeyArgs).then(__codeyRes=>null==${team}?globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.("model/list",__codeyRes,${host})??__codeyRes:__codeyRes)`;
+        },
+        "hosted model list query rewrite",
+      );
+    }
     return patched;
   };
   // Codex 样式表中的 :has([data-state=open]) 等规则会让 data-state 进入 Blink
@@ -1002,25 +1387,75 @@
   // 整页样式重算。改写为普通属性选择器 [data-codey-open-within]，由注入脚本仅在
   // 出现 data-state="open" 时同步到容器。
   const openStateCssPatchedMarker = "--codey-css-open-state-has-patched";
+  const openWithinClassesProperty = "--codey-open-within-classes";
   const openStateCssAriaAndDataStateHasPattern =
     /:has\(\s*\[\s*aria-expanded\s*=\s*(?:"true"|'true'|true)\s*\]\s*,\s*\[\s*data-state\s*=\s*(?:"open"|'open'|open)\s*\]\s*\)/g;
   const openStateCssDataStateHasPattern =
     /:has\(\s*(?::is\(\s*(?:>\s*)?(?:button)?\[\s*data-state\s*=\s*(?:"open"|'open'|open)\s*\]\s*\)|(?:>\s*)?(?:button)?\[\s*data-state\s*=\s*(?:"open"|'open'|open)\s*\])\s*\)/g;
+  const openWithinDirectSelectorClassPattern =
+    /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[A-Za-z0-9_-])+)\s*>\s*\*\s*\)/g;
+  const openWithinAncestorSelectorClassPattern =
+    /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[A-Za-z0-9_-])+)(?:\)|\s)*?(?=:is\([^)]*\[data-codey-open-within\]|\[data-codey-open-within\])/g;
+  const unescapeCssClassToken = (rawToken) =>
+    String(rawToken || "")
+      .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex) => {
+        const codePoint = Number.parseInt(hex, 16);
+        return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : "";
+      })
+      .replace(/\\(.)/g, "$1");
   const patchCodexRendererCssAsset = (source) => {
     if (
       source.includes(openStateCssPatchedMarker) ||
-      !source.includes("data-state") || !source.includes(":has(")
+      !source.includes("data-state") ||
+      !source.includes(":has(")
     ) {
       return source;
     }
-    const patched = source
-      .replace(
-        openStateCssAriaAndDataStateHasPattern,
-        ":is(:has([aria-expanded=true]),[data-codey-open-within])",
-      )
-      .replace(openStateCssDataStateHasPattern, "[data-codey-open-within]");
+    const directClasses = new Set();
+    const ancestorClasses = new Set();
+    const buttonAncestorClasses = new Set();
+    const replaceOpenState = (input, pattern, replacement) => input.replace(
+      pattern,
+      (_match, offset) => {
+        let start = offset;
+        while (start > 0) {
+          const ch = input.charCodeAt(start - 1);
+          if (ch === 125 || ch === 123 || ch === 59) break;
+          start -= 1;
+        }
+        const snippet = `${input.slice(start, offset)}[data-codey-open-within]`;
+        for (const match of snippet.matchAll(openWithinDirectSelectorClassPattern)) {
+          const token = unescapeCssClassToken(match[1]);
+          if (token) {
+            directClasses.add(token);
+            ancestorClasses.add(token);
+          }
+        }
+        for (const match of snippet.matchAll(openWithinAncestorSelectorClassPattern)) {
+          const token = unescapeCssClassToken(match[1]);
+          if (!token) continue;
+          if (token.includes("button[data-state=open]")) {
+            buttonAncestorClasses.add(token);
+          } else {
+            ancestorClasses.add(token);
+          }
+        }
+        return replacement;
+      },
+    );
+    const dataStatePatched = replaceOpenState(source, openStateCssDataStateHasPattern, "[data-codey-open-within]");
+    const patched = replaceOpenState(
+      dataStatePatched,
+      openStateCssAriaAndDataStateHasPattern,
+      ":is(:has([aria-expanded=true]),[data-codey-open-within])",
+    );
     if (patched === source) return source;
-    return `${patched}\n:root{${openStateCssPatchedMarker}:1}\n`;
+    const meta = encodeURIComponent(JSON.stringify({
+      d: [...directClasses],
+      a: [...ancestorClasses],
+      b: [...buttonAncestorClasses],
+    }));
+    return `${patched}\n:root{${openStateCssPatchedMarker}:1;${openWithinClassesProperty}:"${meta}"}\n`;
   };
   const isCodexRendererCssAssetUrl = (requestUrl) => {
     try {
@@ -1072,10 +1507,10 @@
       if (!isCodexRendererAssetUrl(requestUrl)) return null;
       let patched;
       const previousRendererPatchFailures = activeRendererPatchFailures;
-      const previousRendererPatchSource = activeRendererPatchSource;
-      activeRendererPatchSource = source;
-      activeRendererPatchFailures = rendererPatchFailuresByFingerprint.size
-        ? rendererPatchFailuresForFingerprint(rendererPatchFingerprint(source), false)
+      const previousRendererPatchKey = activeRendererPatchKey;
+      activeRendererPatchKey = `${requestUrl}:${source.length}`;
+      activeRendererPatchFailures = rendererPatchFailuresByKey.size
+        ? rendererPatchFailuresForKey(activeRendererPatchKey, false)
         : null;
       try {
         patched = isCodexRendererCssAssetUrl(requestUrl)
@@ -1093,7 +1528,7 @@
         return null;
       } finally {
         activeRendererPatchFailures = previousRendererPatchFailures;
-        activeRendererPatchSource = previousRendererPatchSource;
+        activeRendererPatchKey = previousRendererPatchKey;
       }
       return patched === source ? null : patched;
     } catch (error) {

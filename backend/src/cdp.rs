@@ -46,8 +46,6 @@ const SECURITY_WARNING_SHIELD_SCRIPT: &str =
     include_str!("../../dist-overlay/inject/security-warning-shield.js");
 pub(crate) const SETTINGS_OVERLAY_SCRIPT: &str =
     include_str!("../../dist-overlay/codey-overlay.js");
-const PLUGIN_MARKETPLACE_FIX_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/plugin-marketplace-fix.js");
 const PROMPT_OPTIMIZE_SCRIPT: &str = include_str!("../../dist-overlay/inject/prompt-optimize.js");
 const CONVERSATION_STATS_SCRIPT: &str =
     include_str!("../../dist-overlay/inject/conversation-stats-inject.js");
@@ -340,17 +338,6 @@ pub fn prepare_injection_scripts(
             Internal,
         ),
         (
-            "plugin-marketplace-compatibility",
-            "插件市场兼容",
-            PLUGIN_MARKETPLACE_FIX_SCRIPT,
-            r#"window.__codeyPluginMarketplaceFixInstalled === true
-              && typeof window.__codeyEnsurePluginBridge === "function"
-              && window.electronBridge?.sendMessageFromView?.__codeyPatched === true
-              ? "插件市场桥接已接管" : """#
-                .to_string(),
-            Internal,
-        ),
-        (
             "prompt-optimize",
             "提示词优化",
             PROMPT_OPTIMIZE_SCRIPT,
@@ -411,7 +398,6 @@ pub fn prepare_injection_scripts(
             + PET_CONTROL_SHIELD_SCRIPT.len()
             + SECURITY_WARNING_SHIELD_SCRIPT.len()
             + QUOTA_NOTICE_DISMISS_SCRIPT.len()
-            + PLUGIN_MARKETPLACE_FIX_SCRIPT.len()
             + PROMPT_OPTIMIZE_SCRIPT.len()
             + CONVERSATION_STATS_SCRIPT.len()
             + QUOTA_UNLOCK_SCRIPT.len()
@@ -1690,15 +1676,35 @@ fn target_health_from_evaluate_response(response: &serde_json::Value) -> TargetH
 }
 
 pub async fn is_target_healthy(target: &InjectedTarget) -> Result<TargetHealth> {
+    is_target_healthy_with_timeout(target, None).await
+}
+
+async fn is_target_healthy_with_timeout(
+    target: &InjectedTarget,
+    timeout: Option<Duration>,
+) -> Result<TargetHealth> {
     if target.pump.is_finished() {
         return Ok(TargetHealth::Disconnected);
     }
-    let result = codey_runtime_core::bridge::evaluate_script_with_await_promise(
-        target.websocket_url(),
-        bridge_health_check_script(),
-        true,
-    )
-    .await;
+    let result = match timeout {
+        Some(timeout) => {
+            codey_runtime_core::bridge::evaluate_script_with_await_promise_timeout(
+                target.websocket_url(),
+                bridge_health_check_script(),
+                true,
+                timeout,
+            )
+            .await
+        }
+        None => {
+            codey_runtime_core::bridge::evaluate_script_with_await_promise(
+                target.websocket_url(),
+                bridge_health_check_script(),
+                true,
+            )
+            .await
+        }
+    };
     // The persistent connection can close while the independent probe is running.
     if target.pump.is_finished() {
         return Ok(TargetHealth::Disconnected);
@@ -2355,12 +2361,12 @@ assert.equal(nextPage.window.attempts, 1);
         assert!(!core.contains("codey-settings-overlay-host"));
         assert!(!core.contains("hardDeletedMessageKeys"));
         assert!(core.len() < SETTINGS_OVERLAY_SCRIPT.len());
-        assert!(core.contains("插件市场兼容 injection failed"));
+        assert!(!core.contains("plugin-marketplace-compatibility"));
         assert!(core.contains("window.__codeyInjectionStatus"));
         assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));
         assert!(prepared.scripts[1].contains(r#"status = "executed""#));
         assert!(prepared.scripts[1].contains("用户脚本 1 injection failed"));
-        assert_eq!(prepared.descriptors.len(), 11);
+        assert_eq!(prepared.descriptors.len(), 10);
         let quota_notice = prepared
             .descriptors
             .iter()
@@ -2369,8 +2375,8 @@ assert.equal(nextPage.window.attempts, 1);
         assert_eq!(quota_notice.name, "额度提示关闭");
         assert_eq!(quota_notice.visibility, InjectionScriptVisibility::Feature);
         assert!(core.contains(QUOTA_NOTICE_DISMISS_SCRIPT));
-        assert_eq!(prepared.descriptors[10].id, "user-script-1");
-        assert_eq!(prepared.descriptors[10].source, "user");
+        assert_eq!(prepared.descriptors[9].id, "user-script-1");
+        assert_eq!(prepared.descriptors[9].source, "user");
         assert_eq!(
             prepared.descriptors[0].visibility,
             InjectionScriptVisibility::Internal
@@ -2381,13 +2387,13 @@ assert.equal(nextPage.window.attempts, 1);
             InjectionScriptVisibility::Internal
         );
         assert_eq!(
-            prepared.descriptors[10].visibility,
+            prepared.descriptors[9].visibility,
             InjectionScriptVisibility::Feature
         );
-        assert_eq!(prepared.descriptors[9].id, "conversation-stats");
-        assert_eq!(prepared.descriptors[9].name, "对话用量");
+        assert_eq!(prepared.descriptors[8].id, "conversation-stats");
+        assert_eq!(prepared.descriptors[8].name, "对话用量");
         assert_eq!(
-            prepared.descriptors[9].visibility,
+            prepared.descriptors[8].visibility,
             InjectionScriptVisibility::Feature
         );
         let snapshot_script = injection_status_snapshot_script(&prepared.descriptors);
@@ -2397,7 +2403,7 @@ assert.equal(nextPage.window.attempts, 1);
         assert!(snapshot_script.contains("[\"executed\", \"effective\", \"inactive\"].includes"));
         assert!(snapshot_script.contains("Object.prototype.hasOwnProperty.call"));
         assert!(snapshot_script.contains("模型列表响应补丁已安装"));
-        assert!(snapshot_script.contains("插件市场桥接已接管"));
+        assert!(!snapshot_script.contains("插件市场桥接已接管"));
         assert!(snapshot_script.contains("对话用量统计条已就绪"));
         assert!(snapshot_script.contains("等待对话建立"));
         assert!(snapshot_script.contains("尚未订阅对话用量"));

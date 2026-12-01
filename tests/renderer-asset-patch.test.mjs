@@ -78,9 +78,12 @@ test("non-custom providers keep the official Ultra gate", async () => {
 test("a mismatched Ultra anchor preserves the source, records failure and skips only this item", async () => {
   const { patch, records } = await loadRendererPatch();
   const drifted = ultraQuerySource.replace("S=a&&d(", "S=a||d(");
-  assert.equal(patch("app://-/assets/app-initial-drifted.js", drifted), null);
+  const first = patch("app://-/assets/app-initial-drifted.js", drifted);
+  assert.match(first, /\/\*codey-hosted-model-list\*\//);
+  assert.doesNotMatch(first, /codey-third-party-ultra/);
   const patched = patch("app://-/assets/app-initial-other.js", drifted + ";" + entitlementSource);
-  assert.ok(patched.startsWith(drifted + ";"));
+  assert.match(patched, /\/\*codey-hosted-model-list\*\//);
+  assert.doesNotMatch(patched, /codey-third-party-ultra/);
   assert.match(patched, /if\(null==t\)return!0/);
   assert.equal(records.length, 2);
   assert.ok(records.every(({ operation, context }) =>
@@ -239,6 +242,8 @@ test("a drifted gate skips only itself and repeated failures stay deduplicated",
   assert.deepEqual(records.map(({ operation }) => operation), [
     "renderer_patch:model allowlist",
     "renderer_patch:model visibility",
+    "renderer_patch:model allowlist",
+    "renderer_patch:model visibility",
   ]);
   assert.ok(records.every(({ context }) => context.matchCount === 0));
 });
@@ -250,7 +255,7 @@ test("every renderer patch label has anchors covered by the unchanged asset pref
     .split(`/*end-codey-renderer-patch-${name}*/`)[0]);
   const items = readTable("items");
   const anchors = readTable("anchors");
-  const labels = [...source.split("const patchCodexRendererAsset =")[1].matchAll(/^\s*"([^"\n]+)",\n\s*\);/gm)]
+  const labels = [...source.split("const patchCodexRendererAsset =")[1].split("const patchCodexRendererCssAsset =")[0].matchAll(/^\s*"([^"\n]+)",\n\s*\);/gm)]
     .map((match) => match[1]);
   labels.push("stylesheet open state");
   assert.match(source, /const patchCodexRendererCssAsset =/);

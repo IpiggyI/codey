@@ -74,6 +74,20 @@ impl TestService {
             .await;
     }
 
+    async fn install_patch_entry(&mut self, object_id: &str) -> Value {
+        let evaluate = self.expect("Runtime.evaluate").await;
+        assert_eq!(evaluate["params"]["returnByValue"], false);
+        assert!(
+            evaluate["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("__codeyRendererPatchEntry")
+        );
+        self.reply(&evaluate, json!({ "result": { "objectId": object_id } }))
+            .await;
+        evaluate
+    }
+
     async fn answer_startup(&mut self, targets: Value) {
         let auto_attach = self.expect("Target.setAutoAttach").await;
         assert_eq!(auto_attach["params"]["waitForDebuggerOnStart"], true);
@@ -110,6 +124,90 @@ fn paused(session: &str, request_id: &str, url: &str, response: bool) -> Value {
         ]);
     }
     json!({ "method": "Fetch.requestPaused", "sessionId": session, "params": params })
+}
+
+#[tokio::test]
+async fn startup_animation_resumes_the_page_before_registering_the_player() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start_with(temp.path(), |context| {
+        context.startup_animation = true;
+    })
+    .await;
+    service.answer_startup(json!([])).await;
+    service
+        .attach_page(
+            "aux-session",
+            "aux",
+            "app://-/index.html?initialRoute=%2Fglobal-dictation",
+            true,
+        )
+        .await;
+    // 指定初始路由的辅助窗口直接恢复。
+    let aux_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(aux_resume["sessionId"], "aux-session");
+    service.attach_page("main-session", "main", "", true).await;
+    // 暂停的渲染器无法应答 Page.enable。
+    let resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(resume["sessionId"], "main-session");
+    let page_enable = service.expect("Page.enable").await;
+    assert_eq!(page_enable["sessionId"], "main-session");
+    service.reply(&page_enable, json!({})).await;
+    let script = service
+        .expect("Page.addScriptToEvaluateOnNewDocument")
+        .await;
+    assert_eq!(script["sessionId"], "main-session");
+    assert_eq!(script["params"]["worldName"], "codey-startup");
+    assert_eq!(script["params"]["runImmediately"], true);
+    service
+        .reply(&script, json!({ "identifier": "startup" }))
+        .await;
+
+    service.finish().await;
+}
+
+#[tokio::test]
+async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start_with(temp.path(), |context| {
+        context.startup_animation = true;
+    })
+    .await;
+    service.answer_startup(json!([])).await;
+    service.attach_page("main-session", "main", "", true).await;
+    let resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(resume["sessionId"], "main-session");
+    let page_enable = service.expect("Page.enable").await;
+    assert_eq!(page_enable["sessionId"], "main-session");
+    // 模拟冷启动时 Page.enable 无响应。
+    let url = "app://-/assets/async/49792.d8d33ace73.js";
+    service
+        .send(paused("main-session", "r-gate", url, true))
+        .await;
+    let body = service.expect("Fetch.getResponseBody").await;
+    service
+        .reply(
+            &body,
+            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+        )
+        .await;
+    let evaluate = service.expect("Runtime.evaluate").await;
+    service
+        .reply(
+            &evaluate,
+            json!({ "result": { "type": "object", "objectId": "obj-gate" } }),
+        )
+        .await;
+    let call_fn = service.expect("Runtime.callFunctionOn").await;
+    service
+        .reply(
+            &call_fn,
+            json!({ "result": { "value": { "installed": true, "patched": "patchedGate()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill = service.expect("Fetch.fulfillRequest").await;
+    service.reply(&fulfill, json!({})).await;
+
+    service.finish().await;
 }
 
 #[tokio::test]
@@ -207,17 +305,28 @@ async fn chinese_locale_is_rewritten_through_the_browser_service() {
     let body = service.expect("Fetch.getResponseBody").await;
     service.reply(&body, json!({ "body": source })).await;
     let evaluate = service.expect("Runtime.evaluate").await;
-    let expression_path = temp.path().join("expression.js");
+    service
+        .reply(
+            &evaluate,
+            json!({ "result": { "objectId": "locale-entry" } }),
+        )
+        .await;
+    let call = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(call["params"]["objectId"], "locale-entry");
+    let expression_path = temp.path().join("expression.json");
     std::fs::write(
         &expression_path,
-        evaluate["params"]["expression"].as_str().unwrap(),
+        json!({ "install": evaluate["params"]["expression"], "call": call["params"] }).to_string(),
     )
     .unwrap();
     let output = std::process::Command::new("node")
             .args(["-e", r#"
 const vm = require('node:vm');
-const expression = require('node:fs').readFileSync(process.argv[1], 'utf8');
-const result = vm.runInNewContext(expression, { URL, console });
+const { install, call } = JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8'));
+const context = vm.createContext({ URL, console, Symbol });
+const entry = vm.runInContext(install, context);
+const run = vm.runInContext(`(${call.functionDeclaration})`, context);
+const result = run.call(entry, ...call.arguments.map(({value}) => value));
 const locale = vm.runInNewContext(result.patched + ';resolveLocale({get:()=>false},()=>"en-US",{})');
 require('node:assert/strict').equal(locale.locale, 'zh-CN');
 require('node:assert/strict').equal(locale.enabled, true);
@@ -233,7 +342,7 @@ process.stdout.write(JSON.stringify(result));
     let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(outcome["logs"], json!([]));
     service
-        .reply(&evaluate, json!({ "result": { "value": outcome } }))
+        .reply(&call, json!({ "result": { "value": outcome } }))
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
     let patched = base64::engine::general_purpose::STANDARD
@@ -269,7 +378,8 @@ async fn renderer_asset_mismatches_are_rechecked_on_the_next_launch() {
                     json!({"body": "supportsIndependentSpeedModes;ultrafast_mode"}),
                 )
                 .await;
-            let evaluate = service.expect("Runtime.evaluate").await;
+            service.install_patch_entry("mismatch-entry").await;
+            let evaluate = service.expect("Runtime.callFunctionOn").await;
             let log = json!({"operation": "renderer_patch:service tier access", "error": "gate matched 0 times"}).to_string();
             service
                 .reply(
@@ -291,7 +401,8 @@ async fn renderer_asset_mismatches_are_rechecked_on_the_next_launch() {
             service.finish().await;
             assert!(context.cache.load(url).await.is_none());
             // 重复求值不再输出日志时，仍不能把该资产写入缓存。
-            context.cache_response(url, None).await;
+            context.cache_response(url, None);
+            assert!(!context.cache.is_known_unchanged(url));
             assert!(context.cache.load(url).await.is_none());
         }
     }
@@ -348,11 +459,14 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
     service
         .reply(&body, json!({ "body": encoded, "base64Encoded": true }))
         .await;
-    let evaluate = service.expect("Runtime.evaluate").await;
-    assert_eq!(evaluate["sessionId"], "s1");
-    let expression = evaluate["params"]["expression"].as_str().unwrap();
-    assert!(expression.contains("__codeyRendererPatchEntry"));
-    assert!(expression.contains("\"old.sendMessageFromView\""));
+    let install = service.install_patch_entry("obj-1").await;
+    assert_eq!(install["sessionId"], "s1");
+    let evaluate = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(evaluate["params"]["objectId"], "obj-1");
+    assert_eq!(
+        evaluate["params"]["arguments"],
+        json!([{ "value": url }, { "value": "old.sendMessageFromView" }])
+    );
     service
         .reply(
             &evaluate,
@@ -425,13 +539,9 @@ async fn paused_assets_are_fulfilled_or_continued_with_rewrite_statistics() {
                     json!({ "body": base64::engine::general_purpose::STANDARD.encode(source), "base64Encoded": true }),
                 )
                 .await;
-        let evaluate = service.expect("Runtime.evaluate").await;
-        assert!(
-            evaluate["params"]["expression"]
-                .as_str()
-                .unwrap()
-                .contains(&serde_json::to_string(source).unwrap())
-        );
+        service.install_patch_entry("asset-entry").await;
+        let evaluate = service.expect("Runtime.callFunctionOn").await;
+        assert_eq!(evaluate["params"]["arguments"][1]["value"], source);
         service
             .reply(
                 &evaluate,
@@ -483,7 +593,8 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(&body, json!({ "body": "old.sendMessageFromView" }))
         .await;
-    let evaluate = service.expect("Runtime.evaluate").await;
+    service.install_patch_entry("asset-entry").await;
+    let evaluate = service.expect("Runtime.callFunctionOn").await;
     service
         .reply(
             &evaluate,
@@ -495,6 +606,88 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(service.context.page_stats("main").unwrap().skipped, 1);
     assert!(service.context.cache.load(url).await.is_none());
+    service.finish().await;
+}
+
+#[tokio::test]
+async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start(temp.path()).await;
+    service.answer_startup(json!([])).await;
+    service.attach_page("s1", "main", "", true).await;
+    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
+
+    let body_text =
+        "codex-message-from-view old.sendMessageFromView Failed to send message from view";
+    let url1 = "app://-/assets/async/111111.aaaaaaaa.js";
+    service.send(paused("s1", "r1", url1, true)).await;
+    let b1 = service.expect("Fetch.getResponseBody").await;
+    service.reply(&b1, json!({ "body": body_text })).await;
+    let eval1 = service.expect("Runtime.evaluate").await;
+    service
+        .reply(
+            &eval1,
+            json!({ "result": { "type": "object", "objectId": "obj-1" } }),
+        )
+        .await;
+    let call1 = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(call1["params"]["objectId"], "obj-1");
+    service
+        .reply(
+            &call1,
+            json!({ "result": { "value": { "installed": true, "patched": "p1()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill1 = service.expect("Fetch.fulfillRequest").await;
+    service.reply(&fulfill1, json!({})).await;
+
+    // 第二个未命中 chunk 直接复用 objectId，不再发送 Runtime.evaluate。
+    let url2 = "app://-/assets/async/222222.bbbbbbbb.js";
+    service.send(paused("s1", "r2", url2, true)).await;
+    let b2 = service.expect("Fetch.getResponseBody").await;
+    service.reply(&b2, json!({ "body": body_text })).await;
+    let call2 = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(call2["params"]["objectId"], "obj-1");
+    service
+        .reply(
+            &call2,
+            json!({ "result": { "value": { "installed": true, "patched": "p2()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill2 = service.expect("Fetch.fulfillRequest").await;
+    service.reply(&fulfill2, json!({})).await;
+
+    // 重载导致旧 objectId 失效时，自动重新安装入口并重试 callFunctionOn。
+    let url3 = "app://-/assets/async/333333.cccccccc.js";
+    service.send(paused("s1", "r3", url3, true)).await;
+    let b3 = service.expect("Fetch.getResponseBody").await;
+    service.reply(&b3, json!({ "body": body_text })).await;
+    let stale_call = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(stale_call["params"]["objectId"], "obj-1");
+    service
+        .send(json!({
+            "id": stale_call["id"],
+            "error": { "message": "Could not find object with given id" }
+        }))
+        .await;
+    let eval2 = service.expect("Runtime.evaluate").await;
+    service
+        .reply(
+            &eval2,
+            json!({ "result": { "type": "object", "objectId": "obj-2" } }),
+        )
+        .await;
+    let retry_call = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(retry_call["params"]["objectId"], "obj-2");
+    assert_eq!(retry_call["params"]["arguments"][1]["value"], body_text);
+    service
+        .reply(
+            &retry_call,
+            json!({ "result": { "value": { "installed": true, "patched": "p3()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill3 = service.expect("Fetch.fulfillRequest").await;
+    service.reply(&fulfill3, json!({})).await;
     service.finish().await;
 }
 
@@ -514,7 +707,7 @@ async fn cached_fulfillments_release_a_shared_limited_slot() {
             Some(StoredPatch {
                 status: 200,
                 headers: vec![json!({ "name": "Content-Type", "value": "text/javascript" })],
-                body: "patched()".to_string(),
+                body_base64: base64::engine::general_purpose::STANDARD.encode("patched()"),
             }),
         )
         .await;
@@ -556,7 +749,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
             Some(StoredPatch {
                 status: 200,
                 headers: Vec::new(),
-                body: "patched()".to_string(),
+                body_base64: base64::engine::general_purpose::STANDARD.encode("patched()"),
             }),
         )
         .await;
@@ -585,7 +778,8 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(&body, json!({ "body": "old.sendMessageFromView" }))
         .await;
-    let evaluate = service.expect("Runtime.evaluate").await;
+    service.install_patch_entry("asset-entry").await;
+    let evaluate = service.expect("Runtime.callFunctionOn").await;
     service
         .reply(
             &evaluate,
@@ -614,7 +808,7 @@ async fn cached_fulfillment_errors_release_the_shared_slot() {
             Some(StoredPatch {
                 status: 200,
                 headers: Vec::new(),
-                body: "patched()".to_string(),
+                body_base64: base64::engine::general_purpose::STANDARD.encode("patched()"),
             }),
         )
         .await;
@@ -1153,7 +1347,7 @@ async fn cache_round_trips_and_rejects_truncated_bodies() {
     let patch = StoredPatch {
         status: 200,
         headers: vec![json!({ "name": "Content-Type", "value": "text/javascript" })],
-        body: "patched()".to_string(),
+        body_base64: base64::engine::general_purpose::STANDARD.encode("patched()"),
     };
     cache.store(patched, Some(patch)).await;
     cache.store(unchanged, None).await;
@@ -1192,7 +1386,7 @@ fn prune_drops_other_versions_and_least_recently_used_entries() {
         let patch = StoredPatch {
             status: 200,
             headers: Vec::new(),
-            body: big.clone(),
+            body_base64: base64::engine::general_purpose::STANDARD.encode(&big),
         };
         store_entry(temp.path(), &entry, Some(patch)).unwrap();
         let used = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + index as u64);
@@ -1275,7 +1469,7 @@ async fn cache_writes_base64_and_reads_legacy_unencoded_entries() {
             Some(StoredPatch {
                 status: 200,
                 headers: Vec::new(),
-                body: "patched()".to_string(),
+                body_base64: base64::engine::general_purpose::STANDARD.encode("patched()"),
             }),
         )
         .await;
@@ -1290,6 +1484,10 @@ async fn cache_writes_base64_and_reads_legacy_unencoded_entries() {
     )
     .unwrap();
     assert!(disk_meta.base64);
+    let stale = temp.path().join("old-version.js");
+    std::fs::write(&stale, "stale").unwrap();
+    assert!(!cache.prune_if_due());
+    assert!(stale.exists());
 
     // 兼容旧版未编码正文（meta.base64 缺省为 false）。
     let legacy_url = "app://-/assets/app-primary-90eb42395b7d.js";
@@ -1372,7 +1570,7 @@ fn prune_preserves_in_flight_temp_files_for_current_tag_only() {
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
         .unwrap();
 
-    cache.prune();
+    assert!(cache.prune_if_due());
 
     let left: Vec<String> = std::fs::read_dir(temp.path())
         .unwrap()
