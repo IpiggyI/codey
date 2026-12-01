@@ -558,17 +558,13 @@ fn apply_isolated_runtime_router_config(
     } else {
         Vec::new()
     };
-    let mut runtime_config_overrides = build_isolated_runtime_overrides(
+    let runtime_config_overrides = build_isolated_runtime_overrides(
         &effective_document,
         &runtime_agents,
         model_catalog_path,
         fastctx_namespace,
         &hook_overrides,
     )?;
-    runtime_config_overrides.extend(crate::computer_use::runtime_overrides(
-        home,
-        marker.parent().context("Codey 运行租约缺少父目录")?,
-    )?);
 
     create_private_dir_all(backup_root)?;
     prune_stale_backup_dirs(backup_root, marker);

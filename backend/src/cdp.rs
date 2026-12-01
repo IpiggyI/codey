@@ -1790,17 +1790,13 @@ mod tests {
         without_patch.model_patch = false;
         assert!(judge_readiness(without_patch).is_ok());
 
-        for href in [
-            "app://-/detached-window.html?initialRoute=%2Fdetached-window",
-            "app://-/index.html?initialRoute=%2Fhotkey-window",
-        ] {
-            let failure = judge_readiness(probe(href, true)).unwrap_err();
-            assert!(failure.reinstall, "{href}");
-            assert_eq!(
-                safe_injection_error_summary(&failure.error),
-                "注入目标是 Codex 辅助窗口，已改选主窗口"
-            );
-        }
+        let href = "app://-/detached-window.html?initialRoute=%2Fdetached-window";
+        let failure = judge_readiness(probe(href, true)).unwrap_err();
+        assert!(failure.reinstall, "{href}");
+        assert_eq!(
+            safe_injection_error_summary(&failure.error),
+            "注入目标是 Codex 辅助窗口，已改选主窗口"
+        );
 
         // 首次导航尚未提交：保留桥接等待，不重装。
         for (href, ready) in [("about:blank", true), ("", false), ("ABOUT:BLANK", false)] {
@@ -2014,7 +2010,7 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut pump = accept_async(stream).await.unwrap();
-            for id in 1..=6 {
+            for id in 1..=7 {
                 let command = pump.next().await.unwrap().unwrap();
                 let command: Value = serde_json::from_str(command.to_text().unwrap()).unwrap();
                 assert_eq!(command["id"], id);

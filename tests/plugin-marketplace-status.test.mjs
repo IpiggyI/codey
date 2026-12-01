@@ -27,11 +27,11 @@ test("plugin marketplace repair is explicit and status checks stay read-only", a
     /pub\(super\) async fn plugin_marketplace_status\(\)[\s\S]*?\n}\n\npub\(super\) async fn repair_plugin_marketplace/,
   )?.[0] || "";
   const repairFunction = pluginCommands.match(
-    /pub\(super\) async fn repair_plugin_marketplace\(\)[\s\S]*?\n}\n\npub\(super\) async fn prepare_computer_use/,
+    /pub\(super\) async fn repair_plugin_marketplace\(\)[\s\S]*?\n}\n\nfn decorate_plugin_marketplace_status/,
   )?.[0] || "";
 
-  assert.match(marketplaceSource, /pub fn marketplaces_status\(home: &Path\) -> Value/);
-  assert.match(marketplaceSource, /pub fn ensure_marketplaces\(home: &Path\)/);
+  assert.match(marketplaceSource, /pub fn marketplaces_status\(home: &Path, data_root: &Path\) -> Value/);
+  assert.match(marketplaceSource, /pub fn ensure_marketplaces\(home: &Path, data_root: &Path\)/);
   assert.match(
     marketplaceSource,
     /ensure_openai_curated_remote_marketplace_available\(/,
@@ -49,6 +49,7 @@ test("plugin marketplace repair is explicit and status checks stay read-only", a
   assert.doesNotMatch(statusFunction, /ensure_marketplaces/);
   assert.match(statusFunction, /marketplaces_status/);
   assert.match(repairFunction, /ensure_marketplaces/);
+  assert.match(repairFunction, /retiredLegacyComputerUse/);
   assert.match(repairFunction, /\.await/);
   assert.doesNotMatch(launcherSource, /plugin_marketplace::ensure_marketplaces/);
   assert.doesNotMatch(launcherSource, /plugin_marketplace::marketplaces_status/);

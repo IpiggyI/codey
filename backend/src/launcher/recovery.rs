@@ -106,7 +106,9 @@ fn native_command(app_dir: &Path, home: &Path) -> std::process::Command {
         .env_remove("CODEX_APP_SERVER_FORCE_CLI")
         .env("CODEX_HOME", home);
     #[cfg(windows)]
-    command.env_remove("WSL_DISTRO_NAME");
+    command
+        .env_remove("WSL_DISTRO_NAME")
+        .env(WINDOWS_COMPUTER_USE_ENV, "1");
     command
 }
 
@@ -120,16 +122,9 @@ async fn launch_native(app_dir: &Path, home: &Path) -> Result<()> {
     if let Some(app_id) = codey_runtime_core::app_paths::packaged_app_user_model_id(app_dir) {
         let environment = windows_codex_launch_environment(&[], home)?;
         let required = requires_codex_home_environment(std::env::var_os("CODEX_HOME").as_deref());
-        // Native Store activation does not inherit Codey's instrumentation.
-        // Only pass the selected home, through the same scoped activation path.
-        let (spawned, _) = activate_windows_codex(
-            app_dir,
-            &app_id,
-            "",
-            required.then_some(environment.as_slice()),
-            required,
-        )
-        .await?;
+        // 商店激活只接收选定的用户目录和内置桌面操作开关。
+        let (spawned, _) =
+            activate_windows_codex(app_dir, &app_id, "", &environment, required).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         if let Some(status) = spawned
             .startup_process

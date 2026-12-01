@@ -44,7 +44,7 @@ pub use models::{
     sync_current_provider_command,
 };
 pub(crate) use models::{native_subagent_model_state, renderer_model_catalog_value};
-use plugins::{plugin_marketplace_status, prepare_computer_use, repair_plugin_marketplace};
+use plugins::{plugin_marketplace_status, repair_plugin_marketplace};
 use prompt_optimization::{
     fetch_prompt_optimization_models_command, optimize_prompt_command,
     test_prompt_optimization_command,
@@ -90,7 +90,6 @@ use crate::model_catalog;
 use crate::model_id;
 use crate::notifications::NotificationChannelConfig;
 use crate::pending_approval;
-use crate::plugin_marketplace;
 use crate::route_request_log::RouteRequestLogQuery;
 use crate::session_delete;
 use crate::session_metadata;
@@ -552,40 +551,6 @@ impl AppState {
                 })
                 .await
                 .unwrap_or_else(api_error_message)
-            }
-            "/plugins/list" => {
-                let home = codex_home();
-                let plugins_home = home;
-                match tokio::task::spawn_blocking(move || {
-                    plugin_marketplace::list_plugins(plugins_home)
-                })
-                .await
-                {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(error)) => {
-                        error_log::record_failure(
-                            "patch_status_failed",
-                            "list_plugins",
-                            format!("{error:#}"),
-                            json!({
-                                "codexHome": home,
-                            }),
-                        );
-                        api_error_message(error.to_string())
-                    }
-                    Err(error) => {
-                        error_log::record_failure(
-                            "patch_status_failed",
-                            "list_plugins",
-                            error.to_string(),
-                            json!({
-                                "codexHome": home,
-                                "taskJoinFailed": true,
-                            }),
-                        );
-                        api_error_message(format!("插件列表任务异常退出：{error}"))
-                    }
-                }
             }
             _ => json!({"status":"failed","message":format!("未知 Codey 路由：{path}")}),
         }
@@ -1178,7 +1143,6 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         "codex_extensions" => extensions::invoke(state, &args).await,
         "repair_codex_config" => config_repair::repair_codex_config(state).await,
         "repair_plugin_marketplace" => repair_plugin_marketplace().await,
-        "prepare_computer_use" => prepare_computer_use().await,
         _ => Err(format!("未知 Codey API 命令：{command}")),
     };
     result.unwrap_or_else(api_error_message)
