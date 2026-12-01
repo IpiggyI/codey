@@ -283,6 +283,21 @@ test("enabled shield continues past the Ultra full-access confirmation", async (
   assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
 });
 
+test("enabled shield continues past the Codex 26.1120 English Ultra full-access confirmation", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true });
+  const warning = runtime.body.appendChild(new FakeElement(
+    "section",
+    "Use Ultra with Full access? With Ultra and Full access on, ChatGPT can use extended reasoning while running commands, using the internet, and editing files anywhere on your computer without asking.",
+  ));
+  const fullAccessButton = warning.appendChild(new FakeElement("button", "Use Full access"));
+  const cancelButton = warning.appendChild(new FakeElement("button", "Cancel"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(fullAccessButton.clicks, 1);
+  assert.equal(cancelButton.clicks, 0);
+  assert.equal(warning.isConnected, false);
+});
+
 test("a warning label that renders after insertion is still dismissed", async () => {
   const runtime = createRuntime({ hideFullAccessWarning: true });
   const warning = runtime.body.appendChild(new FakeElement(
@@ -782,4 +797,43 @@ test("enabled shield prefers session-only dismiss on dual-action Chinese and Eng
     assert.equal(sessionButton.clicks, 1);
     assert.equal(thirtyDayButton.clicks, 0);
   }
+});
+
+test("dismisses the Codex 26.1120 English warning through its aria-labelled session button", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true });
+  const warning = runtime.body.appendChild(new FakeElement(
+    "section",
+    "Full access is on ChatGPT can edit any file and run commands with internet access without your approval. This increases the risk of data loss, exposed information, and unexpected changes.",
+  ));
+  const sessionButton = warning.appendChild(new FakeElement("button", ""));
+  sessionButton.setAttribute("aria-label", "Dismiss Full access warning for this session");
+  const persistentButton = warning.appendChild(new FakeElement("button", "Don’t show again"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(sessionButton.clicks, 1);
+  assert.equal(persistentButton.clicks, 0);
+  assert.equal(warning.style.display, "none:important");
+});
+
+test("covers Traditional Chinese 26.1120.50957 warnings next to the legacy copy", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true });
+  const zhTwWarning = runtime.body.appendChild(new FakeElement(
+    "aside",
+    "完整存取權限已開啟 ChatGPT 可以在未經你核准的情況下編輯任何檔案並執行具網路連線能力的指令。這會提高資料遺失、資訊外洩及非預期變更的風險。",
+  ));
+  const zhTwSession = zhTwWarning.appendChild(new FakeElement("button", ""));
+  zhTwSession.setAttribute("aria-label", "關閉此工作階段的完整存取權限警告");
+  const zhTwPersistent = zhTwWarning.appendChild(new FakeElement("button", "不要再顯示"));
+
+  const zhTwUltra = runtime.body.appendChild(new FakeElement(
+    "section",
+    "要搭配完整存取權限使用 Ultra 嗎？開啟 Ultra 和完整存取權限後，ChatGPT 可以使用進階推理並在電腦各處執行指令、使用網路及編輯檔案。",
+  ));
+  const zhTwUltraConfirm = zhTwUltra.appendChild(new FakeElement("button", "使用完整存取權限"));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(zhTwSession.clicks, 1);
+  assert.equal(zhTwPersistent.clicks, 0);
+  assert.equal(zhTwWarning.style.display, "none:important");
+  assert.equal(zhTwUltraConfirm.clicks, 1);
 });

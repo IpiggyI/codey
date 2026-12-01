@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "64";
+  const patchVersion = "65";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -1900,28 +1900,7 @@
     for (const menu of menus) observeGroupedMenuText(menu);
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
-  const codeyTimed = (name, count, run) => {
-    const now = () =>
-      typeof performance === "object" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-    const stats = (window.__codeyObserverStats ||= {});
-    const entry = (stats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = now();
-    try {
-      return run();
-    } finally {
-      const elapsed = now() - startedAt;
-      entry.calls += 1;
-      entry.items += count;
-      entry.totalMs += elapsed;
-      if (elapsed > entry.maxMs) entry.maxMs = elapsed;
-    }
-  };
+  const codeyTimed = window.__codeySharedRuntime.codeyTimed;
   const handleGroupedMenuMutations = (mutations) =>
     codeyTimed("model-whitelist.groupedMenuMutations", mutations?.length ?? 0, () => handleGroupedMenuMutationsImpl(mutations));
   const handleGroupedMenuMutationsImpl = (mutations) => {
@@ -2333,7 +2312,10 @@
       if (catalog.loaded) {
         if (!refreshDeliveryInFlight) {
           refreshDeliveryInFlight = true;
-          void deliverModelCatalog({ invalidate: false }).then(
+          void deliverModelCatalog({
+            discoverQueryClients: knownModelQueryClients.size === 0,
+            invalidate: false,
+          }).then(
             () => {
               refreshDeliveryInFlight = false;
             },
@@ -3286,17 +3268,19 @@
   const handleInteraction = (event) => {
     applyGptPrefixGate();
     const pickerInteraction = Boolean(
-      event?.target?.closest?.(`${groupedMenuSelector}, [aria-haspopup]`),
+      event?.target?.closest?.(`${groupedMenuSelector}, ${groupedMenuItemSelector}, [aria-haspopup]`),
     );
     if (event?.type === "keydown"
       && (!pickerInteraction || !["Enter", " ", "ArrowDown"].includes(event.key))) return;
     ensureForkReadinessFallback({ resetPollBudget: true });
     installGroupedModelMenuObserver();
     if (nativeSelectionOnly && !pickerInteraction) return;
-    if (!nativeSelectionOnly) {
+    if (!nativeSelectionOnly && pickerInteraction) {
       rememberMenuRouteIntent(event);
     }
-    scheduleGroupedModelMenuEnhancement();
+    if (pickerInteraction || groupedMenuTextObservers.size > 0) {
+      scheduleGroupedModelMenuEnhancement();
+    }
     const now = Date.now();
     if (!pickerInteraction && now - lastInteractionApply < interactionApplyIntervalMs) return;
     lastInteractionApply = now;

@@ -423,12 +423,12 @@ test("refreshes with one composer scan per async phase and only writes changed t
     const initialCalls = env.statsCalls().length;
     env.refresh();
     await flushTimers(30);
-    assert.deepEqual(counts, { composerScans: 2, textWrites: 0 });
+    assert.deepEqual(counts, { composerScans: 1, textWrites: 0 });
     assert.equal(env.statsCalls().length, initialCalls + 1);
     env.setStats("conversation-1", { ...STATS, totalTokens: 500, lastTurn: { ...LAST_TURN, averageOutputTokensPerSecond: 50 } });
     env.refresh();
     await flushTimers(30);
-    assert.deepEqual(counts, { composerScans: 4, textWrites: 4 });
+    assert.deepEqual(counts, { composerScans: 2, textWrites: 4 });
     assert.equal(metric(env.bar(), "total"), "500 tok");
     assert.equal(field(env.bar(), "totalTokens"), "500");
     assert.equal(metric(env.bar(), "speed"), "50.0 tok/s");
@@ -459,7 +459,7 @@ test("unchanged refreshes with an open panel reduce geometry reads and repeated 
       await flushTimers(15);
     }
     t.diagnostic(`10 unchanged refreshes: ${counts.composerScans} composer scans, ${geometryReads.button} button geometry reads, ${geometryReads.panel} panel geometry reads, ${counts.textWrites} text writes, ${attributeWrites} label writes`);
-    assert.deepEqual(counts, { composerScans: 20, textWrites: 0 });
+    assert.deepEqual(counts, { composerScans: 10, textWrites: 0 });
     assert.deepEqual(geometryReads, { button: 20, panel: 0 });
     // 轮次和 Token 两个入口的标签含状态，各更新一次读取中状态和一次完成状态；会话入口不变。
     assert.equal(attributeWrites, 40);
@@ -504,6 +504,34 @@ test("an unchanged render does not write text, titles, labels, dataset or visibi
     env.emitAnchorMutation();
     await flushTimers(160);
     assert.deepEqual(writes, []);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("periodic polls reuse cached composer anchor and skip layout reads when geometry is clean", async () => {
+  const polls = pollTimers();
+  const env = createEnvironment({
+    onTimer: polls.onTimer,
+    statsBySession: {
+      "conversation-1": { ...STATS, lastTurn: { ...LAST_TURN, status: "running" } },
+    },
+  });
+  try {
+    await flushTimers(30);
+    const counts = observeRenderWork(env);
+    let hostRectReads = 0;
+    let inputRectReads = 0;
+    const origHostRect = env.scope.getBoundingClientRect.bind(env.scope);
+    env.scope.getBoundingClientRect = () => { hostRectReads += 1; return origHostRect(); };
+    const origInputRect = env.textarea.getBoundingClientRect.bind(env.textarea);
+    env.textarea.getBoundingClientRect = () => { inputRectReads += 1; return origInputRect(); };
+
+    assert.equal(await polls.fireLatest(), 1_100);
+    assert.equal(await polls.fireLatest(), 1_100);
+    assert.equal(counts.composerScans, 0);
+    assert.equal(hostRectReads, 0);
+    assert.equal(inputRectReads, 0);
   } finally {
     env.dispose();
   }
@@ -668,7 +696,7 @@ test("ignores streaming child churn and visibility flips inside conversation tur
   }
 });
 
-for (const attribute of ["data-session-id", "data-thread-id", "data-app-action-sidebar-thread-active"]) {
+for (const attribute of ["data-conversation-id", "data-response-annotation-conversation", "data-app-action-sidebar-thread-active"]) {
   test(`refreshes fallback session context on ${attribute} changes`, async () => {
     const env = createEnvironment({ anchor: false, statsBySession: {
       "conversation-1": STATS, "conversation-2": { ...STATS, totalTokens: 42 },
@@ -2584,7 +2612,7 @@ test("falls back to session attributes with one batched query", async () => {
   });
   try {
     const marker = env.document.createElement("div");
-    marker.setAttribute("data-thread-id", "conversation-2");
+    marker.setAttribute("data-response-annotation-conversation", "conversation-2");
     env.scope.appendChild(marker);
     const selectors = [];
     const querySelectorAll = env.document.querySelectorAll;
@@ -2595,11 +2623,11 @@ test("falls back to session attributes with one batched query", async () => {
     env.refresh();
     await flushTimers(30);
     assert.equal(env.snapshot().sessionId, "conversation-2");
-    const fallbackQueries = selectors.filter((selector) => /^\[data-(session-id|conversation-id|thread-id)\]/.test(selector));
+    const fallbackQueries = selectors.filter((selector) => /^\[data-(conversation-id|response-annotation-conversation)\]/.test(selector));
     assert.ok(fallbackQueries.length > 0);
     for (const selector of fallbackQueries) {
       assert.ok(
-        ["data-session-id", "data-conversation-id", "data-thread-id"].every((attribute) => selector.includes(`[${attribute}]`)),
+        ["data-conversation-id", "data-response-annotation-conversation"].every((attribute) => selector.includes(`[${attribute}]`)),
         `one query covers every fallback attribute: ${selector}`,
       );
     }

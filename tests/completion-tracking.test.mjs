@@ -210,8 +210,8 @@ function loadInjection({
     },
     querySelector(selector) {
       if (selector in sessionElements) return sessionElements[selector][0] || null;
-      if (selector === "[data-session-id]") {
-        return new FakeElement({ "data-session-id": sessionId });
+      if (selector === "[data-conversation-id]" && sessionId) {
+        return new FakeElement({ "data-conversation-id": sessionId });
       }
       return null;
     },
@@ -483,10 +483,7 @@ test("uses the visible retained session for initial reconciliation", async () =>
   });
   const selector = [
     "[data-above-composer-conversation-id]",
-    "[data-session-id]",
     "[data-conversation-id]",
-    "[data-thread-id]",
-    "[data-request-user-input-auto-resolution-conversation-id]",
     "[data-response-annotation-conversation]",
   ].join(", ");
   loadInjection({

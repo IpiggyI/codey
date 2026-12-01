@@ -125,10 +125,7 @@
   let conversationRichTooltipHandoffTrigger = null;
   const sessionIdentityAttributes = [
     "data-above-composer-conversation-id",
-    "data-session-id",
     "data-conversation-id",
-    "data-thread-id",
-    "data-request-user-input-auto-resolution-conversation-id",
     "data-response-annotation-conversation",
   ];
   const sessionIdentitySelector = sessionIdentityAttributes
@@ -198,6 +195,9 @@
   };
 
   const callBridge = (path, payload = {}, options = {}) => {
+    if (typeof window.__codeySharedRuntime?.callBridge === "function") {
+      return window.__codeySharedRuntime.callBridge(path, payload, options);
+    }
     if (typeof window.__codexSessionDeleteBridge === "function") {
       return window.__codexSessionDeleteBridge(path, payload, options);
     }
@@ -304,7 +304,165 @@
   };
 
   const wakeSessionWatcherFromKey = (event) => {
-    if (event.key === "Enter" && !event.isComposing) wakeSessionWatcher();
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) wakeSessionWatcher();
+  };
+
+  // #11026 / #20767: CJK 输入法组合态及 compositionend 后 60ms 保护窗内，阻止候选确认
+  // Enter 穿透提交回答、阻止取消拼音/假名 Escape 冒泡触发全局打断生成。
+  // #59463: 语音听写控制条激活时，阻止焦点误落取消按钮或全局未组合 Enter 误触丢弃录音。
+  const imePostCompositionGuardMs = 60;
+  const editableKeyTargetSelector = [
+    "input",
+    "textarea",
+    ".ProseMirror",
+    "[contenteditable='true']",
+    "[contenteditable='plaintext-only']",
+    "[role='textbox']",
+  ].join(", ");
+  const dictationSubmitLabelPattern = /^(?:transcribe and send|send dictated message|end voice input and submit|转录并发送|结束语音输入并提交|发送语音输入的消息|轉錄並傳送|結束語音輸入並提交|傳送語音輸入的訊息)$/i;
+  const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫)$/i;
+  let imeComposingTarget = null;
+  let imeCompositionEndedTarget = null;
+  let imeCompositionEndedAt = -Infinity;
+
+  const resolveEditableKeyTarget = (target) => {
+    const candidate = target instanceof HTMLElement
+      ? target
+      : target?.parentElement instanceof HTMLElement
+        ? target.parentElement
+        : document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    if (!candidate) return null;
+    if (candidate.isContentEditable === true) {
+      return candidate.closest?.(".ProseMirror, [contenteditable='true'], [contenteditable='plaintext-only'], [role='textbox']") || candidate;
+    }
+    return candidate.closest?.(editableKeyTargetSelector) || null;
+  };
+
+  const handleWindowCompositionStart = (event) => {
+    imeComposingTarget = resolveEditableKeyTarget(event?.target);
+    imeCompositionEndedTarget = null;
+    imeCompositionEndedAt = -Infinity;
+  };
+
+  const handleWindowCompositionEnd = (event) => {
+    const editable = resolveEditableKeyTarget(event?.target) || imeComposingTarget;
+    imeComposingTarget = null;
+    imeCompositionEndedTarget = editable;
+    imeCompositionEndedAt = Date.now();
+  };
+
+  const collectMatchingElements = (selector) => {
+    const seen = new Set();
+    const result = [];
+    const addAll = (list) => {
+      for (const item of list || []) {
+        if (item && !seen.has(item)) {
+          seen.add(item);
+          result.push(item);
+        }
+      }
+    };
+    addAll(document.querySelectorAll?.(selector));
+    if (!result.length) {
+      addAll(document.body?.querySelectorAll?.(selector));
+      addAll(document.documentElement?.querySelectorAll?.(selector));
+    }
+    return result;
+  };
+
+  const findActiveDictationSubmitButton = () => {
+    for (const candidate of collectMatchingElements("button[aria-label], [role=button]")) {
+      if (!(candidate instanceof HTMLElement) || candidate.isConnected === false) continue;
+      if (candidate.closest?.("[hidden], [aria-hidden='true']")) continue;
+      const label = String(candidate.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+      if (label && dictationSubmitLabelPattern.test(label)) return candidate;
+    }
+    return null;
+  };
+
+  const handleWindowCaptureKeyDown = (event) => {
+    if (!event || disposed) return;
+    const key = String(event.key || "");
+    const code = String(event.code || "");
+    const keyCode = Number(event.keyCode ?? event.which ?? 0);
+    const isModifierOnly = key === "Shift" || key === "Control" || key === "Alt" || key === "Meta";
+    const isEnter = key === "Enter" || (
+      (key === "Process" || key === "Unidentified")
+      && (code === "Enter" || code === "NumpadEnter")
+    );
+    const isEscape = key === "Escape" || key === "Esc" || (
+      (key === "Process" || key === "Unidentified")
+      && code === "Escape"
+    );
+    const editable = resolveEditableKeyTarget(event.target);
+    const inActiveComposition = (
+      event.isComposing === true
+      || keyCode === 229
+      || (imeComposingTarget !== null && editable === imeComposingTarget)
+    );
+    let inPostCompositionWindow = false;
+    if (!inActiveComposition && imeCompositionEndedAt !== -Infinity) {
+      const elapsed = Date.now() - imeCompositionEndedAt;
+      if (
+        editable !== null
+        && editable === imeCompositionEndedTarget
+        && elapsed >= 0
+        && elapsed <= imePostCompositionGuardMs
+      ) {
+        inPostCompositionWindow = true;
+      }
+      if (!isModifierOnly) {
+        imeCompositionEndedAt = -Infinity;
+        imeCompositionEndedTarget = null;
+      }
+    }
+    if ((inActiveComposition || inPostCompositionWindow) && editable !== null) {
+      if (isEnter || isEscape) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+      }
+      return;
+    }
+
+    if (
+      key !== "Enter"
+      || event.altKey
+      || event.ctrlKey
+      || event.metaKey
+      || event.shiftKey
+    ) {
+      return;
+    }
+    const submitButton = findActiveDictationSubmitButton();
+    if (!submitButton) return;
+    const focusTarget = event.target instanceof HTMLElement
+      ? event.target
+      : document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (focusTarget) {
+      if (focusTarget === submitButton || submitButton.contains?.(focusTarget)) return;
+      const focusedButton = focusTarget.closest?.("button, [role=button]");
+      if (focusedButton) {
+        const focusedLabel = String(focusedButton.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+        if (focusedLabel && dictationStopInsertLabelPattern.test(focusedLabel)) return;
+      }
+      const modal = focusTarget.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
+      if (modal && !modal.contains?.(submitButton)) return;
+    }
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    event.stopImmediatePropagation?.();
+    if (
+      !event.repeat
+      && !submitButton.disabled
+      && submitButton.getAttribute?.("aria-busy") !== "true"
+    ) {
+      submitButton.click?.();
+    }
   };
 
   const normalizeMessageId = (value) => {
@@ -328,9 +486,17 @@
 
   const reactStateKeys = (element) => Object.keys(element).filter((key) => (
     key.startsWith("__reactFiber")
-    || key.startsWith("__reactInternalInstance")
     || key.startsWith("__reactProps")
   ));
+
+  const reactFiberFromElement = (element) => {
+    if (typeof window.__codeySharedRuntime?.reactFiberFor === "function") {
+      return window.__codeySharedRuntime.reactFiberFor(element);
+    }
+    if (!(element instanceof HTMLElement)) return null;
+    const key = Object.keys(element).find((candidate) => candidate.startsWith("__reactFiber$"));
+    return key ? element[key] : null;
+  };
 
   const ignoredReactFiberTraversalKeys = new Set([
     "child",
@@ -843,7 +1009,7 @@
     .filter((row) => row.classList.contains(selectedClass));
 
   const showRuntimeToast = (message, tone = "success") => {
-    const sharedToast = window.__codeyShowRuntimeToast;
+    const sharedToast = window.__codeySharedRuntime?.showRuntimeToast || window.__codeyShowRuntimeToast;
     if (typeof sharedToast === "function" && sharedToast !== showRuntimeToast) {
       sharedToast(message, tone);
       return;
@@ -1123,11 +1289,11 @@
       if (!(archiveControl instanceof HTMLElement)) return;
       targets.push({
         archiveControl,
-        placementTarget: archivePlacementTarget(thread, archiveControl),
         thread,
       });
     });
-    targets.forEach(({ archiveControl, placementTarget, thread }) => {
+    targets.forEach(({ archiveControl, thread }) => {
+      const placementTarget = archivePlacementTarget(archiveControl);
       if (placementTarget.parentElement instanceof HTMLElement && placementTarget.parentElement !== thread) {
         placementTarget.parentElement.setAttribute("data-codey-session-action-row", "true");
       }
@@ -1231,10 +1397,7 @@
   const projectPathFromRow = (project) => {
     const projectId = String(project.getAttribute("data-app-action-sidebar-project-id") || "").trim();
     if (isLocalProjectPath(projectId)) return projectId;
-    const reactKey = Object.keys(project).find((key) => (
-      key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")
-    ));
-    let fiber = reactKey ? project[reactKey] : null;
+    let fiber = reactFiberFromElement(project);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       const path = projectPathFromReactValue(fiber.memoizedProps, projectId)
         || projectPathFromReactValue(fiber.pendingProps, projectId);
@@ -1279,10 +1442,7 @@
       row.getAttribute("data-app-action-sidebar-thread-id"),
     );
     if (!rowSessionId.startsWith("client-new-thread:")) return rowSessionId;
-    const reactKey = Object.keys(row).find((key) => (
-      key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")
-    ));
-    let fiber = reactKey ? row[reactKey] : null;
+    let fiber = reactFiberFromElement(row);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       const sessionId = canonicalThreadSessionIdFromReactValue(fiber.memoizedProps)
         || canonicalThreadSessionIdFromReactValue(fiber.pendingProps);
@@ -1552,10 +1712,7 @@
     const identity = threadIdentityNode(row) || row;
     if (!(identity instanceof HTMLElement)) return null;
     const expectedTaskId = normalizeThreadSessionId(sessionId).replace(/^remote:/, "");
-    const reactKey = Object.keys(identity).find((key) => (
-      key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")
-    ));
-    let fiber = reactKey ? identity[reactKey] : null;
+    let fiber = reactFiberFromElement(identity);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       for (const props of [fiber.memoizedProps, fiber.pendingProps]) {
         const task = props?.task ?? props?.entry?.task;
@@ -1821,10 +1978,7 @@
   const projectThreadSessionIdsFromReact = (projectList) => {
     const sessionIds = new Set();
     if (!(projectList instanceof HTMLElement)) return sessionIds;
-    const reactKey = Object.keys(projectList).find((key) => (
-      key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$")
-    ));
-    let fiber = reactKey ? projectList[reactKey] : null;
+    let fiber = reactFiberFromElement(projectList);
     for (let depth = 0; fiber && depth < 8; depth += 1, fiber = fiber.return) {
       for (const props of [fiber.memoizedProps, fiber.pendingProps]) {
         const threadKeys = Array.isArray(props?.threadKeys)
@@ -2253,15 +2407,6 @@
     return matches.length === 1 ? matches[0] : null;
   };
   window.__codeyAppServerManagerResolverFromModule = appServerManagerResolverFromModule;
-
-  const reactFiberFromElement = (element) => {
-    if (!(element instanceof HTMLElement)) return null;
-    const key = Object.keys(element).find((candidate) => (
-      candidate.startsWith("__reactFiber$")
-      || candidate.startsWith("__reactInternalInstance$")
-    ));
-    return key ? element[key] : null;
-  };
 
   const inspectAppServerScopeValue = (value) => {
     let descriptors;
@@ -3063,6 +3208,9 @@
   window.__codeyReadAccountRateLimits = readAccountRateLimits;
 
   const appServerRequestClient = () => {
+    if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
+      return window.__codeySharedRuntime.appServerRequestClient();
+    }
     const clients = window.__codeyAppServerRequestClients;
     if (!clients || typeof clients.get !== "function") return null;
     const local = clients.get("local");
@@ -3402,6 +3550,14 @@
     deletePopoverCleanup = null;
   };
 
+  // Work 行的归档按钮由本脚本包在 span 内；图标要和 span 并列，不能插进 span。
+  const archivePlacementTarget = (archiveControl) => (
+    archiveControl.hasAttribute(sessionArchiveAttribute)
+      && archiveControl.parentElement?.hasAttribute("data-codey-session-archive-wrapper")
+      ? archiveControl.parentElement
+      : archiveControl
+  );
+
   const findArchiveControl = (thread, nativeOnly = false) => [...thread.querySelectorAll("button, [role=button]")]
     .find((control) => {
       if (
@@ -3550,59 +3706,6 @@
     if (right > 0) button.style.right = `${right}px`;
   };
 
-  const archivePlacementByControl = new WeakMap();
-  const archiveActionRowBySignature = new Map();
-
-  const archiveWrapperSignature = (wrapper) => {
-    const parent = wrapper.parentElement;
-    const wrapperClass = String(wrapper.getAttribute("class") || "").trim();
-    const wrapperStyle = String(wrapper.getAttribute("style") || "").trim();
-    const parentTag = parent instanceof HTMLElement ? parent.tagName : "";
-    const parentClass = parent instanceof HTMLElement
-      ? String(parent.getAttribute("class") || "").trim()
-      : "";
-    if (!wrapperClass && !wrapperStyle && !parentClass && wrapper.tagName === parentTag) {
-      return "";
-    }
-    return `${wrapper.tagName}\0${wrapperClass}\0${wrapperStyle}\0${parentTag}\0${parentClass}`;
-  };
-
-  const archivePlacementTarget = (thread, archiveControl) => {
-    const wrapper = archiveControl.parentElement;
-    if (!(wrapper instanceof HTMLElement) || wrapper === thread) return archiveControl;
-    const cachedPlacement = archivePlacementByControl.get(archiveControl);
-    if (cachedPlacement?.wrapper === wrapper && cachedPlacement.target?.isConnected !== false) {
-      return cachedPlacement.target;
-    }
-    if (wrapper.getAttribute("data-codey-session-action-row") === "true") {
-      archivePlacementByControl.set(archiveControl, { target: archiveControl, wrapper });
-      return archiveControl;
-    }
-    if (wrapper.parentElement?.getAttribute?.("data-codey-session-action-row") === "true") {
-      archivePlacementByControl.set(archiveControl, { target: wrapper, wrapper });
-      return wrapper;
-    }
-    // 新版按钮直接位于浮动操作栏内；仅跳过旧版的单按钮提示包装层，
-    // 避免把整个操作栏当成按钮包装层，将图标插到聊天行下方。
-    let isActionRow = wrapper.querySelectorAll("button, [role=button]").length !== 1;
-    if (!isActionRow) {
-      const signature = archiveWrapperSignature(wrapper);
-      if (signature && archiveActionRowBySignature.has(signature)) {
-        isActionRow = archiveActionRowBySignature.get(signature);
-      } else {
-        const style = window.getComputedStyle?.(wrapper);
-        isActionRow = /^(?:inline-)?(?:flex|grid)$/.test(style?.display || "")
-          || /^(?:absolute|fixed)$/.test(style?.position || "");
-        if (signature) {
-          rememberBoundedMapValue(archiveActionRowBySignature, signature, isActionRow);
-        }
-      }
-    }
-    const target = isActionRow ? archiveControl : wrapper;
-    archivePlacementByControl.set(archiveControl, { target, wrapper });
-    return target;
-  };
-
   const positionSessionDeletePopover = (popover, anchor) => {
     const anchorRect = anchor.getBoundingClientRect();
     const popoverRect = popover.getBoundingClientRect();
@@ -3685,6 +3788,167 @@
     throw new Error("切换会话尚未完成，未执行删除，请稍后重试");
   };
 
+  // 硬删除会话后同步移除关联的内置浏览器侧栏容器与内嵌 <webview>，
+  // 释放后台进程内存与播放中的音频。
+  const browserSidebarWebviewContainerSelector = "[data-browser-sidebar-webview]";
+  const browserSidebarConversationAttribute = "data-browser-sidebar-conversation-id";
+
+  const destroyBrowserWebviewElement = (webview) => {
+    if (!webview || typeof webview !== "object") return;
+    try { webview.setAudioMuted?.(true); } catch {}
+    try { webview.stop?.(); } catch {}
+    try {
+      if (typeof webview.loadURL === "function") webview.loadURL("about:blank");
+    } catch {}
+    try { webview.setAttribute?.("src", "about:blank"); } catch {}
+    try { if ("src" in webview) webview.src = "about:blank"; } catch {}
+    try { webview.remove?.(); } catch {}
+  };
+
+  const cleanupDeletedSessionWebviews = (conversationIds) => {
+    const rawList = Array.isArray(conversationIds) || conversationIds instanceof Set
+      ? [...conversationIds]
+      : [conversationIds];
+    const targetIds = new Set(
+      rawList.map(normalizeThreadSessionId).map((id) => id.trim()).filter(Boolean),
+    );
+    if (!targetIds.size) return 0;
+    const matchesTargetConversation = (element) => {
+      if (!element || typeof element.getAttribute !== "function") return false;
+      for (const attr of [browserSidebarConversationAttribute, "data-conversation-id"]) {
+        const candidateId = normalizeThreadSessionId(element.getAttribute(attr)).trim();
+        if (candidateId && targetIds.has(candidateId)) return true;
+      }
+      return false;
+    };
+    const matchedContainers = new Set();
+    const matchedWebviews = new Set();
+    for (const container of collectMatchingElements(browserSidebarWebviewContainerSelector)) {
+      const innerWebviews = queryWithin(container, "webview");
+      if (matchesTargetConversation(container)) {
+        matchedContainers.add(container);
+        innerWebviews.forEach((webview) => matchedWebviews.add(webview));
+        continue;
+      }
+      const matchingInner = innerWebviews.filter(matchesTargetConversation);
+      if (matchingInner.length) {
+        matchingInner.forEach((webview) => matchedWebviews.add(webview));
+        if (matchingInner.length === innerWebviews.length) {
+          matchedContainers.add(container);
+        }
+      }
+    }
+    for (const webview of collectMatchingElements("webview")) {
+      if (!matchesTargetConversation(webview)) continue;
+      matchedWebviews.add(webview);
+      const container = webview.closest?.(browserSidebarWebviewContainerSelector);
+      if (container) {
+        const remaining = queryWithin(container, "webview").filter(
+          (item) => !matchedWebviews.has(item) && !matchesTargetConversation(item),
+        );
+        if (!remaining.length) matchedContainers.add(container);
+      }
+    }
+    for (const webview of matchedWebviews) {
+      destroyBrowserWebviewElement(webview);
+    }
+    for (const container of matchedContainers) {
+      try { container.remove?.(); } catch {}
+    }
+    return matchedContainers.size || matchedWebviews.size;
+  };
+
+  const normalizeDeletedConversationId = (value) => normalizeThreadSessionId(value).trim();
+
+  // Codex 原生删除对话框（含批量）确认后，行从侧栏消失时再清理对应的浏览器 webview。
+  const extractDeleteDialogSessionIds = (dialogElement) => {
+    const ids = new Set();
+    if (!dialogElement || typeof dialogElement !== "object") return ids;
+    const keys = Object.keys(dialogElement).filter((key) => (
+      key.startsWith("__reactFiber$") || key.startsWith("__reactProps$")
+    ));
+    for (const key of keys) {
+      let current = dialogElement[key];
+      for (let depth = 0; current && depth < 24; depth += 1) {
+        const props = current.memoizedProps ?? current.pendingProps ?? current;
+        if (Array.isArray(props?.threads)) {
+          for (const entry of props.threads) {
+            const id = normalizeDeletedConversationId(
+              typeof entry === "string" ? entry : (entry?.threadId ?? entry?.conversationId),
+            );
+            if (id) ids.add(id);
+          }
+        } else {
+          const single = normalizeDeletedConversationId(props?.threadId ?? props?.conversationId);
+          const typeName = String(current.type?.displayName || current.type?.name || "");
+          if (single && /delete/i.test(typeName)) ids.add(single);
+        }
+        current = current.return;
+      }
+    }
+    return ids;
+  };
+
+  let confirmedSessionDeletes = null;
+
+  const flushConfirmedSessionDeletes = () => {
+    if (!confirmedSessionDeletes) return;
+    const { dialog, sessionIds } = confirmedSessionDeletes;
+    if (!dialog || dialog.isConnected === false || !dialog.parentElement) {
+      confirmedSessionDeletes = null;
+      cleanupDeletedSessionWebviews(sessionIds);
+      return;
+    }
+    const cleaned = [];
+    for (const id of sessionIds) {
+      const stillMounted = collectMatchingElements("[data-app-action-sidebar-thread-id]").some(
+        (thread) => thread.isConnected !== false
+          && Boolean(thread.parentElement)
+          && normalizeDeletedConversationId(thread.getAttribute?.("data-app-action-sidebar-thread-id")) === id,
+      );
+      if (!stillMounted) cleaned.push(id);
+    }
+    if (cleaned.length) {
+      cleaned.forEach((id) => sessionIds.delete(id));
+      cleanupDeletedSessionWebviews(cleaned);
+      if (!sessionIds.size) confirmedSessionDeletes = null;
+    }
+  };
+
+  const recordDeleteDialogConfirmation = (dialog) => {
+    const ids = extractDeleteDialogSessionIds(dialog);
+    if (!ids.size) return;
+    confirmedSessionDeletes = { dialog, sessionIds: ids };
+    Promise.resolve().then(() => {
+      if (!disposed) flushConfirmedSessionDeletes();
+    });
+    window.setTimeout?.(() => {
+      if (!disposed) flushConfirmedSessionDeletes();
+    }, 0);
+  };
+
+  const dialogSelector = "dialog, [role=dialog], [role=alertdialog]";
+
+  const handleDeleteDialogSubmitCapture = (event) => {
+    if (disposed) return;
+    const target = event?.target instanceof HTMLElement ? event.target : null;
+    const dialog = target?.closest?.(dialogSelector);
+    if (dialog) recordDeleteDialogConfirmation(dialog);
+  };
+
+  const handleDeleteDialogClickCapture = (event) => {
+    if (disposed) return;
+    const target = event?.target instanceof HTMLElement ? event.target : event?.target?.parentElement;
+    const button = target?.closest?.("button, [role=button]");
+    if (!(button instanceof HTMLElement) || button.disabled) return;
+    const dialog = button.closest?.(dialogSelector);
+    if (!dialog) return;
+    const isSubmitButton = button.getAttribute("type") === "submit" || button.type === "submit";
+    const label = String(button.getAttribute("aria-label") || button.textContent || "").replace(/\s+/g, " ").trim();
+    if (!isSubmitButton && !/^(?:delete|删除|刪除|永久删除|永久刪除)$/i.test(label)) return;
+    recordDeleteDialogConfirmation(dialog);
+  };
+
   const isSessionAlreadyDeletedMessage = (value) => (
     /Thread not found in local storage/i.test(String(value || ""))
   );
@@ -3699,6 +3963,7 @@
     if (disposed) return;
     const normalizedSessionId = rememberDeletedSidebarSession(sessionId) || sessionId;
     isDeletedSidebarThread(thread);
+    cleanupDeletedSessionWebviews(normalizedSessionId);
     closeSessionDeletePopover();
     window.dispatchEvent(new CustomEvent("codey-session-deleted", {
       detail: { sessionId: normalizedSessionId, title, alreadyDeleted },
@@ -3884,11 +4149,11 @@
       if (!(archiveControl instanceof HTMLElement)) return;
       targets.push({
         archiveControl,
-        placementTarget: archivePlacementTarget(thread, archiveControl),
         thread,
       });
     });
-    targets.forEach(({ archiveControl, placementTarget, thread }) => {
+    targets.forEach(({ archiveControl, thread }) => {
+      const placementTarget = archivePlacementTarget(archiveControl);
       if (placementTarget.parentElement instanceof HTMLElement && placementTarget.parentElement !== thread) {
         placementTarget.parentElement.setAttribute("data-codey-session-action-row", "true");
       }
@@ -5391,6 +5656,17 @@
       window.queueMicrotask(runDeferredMutationFlush);
     }
   };
+  const isTurnInternalChildListMutation = (mutation, cache) => {
+    if (mutation?.type !== "childList") return false;
+    const target = mutation.target instanceof HTMLElement
+      ? mutation.target
+      : mutation.target?.parentElement;
+    if (!(target instanceof HTMLElement)) return false;
+    if (cache.has(target)) return Boolean(cache.get(target));
+    const conversationTurn = target.closest?.(canonicalConversationTurnSelector) || null;
+    cache.set(target, conversationTurn);
+    return Boolean(conversationTurn);
+  };
   const handleSessionToolMutations = (
     mutations,
     { deferred = false, countTotals = !deferred } = {},
@@ -5408,29 +5684,57 @@
     }
     const startedAt = nowMs();
     const inputCount = mutations.length;
-    const handleCount = Math.min(inputCount, maxIncrementalMutationRecordsPerBatch);
-    const currentMutations = handleCount < inputCount
-      ? arraySlice(mutations, 0, handleCount)
-      : mutations;
-    // Sequence the records that run now before assigning a sequence to the
-    // overflow entry. Otherwise later overflow work can jump ahead of an
-    // earlier record whose large node list needs a deferred tail.
-    for (const mutation of currentMutations) mutationSequenceFor(mutation);
-    const overflowNodes = handleCount < inputCount
-      ? queueDeferredMutationInputs(mutations, handleCount)
-      : 0;
-    const taskCount = currentMutations.length;
-    const nodes = currentMutations.reduce(
-      (count, mutation) => count + mutationNodeCount(mutation),
-      0,
-    );
+    const turnTargetCache = new WeakMap();
+    const relevantMutations = [];
+    let totalNodes = 0;
+    for (let index = 0; index < inputCount; index += 1) {
+      const mutation = mutations[index];
+      if (countTotals) totalNodes += mutationNodeCount(mutation);
+      // Fast-skip streaming childList churn inside a mounted turn before
+      // boundary probing, array slicing, or deferred queue bookkeeping.
+      if (isTurnInternalChildListMutation(mutation, turnTargetCache)) continue;
+      relevantMutations.push(mutation);
+    }
     if (countTotals) {
       const initialStats = nextSessionMutationStats();
       recordSessionMutationStats({
         mutations: initialStats.mutations + inputCount,
-        nodes: initialStats.nodes + nodes + overflowNodes,
+        nodes: initialStats.nodes + totalNodes,
       });
     }
+    if (!relevantMutations.length) {
+      try {
+        codeyTimed("codey-inject.sessionToolMutations", inputCount, () => 0);
+      } finally {
+        recordSessionMutationStats({
+          timing: countTotals
+            ? { handleMs: nowMs() - startedAt }
+            : { flushMs: nowMs() - startedAt },
+        });
+        if (
+          !deferred
+          && (
+            deferredMutationBatches.length
+            || deferredMutationSourceQueue.length
+            || deferredMutationInputQueue.length
+          )
+        ) scheduleDeferredMutationFlush();
+      }
+      return;
+    }
+    const relevantCount = relevantMutations.length;
+    const handleCount = Math.min(relevantCount, maxIncrementalMutationRecordsPerBatch);
+    const currentMutations = handleCount < relevantCount
+      ? arraySlice(relevantMutations, 0, handleCount)
+      : relevantMutations;
+    // Sequence the records that run now before assigning a sequence to the
+    // overflow entry. Otherwise later overflow work can jump ahead of an
+    // earlier record whose large node list needs a deferred tail.
+    for (const mutation of currentMutations) mutationSequenceFor(mutation);
+    if (handleCount < relevantCount) {
+      queueDeferredMutationInputs(relevantMutations, handleCount);
+    }
+    const taskCount = currentMutations.length;
     try {
       const accepted = [];
       const deferredTasks = [];
@@ -5487,7 +5791,10 @@
       const processedNodes = codeyTimed(
         "codey-inject.sessionToolMutations",
         taskCount,
-        () => handleSessionToolMutationsImpl(accepted.map((task) => task.mutation)),
+        () => handleSessionToolMutationsImpl(
+          accepted.map((task) => task.mutation),
+          turnTargetCache,
+        ),
       );
       const stats = nextSessionMutationStats();
       recordSessionMutationStats({
@@ -5509,7 +5816,7 @@
       ) scheduleDeferredMutationFlush();
     }
   };
-  const handleSessionToolMutationsImpl = (mutations) => {
+  const handleSessionToolMutationsImpl = (mutations, turnTargetCache = null) => {
     if (disposed) return 0;
     let sawNonTurnMutation = false;
     let processedNodes = 0;
@@ -5523,8 +5830,11 @@
       }
       const cached = targetContextCache.get(target);
       if (cached) return cached;
+      const conversationTurn = turnTargetCache?.has(target)
+        ? turnTargetCache.get(target)
+        : (target.closest?.(canonicalConversationTurnSelector) || null);
       const context = {
-        conversationTurn: target.closest?.(canonicalConversationTurnSelector) || null,
+        conversationTurn,
         threadRow: target.closest?.(sidebarThreadRowSelector) || null,
       };
       targetContextCache.set(target, context);
@@ -5665,10 +5975,7 @@
       "data-message-author-role",
       "data-testid",
       "data-above-composer-conversation-id",
-      "data-session-id",
       "data-conversation-id",
-      "data-thread-id",
-      "data-request-user-input-auto-resolution-conversation-id",
       "data-response-annotation-conversation",
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
@@ -5767,8 +6074,13 @@
     listen(document, "pointerover", continueConversationRichTooltipHandoff, true);
     listen(document, "pointerdown", wakeSessionWatcher, { capture: true, passive: true });
     listen(document, "keydown", wakeSessionWatcherFromKey, true);
+    listen(document, "submit", handleDeleteDialogSubmitCapture, true);
+    listen(document, "click", handleDeleteDialogClickCapture, true);
   }
   if (typeof window.addEventListener === "function") {
+    listen(window, "compositionstart", handleWindowCompositionStart, true);
+    listen(window, "compositionend", handleWindowCompositionEnd, true);
+    listen(window, "keydown", handleWindowCaptureKeyDown, true);
     listen(window, "focus", wakeSessionWatcher);
     listen(window, "focus", refreshThreadUpdatedTimesOnReturn);
     listen(window, "focus", reconcileStaleCompletedTask);
@@ -5786,7 +6098,8 @@
     }, threadTimestampRefreshIntervalMs);
   }
   window.__codeyRendererInjectLoaded = true;
-  window.__codeySessionToolsInstall = { dispose() {
+  window.__codeyCleanupDeletedSessionWebviews = cleanupDeletedSessionWebviews;
+  window.__codeySessionToolsInstall = { cleanupDeletedSessionWebviews, dispose() {
     if (disposed) return;
     disposed = true;
     sessionToolObserver?.disconnect?.();
@@ -5825,6 +6138,13 @@
     deferredMutationIdentityIndex.clear();
     updateSessionMutationPending();
     pendingThreadUpdatedAtRefs.clear();
+    imeComposingTarget = null;
+    imeCompositionEndedTarget = null;
+    imeCompositionEndedAt = -Infinity;
+    confirmedSessionDeletes = null;
+    if (window.__codeyCleanupDeletedSessionWebviews === cleanupDeletedSessionWebviews) {
+      delete window.__codeyCleanupDeletedSessionWebviews;
+    }
     deletePopoverCleanup?.();
     mountedToolbar?.remove();
     document.querySelectorAll(`[data-codey-message-select], [${sessionDeleteAttribute}]`)

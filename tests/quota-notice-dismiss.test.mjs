@@ -6,6 +6,10 @@ import vm from "node:vm";
 import { FakeElementCore } from "./helpers/fake-element.mjs";
 
 const root = new URL("../", import.meta.url);
+const bridgeSource = await readFile(
+  new URL("public/codey-bridge.js", root),
+  "utf8",
+);
 const source = await readFile(
   new URL("public/quota-notice-dismiss.js", root),
   "utf8",
@@ -131,10 +135,22 @@ function createRuntime({ beforeInstall } = {}) {
   const sandbox = {
     document,
     Element: FakeElement,
+    HTMLElement: FakeElement,
     window,
   };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(bridgeSource, context);
+  window.__codeyMutationDispatcher = {
+    subscribe(callback) {
+      subscriptions += 1;
+      mutationCallback = callback;
+      return () => {
+        unsubscriptions += 1;
+      };
+    },
+  };
   beforeInstall?.({ body, document, window });
-  vm.runInNewContext(source, sandbox);
+  vm.runInContext(source, context);
   return {
     body,
     document,
@@ -320,7 +336,7 @@ test("matches via React Fiber quota component props and ignores normal usage pan
     memoizedProps: {},
     return: {
       memoizedProps: {
-        resetCredits: 2,
+        remainingPercent: 80,
         resetsAt: "23:09",
       },
       type: function UsageSummaryCard() {},
@@ -336,9 +352,9 @@ test("matches via React Fiber quota component props and ignores normal usage pan
     memoizedProps: {},
     return: {
       memoizedProps: {
+        isOutOfUsage: true,
         onResetUsage() {},
         onUpgrade() {},
-        rateLimitResetCredits: 1,
         resetsAt: "23:09",
       },
       type: function RateLimitBanner() {},
@@ -400,7 +416,6 @@ test("never adds a close button to a paused or active goal bar beside or above a
       isOutOfUsage: true,
       onResetUsage() {},
       onUpgrade() {},
-      rateLimitResetCredits: 1,
       resetsAt: "23:09",
     },
     type: function ComposerBanners() {},
@@ -974,4 +989,143 @@ test("exposes the readiness globals the CDP probe checks and stays independent o
   assert.equal(typeof runtime.window.__codeyQuotaNoticeDismiss.scan, "function");
   assert.equal(typeof runtime.window.__codeyQuotaNoticeDismiss.dismiss, "function");
   assert.doesNotMatch(source, /__codeyQuotaUnlock|__codeyNativeJsonParse/);
+});
+
+test("caches React signal inspection across rescans when owner type has displayName", () => {
+  const runtime = createRuntime();
+  const { notice, reset } = appendNotice(runtime.body);
+  let propReads = 0;
+  const props = {};
+  Object.defineProperty(props, "id", {
+    enumerable: true,
+    get() {
+      propReads += 1;
+      return "codex.rateLimit.reset";
+    },
+  });
+  reset.__reactFiber$test = {
+    memoizedProps: props,
+    _debugOwner: { type: { displayName: "RateLimitResetButton" }, memoizedProps: null },
+  };
+  runtime.emit([{ addedNodes: [notice], target: runtime.body, type: "childList" }]);
+  assert.ok(findCloseButton(notice));
+  const readsAfterFirstScan = propReads;
+  assert.ok(readsAfterFirstScan >= 1);
+
+  runtime.emit([{ addedNodes: [notice], target: runtime.body, type: "childList" }]);
+  assert.equal(
+    propReads,
+    readsAfterFirstScan,
+    "WeakMap cache must hit when owner typeName is cached directly as a string",
+  );
+});
+
+test("covers 26.1120.50957 localConversation.usageLimit, enterprise upsellBanner, and chatgptConversations.rateLimitBanner variants", () => {
+  const cases = [
+    {
+      title: "You’ve hit your usage limit",
+      body: "Review your workspace's usage settings to keep working, or try again at 3:45 PM.",
+      cta: "Increase Usage Limit",
+    },
+    {
+      title: "你已达到使用上限",
+      body: "查看工作空间的使用设置，或者在 15:45 后重试。",
+      cta: "添加额度",
+    },
+    {
+      title: "你已达到使用上限",
+      body: "联系工作空间所有者以提高限额，或稍后再试。",
+      cta: "通知管理员",
+    },
+    {
+      title: "You’re approaching your usage limit",
+      body: "You’ve used 85% or more of your usage limit. Request an increase from your workspace admin.",
+      cta: "Request Increase",
+    },
+    {
+      title: "你的用量即将达到上限",
+      body: "用量已达到或超过限额的 90%。向工作空间管理员申请提高限额。",
+      cta: "申请提高限额",
+    },
+    {
+      title: "You’ve hit your usage limit",
+      body: "Upgrade your plan or add credits to continue.",
+      cta: "Upgrade to Pro",
+    },
+    {
+      title: "你已达到使用上限",
+      body: "升级套餐或充值额度以继续使用。",
+      cta: "查看套餐",
+    },
+  ];
+
+  for (const { title, body, cta } of cases) {
+    const runtime = createRuntime();
+    const banner = runtime.body.appendChild(createElement("section"));
+    const text = banner.appendChild(createElement("div"));
+    text.appendChild(createElement("h2", title));
+    text.appendChild(createElement("p", body));
+    const actions = banner.appendChild(createElement("div"));
+    actions.appendChild(createElement("button", cta));
+
+    runtime.window.__codeyQuotaNoticeDismiss.scan(banner);
+    const close = findCloseButton(banner);
+    assert.ok(close, `expected close button for "${title}" / "${cta}"`);
+    close.click();
+    assert.equal(banner.style.display, "none:important");
+  }
+});
+
+test("matches 26.1120.50957 upsellBanner React Fiber IDs and skips banners that already render a native dismiss button", () => {
+  const runtime = createRuntime();
+  const fiberBanner = runtime.body.appendChild(createElement("section"));
+  const heading = fiberBanner.appendChild(createElement("h2", "Localized warning"));
+  heading.__reactProps$test = { id: "codex.upsellBanner.enterprise.warning.title" };
+  const cta = fiberBanner.appendChild(createElement("button", "Action"));
+  cta.__reactProps$test = { id: "codex.upsellBanner.enterprise.warning.ownerCta" };
+
+  const nativeDismissBanner = runtime.body.appendChild(createElement("section"));
+  nativeDismissBanner.appendChild(createElement("h2", "You’re approaching your usage limit"));
+  nativeDismissBanner.appendChild(
+    createElement("p", "You’ve used 80% or more of your usage limit."),
+  );
+  nativeDismissBanner.appendChild(createElement("button", "Add credits"));
+  const nativeDismiss = nativeDismissBanner.appendChild(createElement("button", ""));
+  nativeDismiss.setAttribute("aria-label", "Dismiss usage banner");
+
+  const chineseNativeDismissBanner = runtime.body.appendChild(createElement("section"));
+  chineseNativeDismissBanner.appendChild(createElement("h2", "你的用量即将达到上限"));
+  chineseNativeDismissBanner.appendChild(createElement("button", "提升使用限额"));
+  const chineseDismiss = chineseNativeDismissBanner.appendChild(createElement("button", ""));
+  chineseDismiss.setAttribute("aria-label", "不再显示用量横幅");
+
+  const goalUsageLimitedBar = runtime.body.appendChild(createElement("section"));
+  goalUsageLimitedBar.appendChild(createElement("span", "目标使用受限"));
+  goalUsageLimitedBar.appendChild(createElement("button", "查看套餐"));
+
+  runtime.window.__codeyQuotaNoticeDismiss.scan(runtime.body);
+
+  assert.ok(findCloseButton(fiberBanner));
+  assert.equal(findCloseButton(nativeDismissBanner), null);
+  assert.equal(findCloseButton(chineseNativeDismissBanner), null);
+  assert.equal(findCloseButton(goalUsageLimitedBar), null);
+
+  // If a native Dismiss control renders on a late tick, any injected duplicate close button is removed.
+  const lateNativeClose = fiberBanner.appendChild(createElement("button", "Dismiss"));
+  runtime.emit([{ addedNodes: [lateNativeClose], target: fiberBanner, type: "childList" }]);
+  assert.equal(findCloseButton(fiberBanner), null);
+});
+
+test("keeps matching the older Chinese quota copy next to the 26.1120 wording", () => {
+  const runtime = createRuntime();
+  const banner = runtime.body.appendChild(createElement("section"));
+  banner.appendChild(createElement("h2", "Codex 使用额度已用完"));
+  banner.appendChild(createElement("p", "使用一次重置机会即可恢复额度。"));
+  banner.appendChild(createElement("button", "重置使用量"));
+
+  runtime.window.__codeyQuotaNoticeDismiss.scan(banner);
+  const close = findCloseButton(banner);
+  assert.ok(close, "expected a close button for the older Chinese copy");
+  close.click();
+  assert.equal(banner.style.display, "none:important");
 });

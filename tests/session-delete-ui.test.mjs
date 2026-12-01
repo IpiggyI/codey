@@ -31,6 +31,14 @@ class FakeElement extends FakeElementCore {
   constructor(tagName = "div", attributes = {}) {
     super(tagName, { attributes });
     this.innerHTML = "";
+    this.isContentEditable = attributes.contenteditable === "true";
+  }
+
+  setAttribute(name, value) {
+    super.setAttribute(name, value);
+    if (name === "contenteditable") {
+      this.isContentEditable = String(value) === "true";
+    }
   }
 
   append(...children) {
@@ -188,13 +196,25 @@ function loadInjection({
   let nextTimerId = 0;
   const location = { pathname: "/", reload() { reloadCalls.push(true); }, search: "" };
   const documentListeners = new Map();
+  const windowListeners = new Map();
+  const addTrackedListener = (map, type, listener) => {
+    map.set(type, [...(map.get(type) || []), listener]);
+  };
+  const removeTrackedListener = (map, type, listener) => {
+    if (!listener) {
+      map.delete(type);
+      return;
+    }
+    map.set(type, (map.get(type) || []).filter((entry) => entry !== listener));
+  };
   const document = {
+    activeElement: null,
     body,
     documentElement,
     scripts: codexAssets ? Object.keys(codexAssets).map((src) => ({ src }))
       : localManager ? [{ src: "app://-/assets/app-shared-session-delete.js" }] : [],
     addEventListener(type, listener) {
-      documentListeners.set(type, listener);
+      addTrackedListener(documentListeners, type, listener);
     },
     createElement(tagName) {
       return new FakeElement(tagName);
@@ -234,10 +254,17 @@ function loadInjection({
       if (selector === "[data-codey-message-select], [data-codey-session-delete]") {
         return body.querySelectorAll(selector);
       }
+      if (selector === "button[aria-label], [role=button]") {
+        return body.querySelectorAll("button, [role=button]")
+          .filter((el) => el.hasAttribute("aria-label") || el.getAttribute("role") === "button");
+      }
+      if (selector === "[data-browser-sidebar-webview]" || selector === "webview") {
+        return body.querySelectorAll(selector);
+      }
       return [];
     },
-    removeEventListener(type) {
-      documentListeners.delete(type);
+    removeEventListener(type, listener) {
+      removeTrackedListener(documentListeners, type, listener);
     },
   };
   const window = {
@@ -247,7 +274,9 @@ function loadInjection({
       if (path === "/session/delete") return { status: "ok", deleted: true };
       return { status: "ok" };
     },
-    addEventListener() {},
+    addEventListener(type, listener) {
+      addTrackedListener(windowListeners, type, listener);
+    },
     clearTimeout(id) { timers.delete(id); },
     dispatchEvent() {},
     innerHeight: 800,
@@ -261,7 +290,9 @@ function loadInjection({
       length: 0,
       setItem: () => {},
     },
-    removeEventListener() {},
+    removeEventListener(type, listener) {
+      removeTrackedListener(windowListeners, type, listener);
+    },
     setTimeout(callback, delay = 0) {
       const id = ++nextTimerId;
       if (delay > 1000) timers.set(id, { callback, delay });
@@ -323,8 +354,33 @@ function loadInjection({
     window,
   };
   vm.runInNewContext(source, context);
+  const dispatchWindowEvent = (type, init = {}) => {
+    let defaultPrevented = false;
+    let propagationStopped = false;
+    let immediateStopped = false;
+    const event = {
+      type,
+      ...init,
+      preventDefault() { defaultPrevented = true; },
+      stopPropagation() { propagationStopped = true; },
+      stopImmediatePropagation() {
+        propagationStopped = true;
+        immediateStopped = true;
+      },
+    };
+    for (const listener of windowListeners.get(type) || []) {
+      if (immediateStopped) break;
+      listener(event);
+    }
+    return { defaultPrevented, immediateStopped, propagationStopped };
+  };
+  const dispatchDocumentEvent = (type, init = {}) => {
+    for (const listener of documentListeners.get(type) || []) listener({ type, ...init });
+  };
   return {
     actionBar,
+    dispatchDocumentEvent,
+    dispatchWindowEvent,
     archiveButton,
     archiveTooltip,
     actionsFiber,
@@ -434,14 +490,14 @@ test("Work archive follows the committed React branch and stops when unavailable
 
 test("switching to native inline archive removes Work additions without moving native nodes", () => {
   const runtime = loadInjection({ work: true });
-  const { thread, actionBar, archiveTooltip, window, menuWrapper, pinWrapper } = runtime;
+  const { thread, actionBar, archiveButton, window, menuWrapper, pinWrapper } = runtime;
   assert.ok(thread.querySelector("[data-codey-session-archive]"));
-  actionBar.appendChild(archiveTooltip);
+  actionBar.appendChild(archiveButton);
   window.__codeyInstallSessionActions();
   assert.equal(thread.querySelector("[data-codey-session-archive]"), null);
   assert.equal(menuWrapper.hasAttribute("data-codey-session-menu"), false);
   assert.deepEqual(actionBar.children, [menuWrapper, pinWrapper,
-    thread.querySelector("[data-codey-session-export]"), archiveTooltip,
+    thread.querySelector("[data-codey-session-export]"), archiveButton,
     thread.querySelector("[data-codey-session-delete]"),
   ]);
 });
@@ -456,6 +512,7 @@ test("does not add Work actions without a supported native archive callback", ()
 test("matches native sidebar actions and deletes after popover confirmation", async () => {
   const events = [];
   const runtime = loadInjection({
+    directArchiveButton: true,
     bridge: async (path) => {
       events.push(`bridge:${path}`);
       if (path === "/session/delete") return { status: "ok", deleted: true };
@@ -482,7 +539,7 @@ test("matches native sidebar actions and deletes after popover confirmation", as
   assert.ok(importButton);
   assert.deepEqual(runtime.actionBar.children, [
     exportButton,
-    runtime.archiveTooltip,
+    runtime.archiveButton,
     deleteButton,
   ]);
   assert.deepEqual(runtime.tasksActionBar.children, [
@@ -490,7 +547,6 @@ test("matches native sidebar actions and deletes after popover confirmation", as
     runtime.tasksOptionsButton,
     runtime.newTaskButton,
   ]);
-  assert.deepEqual(runtime.archiveTooltip.children, [runtime.archiveButton]);
   assert.equal(exportButton.getAttribute("aria-label"), "导出会话数据");
   assert.equal(tasksImportButton.getAttribute("aria-label"), "导入会话数据");
   assert.equal(deleteButton.getAttribute("aria-label"), "删除会话");
@@ -1163,4 +1219,185 @@ test("mounting multiple sidebar thread rows reuses wrapper placement without per
     assert.deepEqual(actionBar.children, [archiveButton, deleteButton]);
     assert.equal(actionBar.getAttribute("data-codey-session-action-row"), "true");
   }
+});
+
+function appendBrowserWebview(body, conversationId, tabId = "tab-1") {
+  const container = new FakeElement("div", {
+    "data-browser-sidebar-webview": `${conversationId}:${tabId}`,
+  });
+  const webview = new FakeElement("webview", {
+    "data-browser-sidebar-browser-tab-id": tabId,
+    "data-browser-sidebar-conversation-id": conversationId,
+    src: "https://localhost:3000",
+  });
+  webview.src = "https://localhost:3000";
+  webview.mutedCalls = [];
+  webview.stopped = 0;
+  webview.loadedUrls = [];
+  webview.setAudioMuted = (muted) => webview.mutedCalls.push(muted);
+  webview.stop = () => { webview.stopped += 1; };
+  webview.loadURL = (url) => webview.loadedUrls.push(url);
+  container.append(webview);
+  body.appendChild(container);
+  return { container, webview };
+}
+
+test("destroys the residual browser webview only for the deleted session", async () => {
+  const runtime = loadInjection();
+  const target = appendBrowserWebview(runtime.document.body, "thread-1", "tab-a");
+  const survivor = appendBrowserWebview(runtime.document.body, "thread-keep", "tab-b");
+
+  runtime.thread.querySelector("[data-codey-session-delete]").click();
+  assert.equal(target.container.parentElement, runtime.document.body, "opening the popover must not clean up");
+  runtime.document.body.querySelector("[data-codey-session-delete-confirm]").click();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(target.webview.mutedCalls, [true]);
+  assert.equal(target.webview.stopped, 1);
+  assert.equal(target.webview.src, "about:blank");
+  assert.deepEqual(target.webview.loadedUrls, ["about:blank"]);
+  assert.equal(target.webview.parentElement, null);
+  assert.equal(target.container.parentElement, null);
+  assert.equal(survivor.container.parentElement, runtime.document.body);
+  assert.equal(survivor.webview.stopped, 0);
+});
+
+test("keeps the browser webview when the session deletion fails", async () => {
+  const runtime = loadInjection({
+    bridge: async (path) => (
+      path === "/session/delete" ? { status: "error", message: "boom" } : { status: "ok" }
+    ),
+  });
+  const target = appendBrowserWebview(runtime.document.body, "thread-1");
+
+  runtime.thread.querySelector("[data-codey-session-delete]").click();
+  runtime.document.body.querySelector("[data-codey-session-delete-confirm]").click();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(target.webview.stopped, 0);
+  assert.equal(target.container.parentElement, runtime.document.body);
+});
+
+test("blocks IME Enter and Escape during composition and the 60ms window after it", () => {
+  let nowMs = 1_000;
+  const runtime = loadInjection({ now: () => nowMs });
+  const composer = new FakeElement("div", {
+    class: "ProseMirror",
+    contenteditable: "true",
+    role: "textbox",
+  });
+  runtime.document.body.appendChild(composer);
+  const key = (init) => runtime.dispatchWindowEvent("keydown", { target: composer, ...init });
+
+  runtime.dispatchWindowEvent("compositionstart", { target: composer });
+  const composingEnter = key({ isComposing: true, key: "Enter", keyCode: 13 });
+  assert.equal(composingEnter.defaultPrevented, true);
+  assert.equal(composingEnter.immediateStopped, true);
+  const composingEscape = key({ isComposing: true, key: "Escape", keyCode: 27 });
+  assert.equal(composingEscape.defaultPrevented, true);
+  const key229 = key({ code: "Enter", isComposing: false, key: "Process", keyCode: 229 });
+  assert.equal(key229.defaultPrevented, true);
+
+  runtime.dispatchWindowEvent("compositionend", { target: composer });
+  nowMs += 35;
+  const postEndEnter = key({ isComposing: false, key: "Enter", keyCode: 13 });
+  assert.equal(postEndEnter.defaultPrevented, true);
+  assert.equal(postEndEnter.immediateStopped, true);
+  const secondEnter = key({ isComposing: false, key: "Enter", keyCode: 13 });
+  assert.equal(secondEnter.defaultPrevented, false);
+  assert.equal(secondEnter.propagationStopped, false);
+
+  runtime.dispatchWindowEvent("compositionstart", { target: composer });
+  runtime.dispatchWindowEvent("compositionend", { target: composer });
+  nowMs += 85;
+  const lateEscape = key({ isComposing: false, key: "Escape", keyCode: 27 });
+  assert.equal(lateEscape.defaultPrevented, false);
+  assert.equal(lateEscape.propagationStopped, false);
+});
+
+test("Enter on the dictation Cancel button submits the transcription instead of discarding it", () => {
+  const runtime = loadInjection();
+  const bar = runtime.document.body.appendChild(new FakeElement("div"));
+  const cancelButton = bar.appendChild(new FakeElement("button", { "aria-label": "Cancel" }));
+  let cancelClicks = 0;
+  cancelButton.addEventListener("click", () => { cancelClicks += 1; });
+  const submitButton = bar.appendChild(new FakeElement("button", {
+    "aria-busy": "true",
+    "aria-label": "Transcribe and send",
+  }));
+  let submitClicks = 0;
+  submitButton.addEventListener("click", () => { submitClicks += 1; });
+  runtime.document.activeElement = cancelButton;
+
+  const busyEnter = runtime.dispatchWindowEvent("keydown", {
+    key: "Enter",
+    keyCode: 13,
+    target: cancelButton,
+  });
+  assert.equal(busyEnter.defaultPrevented, true);
+  assert.equal(busyEnter.immediateStopped, true);
+  assert.equal(cancelClicks, 0);
+  assert.equal(submitClicks, 0, "a busy transcription must not be submitted twice");
+
+  submitButton.setAttribute("aria-busy", "false");
+  submitButton.setAttribute("aria-label", "转录并发送");
+  const readyEnter = runtime.dispatchWindowEvent("keydown", {
+    key: "Enter",
+    keyCode: 13,
+    target: cancelButton,
+  });
+  assert.equal(readyEnter.defaultPrevented, true);
+  assert.equal(cancelClicks, 0);
+  assert.equal(submitClicks, 1);
+
+  const plainEnter = runtime.dispatchWindowEvent("keydown", {
+    key: "Enter",
+    keyCode: 13,
+    target: runtime.document.body,
+    shiftKey: true,
+  });
+  assert.equal(plainEnter.defaultPrevented, false);
+});
+
+test("destroys browser webviews of threads removed through the native batch delete dialog", async () => {
+  const runtime = loadInjection();
+  const keep = appendBrowserWebview(runtime.document.body, "thread-keep", "tab-k");
+  const batchA = appendBrowserWebview(runtime.document.body, "batch-1", "tab-1");
+  const batchB = appendBrowserWebview(runtime.document.body, "batch-2", "tab-2");
+  const dialog = new FakeElement("div", { role: "dialog" });
+  dialog.__reactFiber$test = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        threads: [
+          { hostId: "local", threadId: "local:batch-1" },
+          { hostId: "local", threadId: "batch-2" },
+        ],
+      },
+      type: function DeleteThreadDialog() {},
+    },
+  };
+  const form = dialog.appendChild(new FakeElement("form"));
+  const cancelButton = form.appendChild(new FakeElement("button", { type: "button" }));
+  cancelButton.textContent = "Cancel";
+  form.appendChild(new FakeElement("button", { type: "submit" })).textContent = "Delete";
+  runtime.document.body.appendChild(dialog);
+
+  runtime.dispatchDocumentEvent("click", { target: cancelButton });
+  dialog.remove();
+  await Promise.resolve();
+  assert.equal(batchA.container.parentElement, runtime.document.body, "cancel keeps every webview");
+  assert.equal(batchB.container.parentElement, runtime.document.body);
+
+  runtime.document.body.appendChild(dialog);
+  runtime.dispatchDocumentEvent("submit", { target: form });
+  dialog.remove();
+  await Promise.resolve();
+
+  assert.equal(batchA.container.parentElement, null);
+  assert.equal(batchB.container.parentElement, null);
+  assert.equal(batchA.webview.stopped, 1);
+  assert.equal(batchB.webview.stopped, 1);
+  assert.equal(keep.container.parentElement, runtime.document.body);
+  assert.equal(keep.webview.stopped, 0);
 });

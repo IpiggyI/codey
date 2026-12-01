@@ -634,3 +634,76 @@ test("details keep the fork's extras and put the updated time in the heading", a
   );
   assert.doesNotMatch(usage.innerHTML, /<div class="codey-usage-details-updated">/);
 });
+
+const usageStyleRules = () => {
+  const start = source.indexOf("style.textContent = `");
+  const end = source.indexOf("document.documentElement.appendChild(style);", start);
+  assert.ok(start >= 0 && end > start);
+  return source.slice(start, end).split("\n").map((line) => line.trim()).filter((line) => line.includes("${accountUsageId}"));
+};
+
+test("no usage-card text field is truncated with an ellipsis or a percentage cap", () => {
+  const rules = usageStyleRules();
+  assert.ok(rules.length > 40);
+  for (const rule of rules) {
+    assert.doesNotMatch(rule, /text-overflow\s*:\s*ellipsis/, rule.slice(0, 90));
+  }
+  const rule = (selector) => rules.find((line) => line.startsWith(`#\${accountUsageId} ${selector} {`)) || "";
+  for (const selector of [".codey-usage-plan-tag", ".codey-usage-window-label", ".codey-usage-reset", ".codey-usage-detail-label", ".codey-usage-detail-reset"]) {
+    assert.ok(rule(selector), `${selector} rule exists`);
+    assert.doesNotMatch(rule(selector), /overflow\s*:\s*hidden|max-width\s*:\s*[1-9]?\d%/, selector);
+  }
+  // 窄卡片里装不下的字段换行，而不是被裁掉。
+  assert.match(rule(".codey-usage-overview"), /flex-wrap: wrap/);
+  assert.match(rule(".codey-usage-plan-tag"), /overflow-wrap: anywhere/);
+  assert.match(rule(".codey-usage-reset"), /overflow-wrap: anywhere/);
+  assert.match(rule(".codey-usage-detail-label"), /overflow-wrap: anywhere/);
+  assert.match(rule(".codey-usage-detail-reset"), /overflow-wrap: anywhere/);
+  assert.match(rule(".codey-usage-detail-main, #${accountUsageId} .codey-usage-detail-meta"), /flex-wrap: wrap/);
+  assert.match(rule(".codey-usage-details-heading"), /flex-wrap: wrap/);
+  assert.match(rule(".codey-usage-value"), /white-space: nowrap/);
+});
+
+test("two windows stay in two stacked-field columns and switch to side-by-side fields at 292px", () => {
+  const rules = usageStyleRules();
+  const two = (selector) => rules.find((line) => line.startsWith(`#\${accountUsageId}[data-window-count="2"] ${selector} {`)) || "";
+  // 默认（含 Codex 最窄侧栏）：每列纵向放标签、百分比、重置时间，三行跨列对齐。
+  assert.match(two(".codey-usage-list"), /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+  assert.match(two(".codey-usage-segment"), /grid-template-columns: minmax\(0, 1fr\); grid-template-rows: subgrid; grid-row: span 3/);
+  assert.match(two(".codey-usage-value"), /grid-area: 2 \/ 1; align-self: start; font-size: 24px/);
+  assert.match(two(".codey-usage-reset"), /grid-area: 3 \/ 1/);
+  // 容器内容宽度（卡片宽度减去左右内边距）达到 292px 后才恢复左右并排。
+  const containers = [...source.matchAll(/@container \((min|max)-width: (\d+)px\)/g)].map((match) => `${match[1]}-${match[2]}`);
+  assert.deepEqual(containers, ["min-292", "max-172"]);
+  const wide = source.slice(source.indexOf("@container (min-width: 292px)"), source.indexOf("@container (max-width: 172px)"));
+  assert.match(wide, /\[data-window-count="2"\] \.codey-usage-segment \{ grid-template-columns: minmax\(0, 1fr\) auto; grid-template-rows: none; grid-row: auto;/);
+  assert.match(wide, /\.codey-usage-value \{ grid-area: 1 \/ 2 \/ 3 \/ 3; align-self: center; font-size: 26px; \}/);
+  assert.match(wide, /\.codey-usage-reset \{ grid-area: 2 \/ 1; \}/);
+  assert.match(wide, /\.codey-usage-list:has\(\.codey-usage-plan-tag\) \{ grid-template-columns: minmax\(0, 1\.12fr\) minmax\(0, 1fr\); \}/);
+  // 卡片自身是容器，查询才有对象。
+  assert.match(rules.find((line) => line.startsWith("#${accountUsageId} {")) || "", /container-type: inline-size/);
+  // 旧的“只缩字号”窄屏规则已被取代。
+  assert.doesNotMatch(source, /@container \(max-width: 260px\)/);
+});
+
+test("every usage-card field is still rendered at the narrowest layout", async () => {
+  const usage = await renderedUsage({
+    ...resetCreditsBase(),
+    planType: "promax",
+    resetCredits: { availableCount: 2, nextExpiresAt: Math.floor(Date.now() / 1000) + 3600 * 5 },
+    additionalLimits: [{ limitName: "GPT-5.3-Codex-Spark-Experimental", primary: { usedPercent: 10, windowMinutes: 300, resetsAt: localAfterDays(1) }, blocked: true }],
+  });
+  const summary = summaryOf(usage);
+  // 套餐、窗口名、剩余百分比、重置时间四项齐全；信息不靠 title 或截断补足。
+  assert.match(summary, /class="codey-usage-plan-tag" data-pro-tier="500">Pro 500</);
+  assert.match(summary, /class="codey-usage-window-label">每周</);
+  assert.match(summary, /class="codey-usage-window-label">5 小时</);
+  assert.equal((summary.match(/class="codey-usage-value">\d+<span class="codey-usage-unit">%/g) || []).length, 2);
+  assert.equal((summary.match(/class="codey-usage-reset">[^<]+</g) || []).length, 2);
+  assert.doesNotMatch(summary, /title=|…/);
+  // 警示灯、红点与其他额度组、重置次数仍在。
+  assert.equal(usage.dataset.creditExpiring, "true");
+  assert.match(summary, /codey-usage-credit-dot/);
+  assert.match(usage.innerHTML, /GPT-5\.3-Codex-Spark-Experimental[\s\S]*已用尽/);
+  assert.match(usage.innerHTML, /剩余重置次数[\s\S]*2 次/);
+});

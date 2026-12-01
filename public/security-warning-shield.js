@@ -4,47 +4,54 @@
 
   const configEventName = "codey:config-changed";
   const injectionStatusId = "security-warning-shield";
-  const injectionStatusChangedEvent = "codey-injection-status-changed";
   const dismissedAttribute = "data-codey-security-warning-dismissed";
   const sessionActionPatterns = [
     /^hide from this session$/i,
     /^dismiss full access warning for this session$/i,
     /^在(?:此|本次?)会话中(?:关闭|隐藏)完(?:全|整)访问权限警告$/,
+    /^在此会话中关闭完整访问权限警告$/,
+    /^關閉此工作階段的完整存取權限警告$/,
     /^(?:在|于)?本次会话(?:中)?(?:隐藏|不再显示)$/,
   ];
   const persistentActionPatterns = [
     /^don['’]t show again$/i,
     /^(?:隐藏|不再显示)(?:本次会话)?$/,
+    /^不要再顯示$/,
   ];
   const actionPatterns = [
     ...sessionActionPatterns,
     ...persistentActionPatterns,
   ];
+  const ultraTitlePatterns = [
+    /(?:use|enable) ultra with full access/i,
+    /是否(?:使用|启用)\s*ultra\s*搭配完(?:整|全)访问权限/i,
+    /要搭配完整存取權限使用\s*ultra\s*嗎[?？]?/i,
+  ];
   const titlePatterns = [
     /full access is on/i,
     /完(?:全|整)访问权限.*(?:已开启|开启中|已打开)/,
-    /enable ultra with full access/i,
-    /是否启用\s*ultra\s*搭配完整访问权限/i,
-  ];
-  const ultraTitlePatterns = [
-    /enable ultra with full access/i,
-    /是否启用\s*ultra\s*搭配完整访问权限/i,
+    /完整存取權限已開啟/,
+    ...ultraTitlePatterns,
   ];
   const ultraActionPatterns = [
     /^use full access$/i,
     /^enable full access$/i,
-    /^使用完整访问权限$/,
+    /^使用完(?:整|全)访问权限$/,
+    /^使用完整存取權限$/,
   ];
   const riskPatterns = [
     /without your permission/i,
     /without your approval/i,
+    /without asking/i,
     /risk of data loss/i,
     /prompt injection/i,
+    /with ultra and full access (?:on|enabled)/i,
     /未经(?:你|您)(?:的)?(?:许可|批准)/,
-    /数据丢失/,
+    /(?:无需|未经|未經)你的?(?:批准|核准)|無須你的核准/,
+    /数据丢失|資料遺失/,
     /提示词?注入/,
-    /with ultra and full access enabled/i,
-    /开启\s*ultra\s*和完整访问权限后/i,
+    /开启\s*ultra\s*(?:和|与)完(?:整|全)访问权限后/i,
+    /(?:啟用|開啟)\s*ultra\s*和完整存取權限(?:時|後)/i,
   ];
   const conversationTurnSelector = "[data-turn-key]";
   const warningSurfaceSelector = [
@@ -53,6 +60,7 @@
     "[role='alertdialog']",
     "[aria-modal='true']",
     "textarea",
+    ".ProseMirror",
     "[contenteditable='true']",
     "[contenteditable='plaintext-only']",
     "[role='textbox']",
@@ -67,24 +75,11 @@
   let unsubscribeMutations = null;
 
   const publishInjectionStatus = () => {
-    const entry = window.__codeyInjectionStatus?.[injectionStatusId];
-    if (!entry || entry.status === "pending") return;
     const status = enabled ? "effective" : "inactive";
     const detail = enabled
       ? "安全提示屏蔽已启用"
       : "控制器已就绪，当前屏蔽策略关闭";
-    if (entry.status === status && entry.detail === detail && !entry.error) return;
-    entry.status = status;
-    entry.detail = detail;
-    entry.error = null;
-    if (
-      typeof window.dispatchEvent === "function"
-      && typeof window.CustomEvent === "function"
-    ) {
-      window.dispatchEvent(new window.CustomEvent(injectionStatusChangedEvent, {
-        detail: { id: injectionStatusId, status },
-      }));
-    }
+    window.__codeySharedRuntime?.publishInjectionStatus?.(injectionStatusId, status, detail);
   };
 
   // innerText forces a layout flush. Read visible text and accessible labels
@@ -159,30 +154,11 @@
     return null;
   };
 
-  const createFrame = (element) => ({
-    element,
-    nextChildIndex: 0,
-    visited: false,
-    visitedChildren: new WeakSet(),
-  });
-  // `children` is live: removing an already scanned sibling between batches
-  // shifts the unscanned ones down. Step back over unscanned children so the
-  // resumed walk never skips one.
-  const nextChildIndexOf = (frame) => {
-    const children = frame.element.children;
-    let index = Math.min(frame.nextChildIndex, children.length);
-    while (index > 0 && !frame.visitedChildren.has(children[index - 1])) index -= 1;
-    return index;
-  };
-  const createContinuation = (root, continuation = null) => {
-    const segments = continuation?.segments
-      ? [...continuation.segments]
-      : [];
-    segments.push([createFrame(root)]);
-    return { segments };
-  };
+  const createContinuation = (root, continuation = null) => (
+    window.__codeySharedRuntime.createElementContinuation(root, continuation)
+  );
   const hasContinuation = (continuation) => (
-    continuation?.segments?.some?.((segment) => segment.length > 0) === true
+    window.__codeySharedRuntime.hasElementContinuation(continuation)
   );
 
   const controlsWithin = (
@@ -190,49 +166,20 @@
     { continuation = null, remaining = null } = {},
   ) => {
     const controls = [];
-    const state = continuation || createContinuation(
-      root instanceof Element ? root : document.documentElement,
-    );
-    let visited = 0;
-    while (remaining ? remaining.value > 0 : true) {
-      const segment = state.segments[0];
-      if (!segment?.length) {
-        state.segments.shift();
-        if (!state.segments.length) break;
-        continue;
-      }
-      const frame = segment[segment.length - 1];
-      const element = frame.element;
-      if (!(element instanceof Element)) {
-        segment.pop();
-        continue;
-      }
-      if (!frame.visited) {
-        frame.visited = true;
-        if (remaining) remaining.value -= 1;
-        scannedElements += 1;
-        visited += 1;
+    const traversal = window.__codeySharedRuntime.walkElementsBudgeted(
+      root,
+      (element) => {
         if (element.matches?.("button, [role=button]")) controls.push(element);
-      }
-      if (remaining?.value <= 0) break;
-      const childIndex = nextChildIndexOf(frame);
-      if (childIndex < element.children.length) {
-        const child = element.children[childIndex];
-        frame.nextChildIndex = childIndex + 1;
-        frame.visitedChildren.add(child);
-        childExpansions += 1;
-        segment.push(createFrame(child));
-      } else {
-        segment.pop();
-      }
-    }
+      },
+      { continuation, remaining },
+    );
+    scannedElements += traversal.visited;
+    childExpansions += traversal.childExpansions;
     scanCount += 1;
     return {
-      continuation: {
-        segments: state.segments.filter((segment) => segment.length > 0),
-      },
+      continuation: traversal.continuation,
       controls,
-      visited,
+      visited: traversal.visited,
     };
   };
 
