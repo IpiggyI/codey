@@ -49,7 +49,6 @@ const OPTIMIZATION_FEATURE_ICONS: Record<
   typeof Activity
 > = {
   code: Code,
-  database: IconDatabase,
   fastctx: Zap,
   notifications: PlugZap,
   subagent: Cpu,
@@ -67,19 +66,16 @@ type OperationsRuntimeStatus = Pick<
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 type OperationsPanelProps = {
+  active?: boolean;
   fastContextToolsStatus: FastContextToolsStatus;
   status: OperationsRuntimeStatus;
   busy: string | null;
   isBusy: boolean;
   pluginMarketplaceStatus: PluginMarketplaceStatus | null;
   onRepairPluginMarketplace: () => void;
-  computerUseNotice: string;
-  onPrepareComputerUse: () => void;
   onRestart: () => void;
   showRestartAction?: boolean;
   restartStatusUnknown?: boolean;
@@ -92,8 +88,6 @@ function OperationsPanelComponent({
   isBusy,
   pluginMarketplaceStatus,
   onRepairPluginMarketplace,
-  computerUseNotice,
-  onPrepareComputerUse,
   onRestart,
   showRestartAction = true,
   restartStatusUnknown = false,
@@ -146,12 +140,10 @@ function OperationsPanelComponent({
       fastContextToolsStatus.serverId,
       fastContextToolsStatus.userConfigured,
       status.activeNotificationChannelCount,
-      status.crashpadDiskProtectionActive,
       status.fastContextToolsActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,
-      status.traceLogWriteProtectionActive,
       injectionScripts,
     ],
   );
@@ -447,13 +439,15 @@ function OperationsPanelComponent({
                 aria-label={`${item.title}（${item.label}），点击${isExpanded ? "收起" : "展开"}`}
               >
                 <span className="status-strip-head">
-                  <StatusIcon size={15} className="status-strip-icon" aria-hidden="true" />
-                  <strong>{item.title}</strong>
+                  <span className="status-strip-icon" aria-hidden="true">
+                    <StatusIcon size={16} />
+                  </span>
                   <span className="status-strip-state">
                     <span className="status-strip-dot" aria-hidden="true" />
                     {item.label}
                   </span>
                 </span>
+                <strong className="status-strip-title">{item.title}</strong>
                 <span className="status-strip-description">{item.description}</span>
                 <span className="status-strip-toggle">
                   {isExpanded ? "收起诊断" : "查看诊断"}
@@ -637,44 +631,6 @@ function OperationsPanelComponent({
                     </section>
                   )}
 
-                  {expandedStatusCard.title === "插件市场" && (
-                    <section
-                      className="injection-status-section"
-                      aria-labelledby="computer-use-title"
-                    >
-                      <div className="injection-status-header">
-                        <h4 id="computer-use-title">桌面操作插件</h4>
-                        <Badge
-                          variant={pluginMarketplaceStatus?.computerUse?.ready ? "success" : "info"}
-                        >
-                          {!pluginMarketplaceStatus?.computerUse
-                            ? "待检查"
-                            : !pluginMarketplaceStatus.computerUse.supported
-                              ? "当前平台不支持"
-                              : pluginMarketplaceStatus.computerUse.ready
-                                ? "已准备"
-                                : "未准备"}
-                        </Badge>
-                      </div>
-                      <p className="injection-script-detail">
-                        {computerUseNotice || "准备后请重启 Codex，再到插件页安装或更新。启用和停用由 Codex 管理。"}
-                      </p>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={isBusy || !pluginMarketplaceStatus?.computerUse?.supported}
-                        onPress={onPrepareComputerUse}
-                      >
-                        {busy === "prepare-computer-use" && (
-                          <LoaderCircle className="animate-spin" aria-hidden="true" />
-                        )}
-                        {pluginMarketplaceStatus?.computerUse?.ready
-                          ? "更新桌面操作插件"
-                          : "准备桌面操作插件"}
-                      </Button>
-                    </section>
-                  )}
-
                   {expandedStatusCard.action && (
                     <div className="expanded-card-footer">
                       <Button
@@ -708,4 +664,12 @@ function OperationsPanelComponent({
   );
 }
 
-export const OperationsPanel = memo(OperationsPanelComponent);
+// 页签隐藏期间跳过重渲染；可见时任一 prop 变化都重新渲染。
+export const OperationsPanel = memo(OperationsPanelComponent, (prev, next) => {
+  if (prev.active === false && next.active === false) return true;
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof OperationsPanelProps>;
+  for (const key of keys) {
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+});

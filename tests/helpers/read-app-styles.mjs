@@ -5,7 +5,6 @@ const APP_STYLE_FILES = [
   "src/styles.operations.css",
   "src/styles.models.css",
   "src/styles.features.css",
-  "src/styles.diagnostics.css",
   "src/styles.responsive.css",
 ];
 

@@ -7,7 +7,6 @@ import { configApplyPending, reconcileConfigApply } from "./configApply";
 import {
   createStatusPollScheduler,
   createStatusPollTask,
-  DIAGNOSTIC_PROBE_DELAYS_MS,
   INJECTION_PROBE_DELAYS_MS,
   INJECTION_PROBE_MAX_DURATION_MS,
   STATUS_POLL_MAX_DURATION_MS,
@@ -46,15 +45,22 @@ export function useRuntimeStatus({
   const runtimeStatusFlightRef = useRef<RuntimeStatusFlight | null>(null);
   const statusPollSchedulerRef = useRef<StatusPollScheduler | null>(null);
   const settingsOpenRefreshRequestedRef = useRef(false);
+  const pendingOpenRefreshRef = useRef(false);
   const mountedRef = useRef(true);
   const requestGenerationRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const onStatusResponseRef = useRef(onStatusResponse);
   onStatusResponseRef.current = onStatusResponse;
 
   const requestRuntimeStatus = useCallback(
     (shouldRefreshInjectionStatus: boolean): Promise<RuntimeStatus> => {
+      // 面板不可见时不发请求，直接返回当前快照。
+      if (!mountedRef.current || !activeRef.current) {
+        return Promise.resolve(statusRef.current);
+      }
       const requestCanCommit = (requestGeneration: number) =>
         mountedRef.current &&
         activeRef.current &&
@@ -145,6 +151,7 @@ export function useRuntimeStatus({
   }, []);
 
   const retryConfigApply = useCallback(async () => {
+    setConfigApplyError(null);
     try {
       await refreshStatus();
       setConfigApplyError(null);
@@ -187,15 +194,22 @@ export function useRuntimeStatus({
   }, [statusPollScheduler]);
 
   useEffect(() => {
-    if (active) return;
-    // Ignore requests started for a panel that is no longer visible and make
-    // the next activation start a fresh single-flight request.
-    requestGenerationRef.current += 1;
-    runtimeStatusFlightRef.current = null;
-    statusPollScheduler.clear();
-  }, [active, statusPollScheduler]);
+    if (!active) {
+      // Ignore requests started for a panel that is no longer visible and make
+      // the next activation start a fresh single-flight request.
+      requestGenerationRef.current += 1;
+      runtimeStatusFlightRef.current = null;
+      statusPollScheduler.clear();
+      return;
+    }
+    if (pendingOpenRefreshRef.current) {
+      pendingOpenRefreshRef.current = false;
+      void refreshInjectionStatus().catch(reportStatusRefreshFailure);
+    }
+  }, [active, refreshInjectionStatus, statusPollScheduler]);
 
   const refreshStatusForLoad = useCallback(() => {
+    if (!activeRef.current) return Promise.resolve(statusRef.current);
     const shouldRefreshInjectionStatus =
       !embedded || !settingsOpenRefreshRequestedRef.current;
     return shouldRefreshInjectionStatus
@@ -223,6 +237,12 @@ export function useRuntimeStatus({
   useEffect(() => {
     const handleSettingsOpened = () => {
       settingsOpenRefreshRequestedRef.current = true;
+      // 打开事件可能先于 active 变为 true 到达，等激活后再刷新。
+      if (!activeRef.current) {
+        pendingOpenRefreshRef.current = true;
+        return;
+      }
+      pendingOpenRefreshRef.current = false;
       void refreshInjectionStatus().catch(reportStatusRefreshFailure);
     };
     window.addEventListener(SETTINGS_OPENED_EVENT, handleSettingsOpened);
@@ -255,35 +275,6 @@ export function useRuntimeStatus({
     statusPollScheduler.add(task);
     return () => statusPollScheduler.remove(task);
   }, [active, builtinInjectionProbePending, statusPollScheduler]);
-
-  useEffect(() => {
-    if (
-      !active ||
-      (!status.traceLogStats?.pending &&
-        !status.crashpadPendingStats?.pending)
-    )
-      return;
-    const task = createStatusPollTask(
-      {
-        kind: "diagnostics",
-        delays: DIAGNOSTIC_PROBE_DELAYS_MS,
-        pending: (next) =>
-          Boolean(
-            next.traceLogStats?.pending ||
-              next.crashpadPendingStats?.pending,
-          ),
-        refreshesInjectionStatus: false,
-      },
-      STATUS_POLL_MAX_DURATION_MS,
-    );
-    statusPollScheduler.add(task);
-    return () => statusPollScheduler.remove(task);
-  }, [
-    active,
-    status.crashpadPendingStats?.pending,
-    status.traceLogStats?.pending,
-    statusPollScheduler,
-  ]);
 
   useEffect(() => {
     if (!active || !status.restartInProgress || restartStatusError) return;

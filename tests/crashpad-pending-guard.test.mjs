@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-test("Crashpad pending protection is bounded, allowlisted, and surfaced with Trace diagnostics", async () => {
+test("Crashpad pending protection is bounded and allowlisted", async () => {
   const [
     guard,
     config,
@@ -10,9 +10,6 @@ test("Crashpad pending protection is bounded, allowlisted, and surfaced with Tra
     commands,
     diagnosticCommands,
     runtime,
-    app,
-    diagnostics,
-    api,
   ] = await Promise.all([
     readFile(
       new URL("../backend/src/crashpad_pending_guard.rs", import.meta.url),
@@ -29,9 +26,6 @@ test("Crashpad pending protection is bounded, allowlisted, and surfaced with Tra
       new URL("../backend/src/commands/runtime.rs", import.meta.url),
       "utf8",
     ),
-    readFile(new URL("../src/App.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../src/TraceLogModule.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../src/api.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(
@@ -69,18 +63,6 @@ test("Crashpad pending protection is bounded, allowlisted, and surfaced with Tra
   );
   assert.match(diagnosticCommands, /"status": if errors\.is_empty\(\) \{ "ok" \} else \{ "partial" \}/);
   assert.match(runtime, /"crashpadPendingStats"/);
-
-  assert.match(app, /invoke<\{[\s\S]*?\}>\("clear_diagnostic_storage"\)/);
-  assert.match(app, /refresh_diagnostic_storage_stats/);
-  assert.match(diagnostics, /诊断存储保护/);
-  assert.match(
-    diagnostics,
-    /Boolean\(traceSnapshot\) &&[\s\S]*?!crashpadSupported \|\| Boolean\(crashpadSnapshot\)/,
-  );
-  assert.match(diagnostics, /Crashpad 报告/);
-  assert.match(diagnostics, /Crashpad 占用/);
-  assert.match(api, /"refresh_diagnostic_storage_stats"/);
-  assert.match(api, /"clear_diagnostic_storage"/);
 });
 
 test("maintenance metrics cross the backend boundary as structured fields", async () => {

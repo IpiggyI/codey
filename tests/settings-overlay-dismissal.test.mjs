@@ -24,7 +24,9 @@ test("settings modal keeps dismissal and stacking inside the overlay", async () 
     appSource,
     /function askDiscardChanges\(\) \{\s*if \(isBusy \|\| !dirty\) return;\s*setConfirmation\(\{[\s\S]*?title: "放弃未保存的更改？"[\s\S]*?confirmLabel: "放弃更改",\s*run: \(\) => discardSettings\(false\),/,
   );
-  assert.match(appSource, /\{dirty && \(\s*<Button\s+aria-label="放弃更改"[\s\S]*?disabled=\{isBusy\}\s+onPress=\{handleDiscardChanges\}/);
+  // 浮动保存条的「放弃」仍经过确认对话框。
+  assert.match(appSource, /const handleDiscardChanges = useStableEvent\(askDiscardChanges\);/);
+  assert.match(appSource, /const saveBar = \(dirty \|\| saving\) && \(\s*<div className="settings-save-bar"[\s\S]*?<Button disabled=\{isBusy\} onPress=\{handleDiscardChanges\}[\s\S]*?放弃/);
   assert.match(appSource, /confirmLabel: "放弃更改并关闭",\s*run: \(\) => discardSettings\(\),/, "关闭时的放弃仍会关闭控制台");
   assert.doesNotMatch(appSource, /问题反馈群|feedback-qr|FEEDBACK_GROUP_QR/);
   assert.doesNotMatch(stylesSource, /feedback-qr|config-header-feedback/);
@@ -86,8 +88,6 @@ test("settings allow draft edits during saving and preserve operation and portal
   for (const setting of [
     "slimCodexPet",
     "scopeGuard",
-    "disableTraceLogWrites",
-    "protectCrashpadPending",
     "hideFullAccessWarning",
     "quotaUnlockEnabled",
   ]) {

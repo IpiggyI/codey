@@ -42,6 +42,8 @@ type SettingsLayoutProps = {
   hidden?: boolean;
   sections: Record<SettingsPageId, SettingsSection>;
   sidebarFooter?: ReactNode;
+  /** 浮在内容区底部的操作条，例如未保存更改提示。 */
+  contentFooter?: ReactNode;
 };
 
 function SettingsPageContent({ children, labelledBy }: {
@@ -64,7 +66,7 @@ function SettingsPageContent({ children, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, hidden = false }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, hidden = false }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
@@ -121,7 +123,9 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
                     aria-controls={`${id}-page-${page.id}`}
                     onClick={() => selectPage(page.id)}
                   >
-                    <Icon size={18} stroke={1.85} aria-hidden="true" />
+                    <span className="settings-nav-icon" aria-hidden="true">
+                      <Icon size={15} stroke={2} />
+                    </span>
                     <span>{page.title}</span>
                   </button>
                 );
@@ -153,6 +157,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
             </section>
           );
         })}
+        {contentFooter}
       </div>
     </div>
   );

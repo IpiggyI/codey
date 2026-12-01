@@ -36,7 +36,6 @@ test("settings panels keep stable handlers and skip unrelated parent renders", a
   assert.doesNotMatch(app, /CodexAppPathDialog/);
   assert.doesNotMatch(app, /useAppUpdates|checkForUpdates|downloadUpdate/);
   assert.match(app, /onRepairPluginMarketplace=\{handleRepairPluginMarketplace\}/);
-  assert.match(app, /onRefresh=\{handleRefreshTraceLogStats\}/);
   assert.match(app, /onToggleDraftModel=\{toggleDraftModel\}/);
   assert.doesNotMatch(app, /onSaveRoute|handleSaveRoute/);
   assert.doesNotMatch(app, /onActivateRoute|handleActivateRoute/);
@@ -115,8 +114,6 @@ test("runtime polling preserves referentially stable status slices", async () =>
     appVersion: "1.0.0",
     maintenance: { sessionStatus: "ready", sessionFilesFixed: 2 },
     injectionScripts: [{ id: "bridge", status: "effective" }],
-    traceLogStats: { pending: false, rows: 3 },
-    crashpadPendingStats: { pending: false, reports: 1 },
   };
 
   const equalSnapshot = structuredClone(current);
@@ -129,8 +126,6 @@ test("runtime polling preserves referentially stable status slices", async () =>
   assert.notEqual(changedRoot, current);
   assert.equal(changedRoot.maintenance, current.maintenance);
   assert.equal(changedRoot.injectionScripts, current.injectionScripts);
-  assert.equal(changedRoot.traceLogStats, current.traceLogStats);
-  assert.equal(changedRoot.crashpadPendingStats, current.crashpadPendingStats);
 
   const changedMaintenance = reconcileRuntimeStatus(current, {
     ...structuredClone(current),

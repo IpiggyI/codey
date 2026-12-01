@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type SetStateAction,
+} from "react";
 import {
   IconBrandGithub,
-  IconArrowBackUp as Undo,
-  IconCheck,
   IconDeviceFloppy as Save,
   IconGitBranch as GitBranch,
   IconLoader2 as LoaderCircle,
@@ -11,7 +17,6 @@ import {
   IconX,
 } from "@tabler/icons-react";
 import { invoke } from "./api";
-import { TraceLogModule } from "./TraceLogModule";
 import { ModelPickerDialog } from "./AppDialogs";
 import { SystemSettingsDialog } from "./SystemSettingsDialog";
 import { FeaturePolicyCard, SubagentPolicyCard } from "./FeaturePolicyCard";
@@ -24,7 +29,6 @@ import {
 } from "./notifications";
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
-import { formatBytes } from "./formatters";
 import {
   confirmThroughDialog,
   createChannelController,
@@ -38,10 +42,8 @@ import { CodeyBrandMark, SettingsModalShell } from "./SettingsModalShell";
 import { SettingsLayout } from "./SettingsLayout";
 import { CodexExtensionsPage, type ExtensionTransport } from "./features/codex-extensions";
 import { useModelSelection } from "./useModelSelection";
-import type { CrashpadPendingStats, TraceLogStats } from "./traceLogTypes";
 import { useRuntimeStatus } from "./useRuntimeStatus";
 import {
-  configApplyBannerVisible,
   configApplyCompletionNotice,
   configApplyNotice,
 } from "./configApply";
@@ -51,6 +53,7 @@ import {
   type ConfigCommandResult,
 } from "./configCommandResult";
 import {
+  ConfigApplyErrorToast,
   NoticeLoadingText,
   NoticeToast,
   useAppNoticeController,
@@ -69,18 +72,16 @@ import type {
   Config,
   Confirmation,
   ModelContextConfig,
-  CrashpadCleanup,
+  Notice,
   FastContextToolsStatus,
   ModelState,
   OfficialAccountsResult,
   PluginMarketplaceStatus,
   RouterSessionDiagnosis,
   RuntimeStatus,
-  TraceLogCleanup,
 } from "./App.types";
 import { Button } from "./components/ui";
 
-const Check = IconCheck;
 const X = IconX;
 const RESTART_INTERRUPTS_TASKS =
   "当前 Codex 客户端将被关闭并由 Codey 自动重新拉起，正在执行的本地任务会被中断。";
@@ -192,6 +193,9 @@ export function App({
   const draftConfigRef = useRef<Config | null>(config);
   draftConfigRef.current = config;
   const loadGenerationRef = useRef(0);
+  const overlayActive = !embedded || modalVisible;
+  const activeRef = useRef(overlayActive);
+  activeRef.current = overlayActive;
   // 渠道控制器在运行状态 hook 之后创建，经稳定事件转交。
   const handleStatusResponse = useStableEvent(
     (next: RuntimeStatus) => channelController.noteStatusNotice(next.channelNotice ?? null),
@@ -199,13 +203,12 @@ export function App({
   const { status, setStatus, refreshStatus, refreshStatusForLoad,
     restartStatusError, setRestartStatusError, acceptConfigApply, configApplyError, retryConfigApply } =
     useRuntimeStatus({
-      active: !embedded || modalVisible,
+      active: overlayActive,
       embedded,
       onStatusResponse: handleStatusResponse,
     });
   const [pluginMarketplaceStatus, setPluginMarketplaceStatus] =
     useState<PluginMarketplaceStatus | null>(null);
-  const [computerUseNotice, setComputerUseNotice] = useState("");
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(
     null,
   );
@@ -235,6 +238,36 @@ export function App({
   const confirmationController = useConfirmationController();
   const setNotice = noticeController.setNotice;
   const setConfirmation = confirmationController.setConfirmation;
+  const latestConfigApplyRef = useRef(status.configApply);
+  latestConfigApplyRef.current = status.configApply;
+  // 配置应用失败统一由 ConfigApplyErrorToast 展示，这里只补充附加说明。
+  const notifyConfigApply = useCallback((next: ConfigApplyStatus, extraText = "") => {
+    if (next.state === "failed") {
+      const note = extraText.replace(/^；/, "").trim();
+      if (note) setNotice({ tone: "info", text: note });
+      return;
+    }
+    const notice = configApplyNotice(next);
+    setNotice(extraText ? { ...notice, text: `${notice.text}${extraText}` } : notice);
+  }, [setNotice]);
+  // 模型设置的提示由 useModelSelection 生成，与浮动失败提示相同的失败文案不再重复显示。
+  const handleModelSelectionNotice = useCallback((nextNotice: SetStateAction<Notice>) => {
+    const resolved = typeof nextNotice === "function"
+      ? nextNotice(noticeController.getSnapshot())
+      : nextNotice;
+    const currentApply = latestConfigApplyRef.current;
+    if (
+      resolved.tone === "error" &&
+      currentApply?.state === "failed" &&
+      resolved.text === configApplyNotice(currentApply).text
+    ) {
+      return;
+    }
+    setNotice(resolved);
+  }, [noticeController, setNotice]);
+  const handleRetryConfigApply = useCallback(() => {
+    void retryConfigApply();
+  }, [retryConfigApply]);
   useEffect(() => {
     if (restartStatusError) setNotice({ tone: "error", text: restartStatusError });
   }, [restartStatusError, setNotice]);
@@ -290,8 +323,6 @@ export function App({
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
-      traceLogWriteProtectionActive: status.traceLogWriteProtectionActive,
-      crashpadDiskProtectionActive: status.crashpadDiskProtectionActive,
     }),
     [
       status.running,
@@ -304,8 +335,6 @@ export function App({
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
-      status.traceLogWriteProtectionActive,
-      status.crashpadDiskProtectionActive,
     ],
   );
   const handleConfigResult = useStableEvent(
@@ -346,7 +375,7 @@ export function App({
     officialAccountAvailable: status.officialAccountAvailable === true,
     runOperation,
     applyConfigResult: handleConfigResult,
-    setNotice,
+    setNotice: handleModelSelectionNotice,
   });
 
   const adoptChannelConfig = useStableEvent(
@@ -416,6 +445,19 @@ export function App({
         result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
       );
       if (result.modelState) setModelState(result.modelState);
+      if (!activeRef.current) {
+        // 控制台未显示时不探测运行状态，也不提示运行状态相关的结论；其余数据照常读取。
+        await Promise.all([
+          refreshPluginMarketplaceStatus(),
+          refreshRouterSessionDiagnosis(),
+          refreshChannels(),
+        ]);
+        if (!current()) return;
+        if (result.startupError) {
+          setNotice({ tone: "error", text: `自动启动失败：${result.startupError}` });
+        }
+        return;
+      }
       const [next, , diagnosis] = await Promise.all([
         refreshStatusForLoad(),
         refreshPluginMarketplaceStatus(),
@@ -618,7 +660,11 @@ export function App({
         },
       });
       if (result) {
-        setNotice(result.configApply ? configApplyNotice(result.configApply) : { tone: "success", text: successText });
+        if (result.configApply) {
+          notifyConfigApply(result.configApply);
+        } else {
+          setNotice({ tone: "success", text: successText });
+        }
       }
       return true;
     } catch (error) {
@@ -827,7 +873,7 @@ export function App({
       if (!applyRouteResult(modelResult)) return;
       saved = true;
       if (modelResult.configApply) {
-        setNotice(configApplyNotice(modelResult.configApply));
+        notifyConfigApply(modelResult.configApply);
         return;
       }
       setNotice({
@@ -871,7 +917,7 @@ export function App({
       // 已选渠道时该命令写入渠道默认模型，渠道列表随之刷新。
       void refreshChannels();
       if (result.configApply) {
-        setNotice(configApplyNotice(result.configApply));
+        notifyConfigApply(result.configApply);
         return;
       }
       const channelId = result.config.selectedChannelId;
@@ -892,7 +938,7 @@ export function App({
         const result = await persist(submitted);
         if (!result) return;
         if (result.configApply) {
-          setNotice(configApplyNotice(result.configApply));
+          notifyConfigApply(result.configApply);
           return;
         }
         const subagentHotReloaded = Boolean(result.subagentConfigHotReloaded);
@@ -952,17 +998,6 @@ export function App({
       description: "关闭后将恢复上次保存的设置。",
       confirmLabel: "放弃更改并关闭",
       run: () => discardSettings(),
-    });
-  }
-
-  function askClearTraceLogs() {
-    setConfirmation({
-      action: "clear",
-      title: "清理 Codex 诊断存储？",
-      description:
-        "将清空并压缩 logs_*.sqlite，同时删除已稳定写入的 Crashpad 待处理报告。最近写入、未知文件和其他 Crashpad 目录会保留；聊天历史、账号、配置及插件不受影响。清理后的诊断记录无法恢复。",
-      confirmLabel: "确认清理",
-      run: () => void clearTraceLogs(),
     });
   }
 
@@ -1122,108 +1157,18 @@ export function App({
     });
   }
 
-  async function prepareComputerUse() {
-    setComputerUseNotice("");
-    await runOperation("prepare-computer-use", async () => {
-      const result = await withTimeout(
-        invoke<PluginMarketplaceStatus>("prepare_computer_use"),
-        30_000,
-        "桌面操作插件准备超时，请稍后重试",
-      );
-      setPluginMarketplaceStatus(result);
-      if (!result.computerUse?.ready) {
-        throw new Error("桌面操作插件资源未就绪，请重试");
-      }
-      const text = "桌面操作插件已准备。请重启 Codex，再到插件页安装或更新；启用和停用也在插件页操作。";
-      setComputerUseNotice(text);
-      setNotice({ tone: "success", text });
-    });
-  }
-
-  async function clearTraceLogs() {
-    await runOperation("clear-trace-logs", async () => {
-      const result = await invoke<{
-        status: "ok" | "partial";
-        traceCleanup?: TraceLogCleanup;
-        crashpadCleanup: CrashpadCleanup;
-        traceProtectionEnabled: boolean;
-        traceLogWriteProtectionActive: boolean;
-        crashpadProtectionEnabled: boolean;
-        errors: string[];
-        traceLogStats: TraceLogStats;
-        crashpadPendingStats: CrashpadPendingStats;
-      }>("clear_diagnostic_storage");
-      setStatus((current) => ({
-        ...current,
-        traceLogStats: result.traceLogStats,
-        crashpadPendingStats: result.crashpadPendingStats,
-        traceLogWriteProtectionActive:
-          result.traceLogWriteProtectionActive,
-      }));
-      const traceCleanup = result.traceCleanup;
-      const crashpadCleanup = result.crashpadCleanup;
-      if (
-        (traceCleanup?.databasesFound ?? 0) === 0 &&
-        crashpadCleanup.reportsFound === 0
-      ) {
-        setNotice({
-          tone: "info",
-          text: "未发现可清理的 Trace 日志或 Crashpad 待处理报告",
-        });
-        return;
-      }
-      const traceDetail = traceCleanup
-        ? `${traceCleanup.databasesCleaned} 个日志库、${traceCleanup.rowsDeleted} 条记录`
-        : "Trace 日志清理未完成";
-      const crashpadDetail =
-        `${crashpadCleanup.reportsDeleted} 份 Crashpad 报告、` +
-        `${crashpadCleanup.filesDeleted} 个文件`;
-      const reclaimed =
-        (traceCleanup?.bytesReclaimed ?? 0) + crashpadCleanup.bytesReclaimed;
-      const protectionDetail =
-        result.traceProtectionEnabled && result.crashpadProtectionEnabled
-          ? "双重保护保持开启"
-          : "当前仅启用了部分保护";
-      setNotice({
-        tone: result.errors.length ? "error" : "success",
-        text: `已处理 ${traceDetail}；${crashpadDetail}，释放 ${formatBytes(reclaimed)}；${protectionDetail}${result.errors.length ? `，另有 ${result.errors.length} 项未完成` : ""}`,
-      });
-    });
-  }
-
-  async function updateTraceLogStatsSnapshot() {
-    const result = await invoke<{
-      status: "ok" | "pending";
-      traceLogStats: TraceLogStats;
-      crashpadPendingStats: CrashpadPendingStats;
-    }>("refresh_diagnostic_storage_stats");
-    setStatus((current) => ({
-      ...current,
-      traceLogStats: result.traceLogStats,
-      crashpadPendingStats: result.crashpadPendingStats,
-    }));
-    return result;
-  }
-
-  async function refreshTraceLogStats() {
-    await runOperation("refresh-trace-stats", async () => {
-      const result = await updateTraceLogStatsSnapshot();
-      if (result.status === "pending") {
-        setNotice({ tone: "info", text: "诊断存储正在统计，请稍候" });
-        return;
-      }
-      setNotice({ tone: "success", text: "诊断存储统计已更新" });
-    });
-  }
-
   const handleCloseSettings = useStableEvent(closeSettings);
   const handleDiscardChanges = useStableEvent(askDiscardChanges);
   const handleSaveCurrent = useStableEvent(() => void saveCurrent());
+  // 只响应设置页内的快捷键；弹窗挂在设置页之外，各自管理保存动作。
+  const handleSaveShortcut = useStableEvent((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+    if (!dirty || !(event.target as Element).closest?.(".settings-layout")) return;
+    event.preventDefault();
+    if (!isBusy) void saveCurrent();
+  });
   const handleRepairPluginMarketplace = useStableEvent(
     () => void repairPluginMarketplace(),
-  );
-  const handlePrepareComputerUse = useStableEvent(
-    () => void prepareComputerUse(),
   );
   const handleRestartCodex = useStableEvent(() => askRestartCodex());
   const handleConfigChange = useStableEvent(editConfig);
@@ -1273,10 +1218,6 @@ export function App({
   const handleOfficialAccountsChanged = useStableEvent(() => void refreshChannels());
   const handleRefreshChannels = useStableEvent(
     () => void runOperation("reload-config", load),
-  );
-  const handleClearTraceLogs = useStableEvent(askClearTraceLogs);
-  const handleRefreshTraceLogStats = useStableEvent(
-    () => void refreshTraceLogStats(),
   );
   const handleModelPickerOpenChange = useStableEvent((open: boolean) => {
     if (!isBusy || open) setModelPickerVisible(open);
@@ -1336,7 +1277,30 @@ export function App({
     && !status.restartInProgress && busy !== "restart" && status.restartRequired === true;
 
   const saving = busy === "save";
-  const saveButtonText = saving ? "保存中" : dirty ? "保存更改" : "已保存";
+  const isMacClient = status.clientPlatform === "macos";
+  const saveBar = (dirty || saving) && (
+    <div className="settings-save-bar" role="region" aria-label="未保存的更改">
+      <span className="settings-save-bar-text" role="status">
+        <span aria-hidden="true" />
+        有未保存的更改
+      </span>
+      <Button disabled={isBusy} onPress={handleDiscardChanges} size="sm" variant="ghost">
+        放弃
+      </Button>
+      <Button
+        aria-keyshortcuts={isMacClient ? "Meta+S" : "Control+S"}
+        aria-label={saving ? "正在保存设置" : "保存更改"}
+        disabled={isBusy}
+        loading={saving}
+        onPress={handleSaveCurrent}
+        size="sm"
+      >
+        {!saving && <Save size={14} aria-hidden="true" />}
+        <span>{saving ? "保存中" : "保存更改"}</span>
+        {!saving && <kbd className="settings-save-bar-kbd" aria-hidden="true">{isMacClient ? "⌘S" : "Ctrl+S"}</kbd>}
+      </Button>
+    </div>
+  );
   const brand = (
     <div className="sidebar-brand">
       <CodeyBrandMark />
@@ -1381,42 +1345,6 @@ export function App({
           </Button>
         </div>
       )}
-      <div className="sidebar-save">
-        {dirty && (
-          <span className="sidebar-dirty-hint" role="status">
-            <span aria-hidden="true" />
-            有未保存的更改
-          </span>
-        )}
-        <Button
-          aria-label={saving ? "正在保存设置" : saveButtonText}
-          className="sidebar-save-button"
-          disabled={!dirty || isBusy}
-          loading={saving}
-          onPress={handleSaveCurrent}
-          variant={dirty ? "default" : "secondary"}
-        >
-          {!saving && (dirty ? (
-            <Save size={14} aria-hidden="true" />
-          ) : (
-            <Check size={14} aria-hidden="true" />
-          ))}
-          <span>{saveButtonText}</span>
-        </Button>
-        {dirty && (
-          <Button
-            aria-label="放弃更改"
-            className="sidebar-discard-button"
-            disabled={isBusy}
-            onPress={handleDiscardChanges}
-            size="sm"
-            variant="ghost"
-          >
-            <Undo size={14} aria-hidden="true" />
-            <span>放弃更改</span>
-          </Button>
-        )}
-      </div>
       <div className="sidebar-footer-bar">
         <div className="sidebar-footer-left">
           <span className="sidebar-footer-version font-mono">
@@ -1454,6 +1382,7 @@ export function App({
   const appContent = (
     <main
       className={`app-shell${embedded ? " embedded" : ""}`}
+      onKeyDown={handleSaveShortcut}
       ref={setPortalContainer}
     >
       <a
@@ -1472,41 +1401,6 @@ export function App({
         跳至设置内容
       </a>
 
-      {!embedded && (
-        <div className="macos-titlebar">
-          <div className="macos-traffic-lights">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-3! min-w-3! rounded-full! border! border-black/15! bg-[#ff5f56]! p-0! shadow-none! hover:opacity-85"
-              title="关闭"
-              aria-label="关闭窗口"
-            />
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-3! min-w-3! rounded-full! border! border-black/15! bg-[#ffbd2e]! p-0! shadow-none! hover:opacity-85"
-              title="最小化"
-              aria-label="最小化窗口"
-            />
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-3! min-w-3! rounded-full! border! border-black/15! bg-[#27c93f]! p-0! shadow-none! hover:opacity-85"
-              title="缩放"
-              aria-label="全屏缩放"
-            />
-          </div>
-          <div className="macos-titlebar-title">
-            <span className="app-title-text">Codey Control Panel</span>
-            <span className="app-version-tag">
-              v{status.appVersion || "0.2.0"}
-            </span>
-          </div>
-          <div className="macos-titlebar-right" aria-hidden="true" />
-        </div>
-      )}
-
       {embedded && (
         <Button
           aria-label="关闭配置"
@@ -1520,38 +1414,22 @@ export function App({
         </Button>
       )}
 
-      {configApplyBannerVisible(status.configApply, configApplyError) && status.configApply && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--codey-red-border)] bg-[var(--codey-red-soft)] px-5 py-2.5 text-xs font-medium text-[var(--codey-red)]"
-        >
-          <span className="min-w-0 flex-1 leading-relaxed">
-            {configApplyError || configApplyNotice(status.configApply).text}
-          </span>
-          {configApplyError && (
-            <Button size="xs" variant="outline" onPress={() => void retryConfigApply()}>
-              重新查询状态
-            </Button>
-          )}
-        </div>
-      )}
-
       <SettingsLayout
-        active={!embedded || modalVisible}
+        active={overlayActive}
         brand={brand}
+        contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
         sections={{
-          overview: (
+          overview: (active) => (
             <>
               <OperationsPanel
+                active={active}
                 fastContextToolsStatus={fastContextToolsStatus}
                 status={operationsStatus}
                 busy={busy}
                 isBusy={isBusy}
                 pluginMarketplaceStatus={pluginMarketplaceStatus}
                 onRepairPluginMarketplace={handleRepairPluginMarketplace}
-                computerUseNotice={computerUseNotice}
-                onPrepareComputerUse={handlePrepareComputerUse}
                 onRestart={handleRestartCodex}
                 restartStatusUnknown={Boolean(restartStatusError)}
                 showRestartAction={!embedded}
@@ -1563,7 +1441,6 @@ export function App({
                 <FeaturePolicyCard
                   config={config}
                   fastContextToolsStatus={fastContextToolsStatus}
-                  isMacClient={status.clientPlatform === "macos"}
                   isWindowsClient={status.clientPlatform === "windows"}
                   popupContainer={popupContainer}
                   tooltipContainer={portalContainer}
@@ -1580,20 +1457,6 @@ export function App({
                   onAddChannel={handleAddNotificationChannel}
                   onChannelChange={handleNotificationChannelChange}
                   onRequestRemoveChannel={handleRequestRemoveNotificationChannel}
-                />
-
-                {/* 诊断存储保护 */}
-                <TraceLogModule
-                  stats={status.traceLogStats}
-                  crashpadStats={status.crashpadPendingStats}
-                  crashpadSupported={status.clientPlatform === "macos"}
-                  traceProtectionEnabled={config.disableTraceLogWrites}
-                  crashpadProtectionEnabled={config.protectCrashpadPending}
-                  clearBusy={busy === "clear-trace-logs"}
-                  refreshing={busy === "refresh-trace-stats"}
-                  disabled={isBusy}
-                  onClear={handleClearTraceLogs}
-                  onRefresh={handleRefreshTraceLogStats}
                 />
               </div>
             </>
@@ -1665,10 +1528,18 @@ export function App({
         }}
       />
 
-      <NoticeToast
-        autoDismissEnabled
-        controller={noticeController}
-      />
+      <div className={`notice-stack${saveBar ? " is-raised" : ""}`}>
+        <ConfigApplyErrorToast
+          active={overlayActive}
+          configApply={status.configApply}
+          configApplyError={configApplyError}
+          onRetry={handleRetryConfigApply}
+        />
+        <NoticeToast
+          autoDismissEnabled
+          controller={noticeController}
+        />
+      </div>
 
       <ModelPickerDialog
         open={modelPickerVisible}
