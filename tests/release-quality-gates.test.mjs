@@ -58,8 +58,7 @@ function workflowJob(name, until) {
 test("tag-triggered desktop releases independently enforce Rust quality gates", () => {
   assert.match(workflow, /^\s*RUSTFLAGS: -D warnings$/m);
   const frontend = workflowJob("frontend", "frontend-check");
-  const frontendCheck = workflowJob("frontend-check", "macos");
-  const macosPackage = workflowJob("macos", "macos-check");
+  const frontendCheck = workflowJob("frontend-check", "macos-check");
   const macosCheck = workflowJob("macos-check", "windows");
   const windowsPackage = workflowJob("windows", "publish");
   const publish = workflow.slice(workflow.indexOf("\n  publish:"));
@@ -72,15 +71,26 @@ test("tag-triggered desktop releases independently enforce Rust quality gates", 
   assert.doesNotMatch(macosCheck, /pnpm run check|pnpm run test:js/);
   assert.match(publish, /- frontend\n/);
   assert.match(publish, /- frontend-check\n/);
-  assert.match(publish, /- macos\n/);
-  assert.match(publish, /- macos-check\n/);
   assert.match(publish, /- windows\n/);
-  assert.doesNotMatch(macosPackage, /cargo test --workspace/);
-  assert.doesNotMatch(macosPackage, /pnpm run test:js/);
   assert.doesNotMatch(windowsPackage, /cargo test --workspace/);
   assert.doesNotMatch(windowsPackage, /cargo clippy/);
   assert.doesNotMatch(windowsPackage, /pnpm run test:js/);
   assert.doesNotMatch(windowsPackage, /choco install/);
+});
+
+test("releases ship only the Windows installer and macOS checks never gate publishing", () => {
+  assert.doesNotMatch(workflow, /\n  macos:/);
+  assert.doesNotMatch(workflow, /codey-macos/);
+  assert.doesNotMatch(workflow, /unsigned/);
+  const publish = workflow.slice(workflow.indexOf("\n  publish:"));
+  const needs = publish.match(/\n    needs:\n((?:      - [\w-]+\n)+)/);
+  assert.ok(needs, "publish needs must be a block list");
+  assert.deepEqual(
+    needs[1].split("\n").filter(Boolean).map((line) => line.replace(/^\s*- /, "")),
+    ["frontend", "frontend-check", "windows"],
+  );
+  assert.doesNotMatch(publish, /macos/);
+  assertRustQualityGates(workflowJob("macos-check", "windows"));
 });
 
 test("desktop release jobs reuse one frontend build and compile only release binaries", () => {
@@ -92,7 +102,6 @@ test("desktop release jobs reuse one frontend build and compile only release bin
   // 发布任务按 codey-* 收集安装包，overlay 产物名不能匹配该模式。
   assert.match(workflow, /pattern: codey-\*/);
   for (const job of [
-    workflowJob("macos", "macos-check"),
     workflowJob("macos-check", "windows"),
     workflowJob("windows", "publish"),
   ]) {
@@ -104,14 +113,10 @@ test("desktop release jobs reuse one frontend build and compile only release bin
     assert.doesNotMatch(job, /pnpm/);
     assert.doesNotMatch(job, /vite:build/);
   }
-  for (const job of [
-    workflowJob("macos", "macos-check"),
-    workflowJob("windows", "publish"),
-  ]) {
-    assert.match(job, /CODEY_SKIP_OVERLAY_BUILD: "1"\s+run: node scripts\/build\.mjs/);
-    assert.match(job, /CARGO_PROFILE_RELEASE_LTO: thin/);
-    assert.match(job, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"/);
-  }
+  const windowsJob = workflowJob("windows", "publish");
+  assert.match(windowsJob, /CODEY_SKIP_OVERLAY_BUILD: "1"\s+run: node scripts\/build\.mjs/);
+  assert.match(windowsJob, /CARGO_PROFILE_RELEASE_LTO: thin/);
+  assert.match(windowsJob, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"/);
   const macosCheck = workflowJob("macos-check", "windows");
   assert.match(macosCheck, /cargo test --workspace --locked\s+env:\s+CODEY_SKIP_OVERLAY_BUILD: "1"/);
   assert.match(
@@ -155,7 +160,7 @@ test("release publishing runs on Linux and every job stays on Node 22", () => {
   assert.match(publish, /actions\/download-artifact@v4/);
   assert.doesNotMatch(publish, /pnpm|cargo|wrangler/);
   const nodeVersions = [...workflow.matchAll(/node-version: "([^"]+)"/g)].map((m) => m[1]);
-  assert.ok(nodeVersions.length >= 6);
+  assert.ok(nodeVersions.length >= 5);
   assert.deepEqual([...new Set(nodeVersions)], ["22"]);
 });
 
@@ -179,8 +184,6 @@ test("desktop packages include FastCtx license and notice files", () => {
     assert.match(macBuildScript, new RegExp(expected.replaceAll("/", "\\/")));
   }
 
-  assert.match(workflow, /Contents\/Resources\/licenses\/FastCtx\/LICENSE-APACHE/);
-  assert.match(workflow, /Contents\/Resources\/licenses\/FastCtx\/NOTICE/);
   assert.match(windowsInstallerScript, /licenses\\FastCtx\\LICENSE-APACHE/);
   assert.match(windowsInstallerScript, /licenses\\FastCtx\\NOTICE/);
 });
