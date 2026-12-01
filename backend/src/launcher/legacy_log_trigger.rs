@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -8,7 +8,7 @@ use serde_json::json;
 
 pub(super) fn uninstall(home: &Path) {
     for directory in [home, &home.join("sqlite")] {
-        let entries = match fs::read_dir(directory) {
+        let entries = match resolve_directory(directory).and_then(fs::read_dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -42,6 +42,18 @@ pub(super) fn uninstall(home: &Path) {
             }
         }
     }
+}
+
+// NOFOLLOW 会拒绝路径中任意一级符号链接；先解析目录，让文件路径只剩最后一级需要保护。
+#[cfg(unix)]
+fn resolve_directory(directory: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(directory)
+}
+
+// Windows 的 canonicalize 会返回 `\\?\` 路径，保持原路径。
+#[cfg(not(unix))]
+fn resolve_directory(directory: &Path) -> std::io::Result<PathBuf> {
+    Ok(directory.to_path_buf())
 }
 
 fn drop_trigger(path: &Path) -> rusqlite::Result<()> {
@@ -121,5 +133,47 @@ mod tests {
         assert_eq!(fs::read(&unguarded).unwrap(), unguarded_before);
         assert_eq!(fs::read(&unrelated).unwrap(), unrelated_before);
         assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstalls_through_symlinked_directories_without_opening_symlinked_logs() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_home = temp.path().join("real-home");
+        fs::create_dir_all(real_home.join("real-sqlite")).unwrap();
+        symlink("real-sqlite", real_home.join("sqlite")).unwrap();
+        let linked_home = temp.path().join("linked-home");
+        symlink(&real_home, &linked_home).unwrap();
+
+        let guard = |path: &Path| {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE logs (level TEXT);
+                 CREATE TRIGGER block_log_inserts BEFORE INSERT ON logs
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        };
+        let root_logs = real_home.join("logs_1.sqlite");
+        let nested_logs = real_home.join("real-sqlite/logs_2.sqlite");
+        let target = temp.path().join("target.sqlite");
+        for path in [&root_logs, &nested_logs, &target] {
+            guard(path);
+        }
+        symlink(&target, real_home.join("logs_3.sqlite")).unwrap();
+        let target_before = fs::read(&target).unwrap();
+
+        uninstall(&linked_home);
+
+        for path in [&root_logs, &nested_logs] {
+            let db = Connection::open(path).unwrap();
+            assert_eq!(
+                db.execute("INSERT INTO logs VALUES ('TRACE')", []).unwrap(),
+                1
+            );
+        }
+        assert_eq!(fs::read(&target).unwrap(), target_before);
     }
 }
