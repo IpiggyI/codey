@@ -63,7 +63,8 @@ async fn change_channel_at(
         } else {
             crate::channels::require_switch_model(home, &config, &channel.id)
                 .map_err(|error| error.to_string())?;
-            config.selected_channel_id = Some(channel_id);
+            crate::channels::record_selection(home, &mut config, Some(channel_id))
+                .map_err(|error| error.to_string())?;
         }
     } else if set_default {
         let id = id.as_deref().ok_or("缺少 channelId")?;
@@ -143,6 +144,15 @@ mod tests {
                 assert_eq!(state.config.read().await.settings_revision, 0);
             } else {
                 let result = result.unwrap();
+                assert_eq!(
+                    state
+                        .store
+                        .load()
+                        .unwrap()
+                        .selected_channel_config_provider_id
+                        .as_deref(),
+                    Some("a")
+                );
                 let channels = result["channelList"]["channels"].as_array().unwrap();
                 let channel = channels.iter().find(|channel| channel["id"] == id).unwrap();
                 assert_eq!(
@@ -194,6 +204,14 @@ mod tests {
         .unwrap();
         assert_eq!(default["settingsRevision"], 1);
         assert_eq!(default["restartRequired"], false);
+        assert_eq!(
+            state
+                .store
+                .load()
+                .unwrap()
+                .selected_channel_config_provider_id,
+            None
+        );
         let selected = change_channel_at(
             &state,
             &json!({"channelId":"provider:b.dot","expectedRevision":1}),
@@ -204,9 +222,14 @@ mod tests {
         .unwrap();
         assert_eq!(selected["channelList"]["effectiveProviderId"], "b.dot");
         assert_eq!(selected["restartRequired"], false);
+        let persisted = state.store.load().unwrap();
         assert_eq!(
-            state.store.load().unwrap().selected_channel_id.as_deref(),
+            persisted.selected_channel_id.as_deref(),
             Some("provider:b.dot")
+        );
+        assert_eq!(
+            persisted.selected_channel_config_provider_id.as_deref(),
+            Some("a")
         );
         assert_eq!(
             state
@@ -240,6 +263,14 @@ mod tests {
         .unwrap();
         assert!(reset["channelList"]["selectedChannelId"].is_null());
         assert_eq!(reset["channelList"]["effectiveProviderId"], "a");
+        assert_eq!(
+            state
+                .store
+                .load()
+                .unwrap()
+                .selected_channel_config_provider_id,
+            None
+        );
         assert_eq!(
             std::fs::read(home.path().join("config.toml")).unwrap(),
             config_bytes

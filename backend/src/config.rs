@@ -642,6 +642,8 @@ impl RouteRequestLogConfig {
 pub struct CodeyConfig {
     #[serde(default)]
     pub selected_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_channel_config_provider_id: Option<String>,
     #[serde(default)]
     pub default_models_by_channel: BTreeMap<String, String>,
     #[serde(default)]
@@ -817,6 +819,7 @@ impl Default for CodeyConfig {
         Self {
             settings_revision: 0,
             selected_channel_id: None,
+            selected_channel_config_provider_id: None,
             default_models_by_channel: BTreeMap::new(),
             local_router_enabled: false,
             route_request_log: RouteRequestLogConfig::default(),

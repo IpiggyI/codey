@@ -574,29 +574,41 @@ fn inconclusive_official_auth_probe_keeps_active_third_party_provider() {
     };
     previous.attach_current_provider_snapshot(
         crate::model_ownership::CurrentProviderSnapshot::from_parts(
-            "custom",
-            "https://relay.example/v1",
+            "openai",
+            "",
             "responses",
-            false,
+            true,
         ),
     );
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "custom",
+        "https://relay.example/v1",
+        "responses",
+        false,
+    )
+    .into();
 
     let next = route_config_for_official_probe(
         &previous,
+        &snapshot,
         OfficialAccountProfileStatus::Unknown {
             reason: "probe unavailable".to_string(),
         },
     )
     .unwrap();
 
-    assert_eq!(next.current_provider_id(), Some("custom"));
-    assert!(next.current_provider_is_third_party());
+    assert_eq!(next.current_provider_id(), Some("openai"));
     assert!(!next.official_account_available_this_launch);
     assert_eq!(
         next.official_account_status_this_launch,
         LaunchOfficialAccountStatus::Unknown
     );
     assert_eq!(next.default_model, "gpt-5.6-sol");
+    let diagnostics =
+        official_auth_route_diagnostics(&previous, &snapshot, "unknown", "third_party_provider");
+    assert_eq!(diagnostics["currentProviderId"], "custom");
+    assert_eq!(diagnostics["currentProviderOfficial"], false);
+    assert_eq!(diagnostics["currentProviderIsThirdParty"], true);
 }
 
 #[test]
@@ -612,7 +624,14 @@ fn unavailable_official_auth_ignores_disabled_official_routes() {
         ..CodeyConfig::default()
     };
 
-    let next = apply_unavailable_official_probe(config, "not logged in".into()).unwrap();
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "relay",
+        "https://relay.example/v1",
+        "responses",
+        false,
+    )
+    .into();
+    let next = apply_unavailable_official_probe(config, &snapshot, "not logged in".into()).unwrap();
 
     assert!(!next.official_account_available_this_launch);
     assert_eq!(

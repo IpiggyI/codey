@@ -140,15 +140,23 @@ fn unknown_official_auth_from_auto_store_allows_official_only_launch_to_reach_ru
     let mut previous = CodeyConfig::default();
     previous.attach_current_provider_snapshot(
         crate::model_ownership::CurrentProviderSnapshot::from_parts(
-            "openai",
-            "https://chatgpt.com/backend-api/codex",
+            "relay",
+            "https://relay.example/v1",
             "responses",
-            true,
+            false,
         ),
     );
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "openai",
+        "https://chatgpt.com/backend-api/codex",
+        "responses",
+        true,
+    )
+    .into();
 
     let next = route_config_for_official_probe(
         &previous,
+        &snapshot,
         crate::codex_provider::OfficialAccountProfileStatus::Unknown {
             reason: concat!(
                 "无法运行 codex login status：拒绝访问。 (os error 5)；",
@@ -167,11 +175,7 @@ fn unknown_official_auth_from_auto_store_allows_official_only_launch_to_reach_ru
         next.official_account_status_this_launch,
         crate::config::LaunchOfficialAccountStatus::Unknown
     );
-    assert!(
-        next.current_provider_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.uses_official_account_auth)
-    );
+    assert_eq!(next.current_provider_id(), Some("relay"));
 }
 
 #[test]
@@ -195,6 +199,7 @@ fn unknown_official_auth_does_not_force_openai_auth_for_third_party_launches() {
 
     let next = route_config_for_official_probe(
         &previous,
+        previous.current_provider_snapshot.as_ref().unwrap(),
         crate::codex_provider::OfficialAccountProfileStatus::Unknown {
             reason: "auth.json not found under auto store".into(),
         },
@@ -212,18 +217,18 @@ fn unknown_official_auth_does_not_force_openai_auth_for_third_party_launches() {
 
 #[test]
 fn unavailable_official_auth_error_keeps_safe_probe_diagnostics() {
-    let mut previous = CodeyConfig::default();
-    previous.attach_current_provider_snapshot(
-        crate::model_ownership::CurrentProviderSnapshot::from_parts(
-            "openai",
-            "https://chatgpt.com/backend-api/codex",
-            "responses",
-            true,
-        ),
-    );
+    let previous = CodeyConfig::default();
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "openai",
+        "https://chatgpt.com/backend-api/codex",
+        "responses",
+        true,
+    )
+    .into();
 
     let error = route_config_for_official_probe(
         &previous,
+        &snapshot,
         crate::codex_provider::OfficialAccountProfileStatus::Unavailable {
             reason: "nativeStatus=not_logged_in; executable=codex.exe; credentialsIncluded=false"
                 .into(),

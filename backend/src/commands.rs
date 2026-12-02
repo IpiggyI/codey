@@ -693,28 +693,23 @@ pub(super) const USER_CONFIG_PARSE_ERROR_PREFIX: &str = "用户 Codex 配置无�
 
 pub(super) async fn prepare_routes_for_current_launch(state: &Arc<AppState>) -> Result<(), String> {
     let home = codex_home().to_path_buf();
-    let snapshot_home = home.clone();
     let model_home = home.clone();
     let channel_config = state.config.read().await.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        crate::codex_provider::current_provider_snapshot_for_config(&snapshot_home, &channel_config)
-    })
-    .await
-    .map_err(|error| format!("读取当前 Codex provider 快照的任务异常退出：{error}"))?
-    .map_err(|error| format!("{USER_CONFIG_PARSE_ERROR_PREFIX}：{error:#}"))?;
-
-    let configured_codex_app_path = state.config.read().await.codex_app_path.clone();
-    let catalog_app_path = configured_codex_app_path.clone();
-    let order_app_path = configured_codex_app_path.clone();
-    let official_status = tokio::task::spawn_blocking(move || {
-        crate::codex_provider::current_official_account_profile_status_for_launch(
+    let catalog_app_path = channel_config.codex_app_path.clone();
+    let order_app_path = catalog_app_path.clone();
+    let (snapshot, official_status) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let snapshot = codex_provider::current_provider_snapshot_for_config(&home, &channel_config)
+            .map_err(|error| format!("{USER_CONFIG_PARSE_ERROR_PREFIX}：{error:#}"))?;
+        let official_status = codex_provider::current_official_account_profile_status_for_launch(
             &home,
-            &configured_codex_app_path,
+            &channel_config.codex_app_path,
+            &channel_config,
         )
+        .map_err(|error| format!("检测 Codex 官方账号登录状态失败：{error:#}"))?;
+        Ok((snapshot, official_status))
     })
     .await
-    .map_err(|error| format!("检测 Codex 官方账号登录状态的任务异常退出：{error}"))?
-    .map_err(|error| format!("检测 Codex 官方账号登录状态失败：{error:#}"))?;
+    .map_err(|error| format!("读取启动 provider 和登录状态的任务异常退出：{error}"))??;
     let available_official_models = if snapshot.uses_official_account_auth {
         tokio::task::spawn_blocking(move || {
             let catalog_dir = crate::codex_config::codey_model_catalog_dir();
@@ -755,7 +750,7 @@ pub(super) async fn prepare_routes_for_current_launch(state: &Arc<AppState>) -> 
     };
     let _config_write_guard = state.config_write_lock.lock().await;
     let previous = state.config.read().await.clone();
-    let mut next = route_config_for_official_probe(&previous, official_status)?;
+    let mut next = route_config_for_official_probe(&previous, &snapshot, official_status)?;
     let migration = next.migrate_current_provider_model_lists(&snapshot);
     if snapshot.uses_official_account_auth {
         next.synchronize_official_model_selection(
@@ -790,6 +785,7 @@ pub(super) async fn prepare_routes_for_current_launch(state: &Arc<AppState>) -> 
 
 fn route_config_for_official_probe(
     previous: &CodeyConfig,
+    snapshot: &codex_provider::ProviderSnapshot,
     official_status: OfficialAccountProfileStatus,
 ) -> Result<CodeyConfig, String> {
     let mut next = previous.clone();
@@ -800,10 +796,10 @@ fn route_config_for_official_probe(
             next.official_account_status_this_launch = LaunchOfficialAccountStatus::Authenticated;
         }
         OfficialAccountProfileStatus::Unavailable { reason } => {
-            next = apply_unavailable_official_probe(next, reason)?;
+            next = apply_unavailable_official_probe(next, snapshot, reason)?;
         }
         OfficialAccountProfileStatus::Unknown { reason } => {
-            if should_attempt_official_launch_when_auth_unknown(previous) {
+            if should_attempt_official_launch_when_auth_unknown(previous, snapshot) {
                 next = next.normalize();
                 next.official_account_available_this_launch = true;
                 next.official_account_status_this_launch = LaunchOfficialAccountStatus::Unknown;
@@ -817,6 +813,7 @@ fn route_config_for_official_probe(
                     },
                     official_auth_route_diagnostics(
                         previous,
+                        snapshot,
                         "unknown",
                         "launch_with_official_auth",
                     ),
@@ -832,7 +829,12 @@ fn route_config_for_official_probe(
                         stage: Some("startup.auth_probe".to_string()),
                         recoverable: Some(true),
                     },
-                    official_auth_route_diagnostics(previous, "unknown", "third_party_provider"),
+                    official_auth_route_diagnostics(
+                        previous,
+                        snapshot,
+                        "unknown",
+                        "third_party_provider",
+                    ),
                 );
             }
         }
@@ -842,21 +844,17 @@ fn route_config_for_official_probe(
 
 fn apply_unavailable_official_probe(
     mut next: CodeyConfig,
+    snapshot: &codex_provider::ProviderSnapshot,
     reason: String,
 ) -> Result<CodeyConfig, String> {
-    let official_current = next
-        .current_provider_snapshot
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.uses_official_account_auth);
-    let fallback = if next.current_provider_is_third_party() {
-        "third_party_provider"
-    } else if official_current {
+    let official_current = snapshot.uses_official_account_auth;
+    let fallback = if official_current {
         "startup_blocked"
     } else {
-        "no_official_provider_configured"
+        "third_party_provider"
     };
-    let diagnostics = official_auth_route_diagnostics(&next, "unauthenticated", fallback);
-    if official_current && !next.current_provider_is_third_party() {
+    let diagnostics = official_auth_route_diagnostics(&next, snapshot, "unauthenticated", fallback);
+    if official_current {
         let error = format!(
             "当前 Codex 没有可用的官方账号登录；请先在 Codex 中完成官方账号登录。认证诊断：{reason}"
         );
@@ -889,39 +887,27 @@ fn apply_unavailable_official_probe(
 
 fn official_auth_route_diagnostics(
     config: &CodeyConfig,
+    snapshot: &codex_provider::ProviderSnapshot,
     probe_status: &str,
     fallback: &str,
 ) -> serde_json::Value {
     serde_json::json!({
         "probeStatus": probe_status,
         "fallback": fallback,
-        "currentProviderId": config.current_provider_id(),
-        "currentProviderOfficial": config
-            .current_provider_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.uses_official_account_auth),
-        "currentProviderIsThirdParty": config.current_provider_is_third_party(),
+        "currentProviderId": snapshot.id,
+        "currentProviderOfficial": snapshot.uses_official_account_auth,
+        "currentProviderIsThirdParty": !snapshot.uses_official_account_auth,
         "officialAccountAvailableBeforeProbe": config.official_account_available_this_launch,
         "officialAccountStatusBeforeProbe": config.official_account_status_this_launch,
         "credentialsIncluded": false,
     })
 }
 
-fn should_attempt_official_launch_when_auth_unknown(config: &CodeyConfig) -> bool {
-    if !config.profiles.iter().any(|profile| profile.enabled) {
-        return false;
-    }
-    if config.looks_like_empty_default_route() {
-        return true;
-    }
-    if config
-        .current_provider_snapshot
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.uses_official_account_auth)
-    {
-        return true;
-    }
-    !config.current_provider_is_third_party()
+fn should_attempt_official_launch_when_auth_unknown(
+    config: &CodeyConfig,
+    snapshot: &codex_provider::ProviderSnapshot,
+) -> bool {
+    snapshot.uses_official_account_auth && config.profiles.iter().any(|profile| profile.enabled)
 }
 
 fn persisted_config_changed(previous: &CodeyConfig, next: &CodeyConfig) -> bool {

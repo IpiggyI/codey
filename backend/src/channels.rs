@@ -36,6 +36,7 @@ pub(crate) struct ChannelList {
 pub(crate) struct Resolution {
     pub provider_id: String,
     pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
     pub default_model: Option<String>,
     pub notice: Option<String>,
 }
@@ -180,6 +181,7 @@ pub(crate) fn resolve(
         return Ok(Resolution {
             provider_id: fallback,
             channel_id: None,
+            channel_name: None,
             default_model: None,
             notice: None,
         });
@@ -195,6 +197,7 @@ pub(crate) fn resolve(
         return Ok(Resolution {
             provider_id: channel.provider_id,
             channel_id: Some(channel.id.clone()),
+            channel_name: Some(channel.display_name),
             default_model: switch_model(document, config, &channel.id).map(|(model, _)| model),
             notice: None,
         });
@@ -202,6 +205,7 @@ pub(crate) fn resolve(
     Ok(Resolution {
         provider_id: fallback,
         channel_id: None,
+        channel_name: None,
         default_model: None,
         notice: Some("所选渠道已不可用，已回退到用户配置的默认 provider。".into()),
     })
@@ -274,7 +278,24 @@ pub(crate) fn select(home: &Path, config: &mut CodeyConfig, id: Option<&str>) ->
             .context("所选渠道不可用")?;
         require_switch_model(home, config, &channel.id)?;
     }
-    config.selected_channel_id = id.map(str::to_string);
+    record_selection(home, config, id.map(str::to_string))
+}
+
+pub(crate) fn configured_provider_id_at(home: &Path) -> Result<String> {
+    let loaded = ConfigManager::for_home(home).reload()?;
+    Ok(crate::codex_provider::configured_provider_id(loaded.document()).to_string())
+}
+
+pub(crate) fn record_selection(
+    home: &Path,
+    config: &mut CodeyConfig,
+    id: Option<String>,
+) -> Result<()> {
+    config.selected_channel_config_provider_id = id
+        .as_ref()
+        .map(|_| configured_provider_id_at(home))
+        .transpose()?;
+    config.selected_channel_id = id;
     Ok(())
 }
 

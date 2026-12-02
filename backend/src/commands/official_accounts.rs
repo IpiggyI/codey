@@ -236,7 +236,8 @@ pub(super) async fn switch_account(
     let channel_id = format!("official:{id}");
     crate::channels::require_switch_model(home, &config, &channel_id)
         .map_err(|error| error.to_string())?;
-    config.selected_channel_id = Some(channel_id);
+    crate::channels::record_selection(home, &mut config, Some(channel_id))
+        .map_err(|error| error.to_string())?;
     config.settings_revision = config.settings_revision.saturating_add(1);
     let store = state.official_accounts();
     let payload = store
@@ -717,6 +718,8 @@ mod tests {
     #[tokio::test]
     async fn commands_official_accounts_import_list_switch_remove_never_start_runtime() {
         let (_dir, home, state, id) = fixture();
+        let config_toml = b"profile = 'work'\n[profiles.work]\nmodel_provider = 'relay'\n[model_providers.relay]\nbase_url = 'https://relay.example/v1'\n";
+        std::fs::write(home.join("config.toml"), config_toml).unwrap();
         state.config.write().await.default_model = "global-model".into();
         let original = std::fs::read(home.join("auth.json")).unwrap();
         let modified = std::fs::metadata(home.join("auth.json"))
@@ -750,6 +753,19 @@ mod tests {
         assert_eq!(
             state.config.read().await.selected_channel_id,
             Some(format!("official:{id}"))
+        );
+        assert_eq!(
+            state
+                .store
+                .load()
+                .unwrap()
+                .selected_channel_config_provider_id
+                .as_deref(),
+            Some("relay")
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.toml")).unwrap(),
+            config_toml
         );
         assert!(state.runtime.lock().await.is_none());
         let before_remove = std::fs::read(home.join("auth.json")).unwrap();
