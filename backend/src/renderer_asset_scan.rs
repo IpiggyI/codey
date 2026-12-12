@@ -775,7 +775,8 @@ mod tests {
             );
 
             let source = AssetSource::locate(app).unwrap();
-            assert_eq!(source.identity().unwrap().path, webview.to_string_lossy());
+            // 按路径分量比较：Windows 上同一路径可能混用 / 与 \ 分隔符。
+            assert_eq!(Path::new(&source.identity().unwrap().path), webview);
             let updated = load_or_scan(app, &cache, &anchors()).unwrap();
             assert!(!updated.cached);
             assert_eq!(
