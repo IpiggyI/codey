@@ -255,7 +255,7 @@ test("every renderer patch label has anchors covered by the unchanged asset pref
     .split(`/*end-codey-renderer-patch-${name}*/`)[0]);
   const items = readTable("items");
   const anchors = readTable("anchors");
-  const labels = [...source.split("const patchCodexRendererAsset =")[1].split("const patchCodexRendererCssAsset =")[0].matchAll(/^\s*"([^"\n]+)",\n\s*\);/gm)]
+  const labels = [...source.split("const patchCodexRendererAsset =")[1].split("const patchCodexRendererCssAsset =")[0].matchAll(/^\s*"([^"\n]+)",\n(?:\s*true,\n)?\s*\);/gm)]
     .map((match) => match[1]);
   labels.push("stylesheet open state");
   assert.match(source, /const patchCodexRendererCssAsset =/);
