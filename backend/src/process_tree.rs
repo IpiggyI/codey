@@ -323,8 +323,10 @@ mod tests {
     #[test]
     fn path_matcher_accepts_both_the_selected_path_and_its_canonical_target() {
         let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("Codex app");
-        let alias = temp.path().join("Codex alias");
+        // macOS 的临时目录本身经过 /var -> /private/var 链接；先取真实路径，目标目录才是规范路径。
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("Codex app");
+        let alias = root.join("Codex alias");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &alias).unwrap();
         let matcher = CanonicalPathMatcher::new(&alias);
