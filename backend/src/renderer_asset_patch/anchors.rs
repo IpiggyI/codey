@@ -1,3 +1,4 @@
+use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail};
 
 /// 页面补丁里前置字面量表的起止标记，后端据此预筛资源。
@@ -40,4 +41,9 @@ pub(super) fn renderer_patch_anchors_for_mode(
         anchors.retain(|anchor| !PET_ONLY_PATCH_ANCHORS.contains(&anchor.as_str()));
     }
     Ok(anchors)
+}
+
+/// 运行时只需要判定是否有任一锚点，逐项覆盖由离线扫描负责。
+pub(super) fn compile_prefilter(anchors: &[String]) -> Result<AhoCorasick> {
+    AhoCorasick::new(anchors).context("无法编译页面资源补丁的预筛字面量")
 }

@@ -202,11 +202,6 @@ struct RuntimeConfigLock {
     file: fs::File,
 }
 
-fn runtime_config_lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-}
-
 impl RuntimeConfigLock {
     fn acquire(marker: &Path) -> Result<Self> {
         Self::acquire_with_timeout(marker, RUNTIME_CONFIG_LOCK_TIMEOUT)
@@ -227,9 +222,9 @@ impl RuntimeConfigLock {
         })?;
         let started = Instant::now();
         loop {
-            match fs2::FileExt::try_lock_exclusive(&file) {
+            match file.try_lock() {
                 Ok(()) => return Ok(Self { file }),
-                Err(error) if runtime_config_lock_is_contended(&error) => {
+                Err(std::fs::TryLockError::WouldBlock) => {
                     let elapsed = started.elapsed();
                     if elapsed >= timeout {
                         bail!(
@@ -240,7 +235,7 @@ impl RuntimeConfigLock {
                     }
                     thread::sleep(RUNTIME_CONFIG_LOCK_RETRY.min(timeout.saturating_sub(elapsed)));
                 }
-                Err(error) => {
+                Err(std::fs::TryLockError::Error(error)) => {
                     return Err(error).with_context(|| {
                         format!("获取 Codey Codex 运行时配置锁失败：{}", lock_path.display())
                     });
@@ -252,7 +247,7 @@ impl RuntimeConfigLock {
 
 impl Drop for RuntimeConfigLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -573,7 +568,7 @@ fn apply_isolated_runtime_router_config(
     let runtime_agent_hashes = runtime_agent_hashes(&runtime_agents);
 
     let state = RuntimeConfigLease {
-        launch_id: uuid::Uuid::new_v4().to_string(),
+        launch_id: crate::uuid::Uuid::new_v4().to_string(),
         backup_dir: backup_dir.clone(),
         local_router_applied: false,
         fastctx_command: fastctx_command.map(Path::to_path_buf),
@@ -743,7 +738,16 @@ fn prepare_runtime_agent_files(
     roles: &BTreeMap<String, SubagentRoleConfig>,
     fastctx_instructions: Option<&str>,
 ) -> Result<Vec<RuntimeAgentRegistration>> {
-    for role in roles.keys() {
+    let plans = plan_runtime_agent_files(constraints_dir, roles, fastctx_instructions)?;
+    write_runtime_agent_files(constraints_dir, plans)
+}
+
+fn write_runtime_agent_files(
+    constraints_dir: &Path,
+    plans: Vec<RuntimeAgentPlan>,
+) -> Result<Vec<RuntimeAgentRegistration>> {
+    for plan in &plans {
+        let role = &plan.registration.role;
         let source_path = runtime_agent_source_path(constraints_dir, role);
         let default_source = subagent_source_config(role)
             .with_context(|| format!("缺少 Codey 子代理约束模板：{role}"))?;
@@ -752,7 +756,6 @@ fn prepare_runtime_agent_files(
         }
         rebuild_constraint_file(&source_path, default_source)?;
     }
-    let plans = plan_runtime_agent_files(constraints_dir, roles, fastctx_instructions)?;
     let mut registrations = Vec::with_capacity(plans.len());
     for plan in plans {
         if let Some(parent) = plan.registration.config_file.parent() {
@@ -1137,13 +1140,13 @@ fn reconcile_runtime_subagent_roles_at(
         &config.subagent_reasoning_effort,
     )?;
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
-    let plans = plan_runtime_agent_files(
-        &constraints_dir,
-        &registration_roles,
-        fastctx_instructions.as_deref(),
-    )
-    .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
+    let fastctx_instructions = state
+        .fastctx_command
+        .as_ref()
+        .map(|_| CODEY_FASTCTX_GUIDANCE);
+    let plans =
+        plan_runtime_agent_files(&constraints_dir, &registration_roles, fastctx_instructions)
+            .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
     let expected_hashes = runtime_agent_plan_hashes(&plans);
     let runtime_home = runtime_home_for_lease(&state);
     let lease_matches = state.subagent_model == config.subagent_model
@@ -1152,7 +1155,13 @@ fn reconcile_runtime_subagent_roles_at(
         && !state.runtime_home.as_os_str().is_empty()
         && state.runtime_agent_schema_version == RUNTIME_AGENT_SCHEMA_VERSION
         && state.runtime_agent_hashes == expected_hashes;
-    let generated_files_match = runtime_agent_files_match(&plans)?;
+    let guidance_matches = if let Some(guidance) = fastctx_instructions {
+        read_optional(&constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE))?.as_deref()
+            == Some(guidance.as_bytes())
+    } else {
+        true
+    };
+    let generated_files_match = guidance_matches && runtime_agent_files_match(&plans)?;
     let catalog = crate::subagent_policy::catalog_snapshot_for_config(config);
     let runtime_policy_matches = crate::subagent_gate::runtime_subagent_policy_matches(
         &runtime_home,
@@ -1243,21 +1252,6 @@ fn runtime_agent_plan_hashes(plans: &[RuntimeAgentPlan]) -> BTreeMap<String, Str
             )
         })
         .collect()
-}
-
-fn runtime_fastctx_instructions(
-    constraints_dir: &Path,
-    state: &RuntimeConfigLease,
-) -> Result<Option<String>> {
-    if state.fastctx_command.is_some() {
-        rebuild_constraint_file(
-            &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-            CODEY_FASTCTX_GUIDANCE,
-        )?;
-        Ok(Some(CODEY_FASTCTX_GUIDANCE.to_string()))
-    } else {
-        Ok(None)
-    }
 }
 
 fn runtime_home_for_lease(state: &RuntimeConfigLease) -> PathBuf {
@@ -2362,6 +2356,484 @@ fn root_key_string(contents: &str, key: &str) -> Option<String> {
 }
 
 const BACKUP_RETENTION_COUNT: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupBackupDirState {
+    Cleanable {
+        timestamp_ms: u128,
+        files: Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+        size_bytes: u64,
+    },
+    Protected {
+        reason: String,
+        size_bytes: u64,
+        /// 仅受保留策略保护、用户确认后可以删除；恢复流程引用、锁占用或链接等情况为 false。
+        overridable: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupBackupScannedEntry {
+    pub path: PathBuf,
+    pub dir_name: String,
+    pub state: StartupBackupDirState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupBackupDeleteOutcome {
+    Cleaned {
+        freed_bytes: u64,
+        removed_files: usize,
+    },
+    Skipped(String),
+}
+
+fn parse_startup_backup_dir_timestamp(path: &Path) -> Option<u128> {
+    let name = path.file_name()?.to_str()?;
+    let (timestamp, pid) = name.split_once('-')?;
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    timestamp.parse::<u128>().ok()
+}
+
+fn runtime_config_lock_contended(config_dir: &Path) -> bool {
+    let lock_path = config_dir.join(CODEY_RUNTIME_CONFIG_LOCK_FILE);
+    let meta = match fs::symlink_metadata(&lock_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return true;
+    }
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(&lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn collect_backup_tree_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let meta = crate::fs_util::ensure_managed_non_symlink_path(root, dir)
+        .map_err(|error| format!("备份目录核验未通过：{error}"))?;
+    if !meta.is_dir() {
+        return Err("备份目标不是普通目录".to_string());
+    }
+    for entry in fs::read_dir(dir).map_err(|error| format!("读取备份子目录失败：{error}"))?
+    {
+        let entry = entry.map_err(|error| format!("读取备份目录项失败：{error}"))?;
+        let path = entry.path();
+        if crate::storage_cleanup::excluded_cleanup_name(&entry.file_name().to_string_lossy()) {
+            return Err("该目录包含必须保留的文件或子目录".to_string());
+        }
+        let entry_meta = fs::symlink_metadata(&path)
+            .map_err(|error| format!("读取备份文件元数据失败：{error}"))?;
+        if crate::fs_util::is_symlink_or_reparse_point(&entry_meta) {
+            return Err(format!("备份目录包含符号链接：{}", path.display()));
+        }
+        if entry_meta.is_dir() {
+            collect_backup_tree_files(root, &path, files, total_bytes)?;
+        } else if entry_meta.is_file() {
+            *total_bytes = total_bytes.saturating_add(entry_meta.len());
+            files.push((
+                path,
+                crate::fs_util::FileFingerprint::from_metadata(&entry_meta),
+            ));
+        } else {
+            return Err(format!("备份目录包含特殊文件：{}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 纯只读扫描 `<config_dir>/codex-backups/`，核对最近 5 份保留策略与 `codex-lease.json` 引用。
+pub(crate) fn inspect_startup_backups_at(
+    config_dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<StartupBackupScannedEntry>> {
+    use std::sync::atomic::Ordering;
+
+    let backup_root = config_dir.join("codex-backups");
+    match fs::symlink_metadata(&backup_root) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            return Ok(vec![StartupBackupScannedEntry {
+                dir_name: "codex-backups".to_string(),
+                path: backup_root,
+                state: StartupBackupDirState::Protected {
+                    reason: "启动备份根目录为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                    overridable: false,
+                },
+            }]);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Ok(vec![StartupBackupScannedEntry {
+                dir_name: "codex-backups".to_string(),
+                path: backup_root,
+                state: StartupBackupDirState::Protected {
+                    reason: "启动备份路径不是普通目录".to_string(),
+                    size_bytes: meta.len(),
+                    overridable: false,
+                },
+            }]);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+
+    let lock_busy = runtime_config_lock_contended(config_dir);
+    let lease_reference = startup_backup_lease_reference(config_dir);
+
+    struct ValidBackup {
+        timestamp_ms: u128,
+        dir_name: String,
+        path: PathBuf,
+        files: Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+        size_bytes: u64,
+    }
+
+    let mut valid_backups = Vec::<ValidBackup>::new();
+    let mut results = Vec::<StartupBackupScannedEntry>::new();
+
+    for entry in fs::read_dir(&backup_root)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if crate::storage_cleanup::excluded_cleanup_name(&dir_name) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
+            results.push(StartupBackupScannedEntry {
+                path,
+                dir_name,
+                state: StartupBackupDirState::Protected {
+                    reason: "目录项为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                    overridable: false,
+                },
+            });
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut size_bytes = if meta.is_file() { meta.len() } else { 0 };
+        let protected_reason = if meta.is_dir() {
+            collect_backup_tree_files(config_dir, &path, &mut files, &mut size_bytes).err()
+        } else if meta.is_file() {
+            None
+        } else {
+            Some("备份路径包含特殊文件，保留原状".to_string())
+        };
+        let timestamp = meta
+            .is_dir()
+            .then(|| parse_startup_backup_dir_timestamp(&path))
+            .flatten();
+        let state = match (protected_reason, timestamp) {
+            (Some(reason), _) => StartupBackupDirState::Protected {
+                reason,
+                size_bytes,
+                overridable: false,
+            },
+            (None, Some(timestamp_ms)) => {
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+                valid_backups.push(ValidBackup {
+                    timestamp_ms,
+                    dir_name,
+                    path,
+                    files,
+                    size_bytes,
+                });
+                continue;
+            }
+            (None, None) => {
+                let blocked = startup_backup_block_reason(lock_busy, &lease_reference, &path);
+                let overridable = blocked.is_none();
+                StartupBackupDirState::Protected {
+                    reason: blocked
+                        .unwrap_or_else(|| "目录项不属于已知启动配置备份格式".to_string()),
+                    size_bytes,
+                    overridable,
+                }
+            }
+        };
+        results.push(StartupBackupScannedEntry {
+            path,
+            dir_name,
+            state,
+        });
+    }
+
+    valid_backups.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.dir_name.cmp(&a.dir_name))
+    });
+
+    let mut retained = 0;
+    for backup in valid_backups {
+        let state = if let Some(reason) =
+            startup_backup_block_reason(lock_busy, &lease_reference, &backup.path)
+        {
+            StartupBackupDirState::Protected {
+                reason,
+                size_bytes: backup.size_bytes,
+                overridable: false,
+            }
+        } else if retained < BACKUP_RETENTION_COUNT {
+            retained += 1;
+            StartupBackupDirState::Protected {
+                reason: format!(
+                    "属于最近保留的 {} 份启动配置备份（第 {} 新）",
+                    BACKUP_RETENTION_COUNT, retained
+                ),
+                size_bytes: backup.size_bytes,
+                overridable: true,
+            }
+        } else {
+            StartupBackupDirState::Cleanable {
+                timestamp_ms: backup.timestamp_ms,
+                files: backup.files,
+                size_bytes: backup.size_bytes,
+            }
+        };
+        results.push(StartupBackupScannedEntry {
+            path: backup.path,
+            dir_name: backup.dir_name,
+            state,
+        });
+    }
+    Ok(results)
+}
+
+fn remove_empty_dirs_bottom_up(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if !crate::fs_util::is_symlink_or_reparse_point(&meta) && meta.is_dir() {
+            remove_empty_dirs_bottom_up(&path)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+fn startup_backup_lease_reference(config_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let marker = config_dir.join("codex-lease.json");
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+            Err("运行时租约文件状态异常，已保护启动备份".to_string())
+        }
+        Ok(_) => {
+            let bytes =
+                fs::read(&marker).map_err(|error| format!("无法读取运行时租约文件：{error}"))?;
+            let lease: RuntimeConfigLease = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("运行时租约文件无法解析：{error}"))?;
+            Ok(Some(lease.backup_dir))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法核对运行时租约文件：{error}")),
+    }
+}
+
+fn startup_backup_block_reason(
+    lock_busy: bool,
+    lease_reference: &Result<Option<PathBuf>, String>,
+    path: &Path,
+) -> Option<String> {
+    if lock_busy {
+        return Some("运行时配置锁正在被占用，等待启动或修复任务结束".to_string());
+    }
+    match lease_reference {
+        Err(reason) => Some(reason.clone()),
+        Ok(Some(reference)) if crate::fs_util::managed_paths_overlap(reference, path) => {
+            Some("该启动配置备份已被恢复流程引用".to_string())
+        }
+        Ok(_) => None,
+    }
+}
+
+fn acquire_startup_backup_cleanup_lock(config_dir: &Path) -> Result<RuntimeConfigLock, String> {
+    let lock_path = config_dir.join(CODEY_RUNTIME_CONFIG_LOCK_FILE);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.is_file() && !crate::fs_util::is_symlink_or_reparse_point(&meta) => {}
+        Ok(_) => return Err("运行时配置锁路径不是普通文件".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("无法核对运行时配置锁：{error}")),
+    }
+    let lock = RuntimeConfigLock::acquire_with_timeout(
+        &config_dir.join("codex-lease.json"),
+        Duration::from_millis(500),
+    )
+    .map_err(|error| format!("无法获取运行时配置锁：{error}"))?;
+    let metadata = crate::fs_util::ensure_managed_non_symlink_path(config_dir, &lock_path)
+        .map_err(|error| format!("无法复核运行时配置锁：{error}"))?;
+    if !metadata.is_file() || !crate::fs_util::locked_file_matches_path(&lock.file, &lock_path) {
+        return Err("运行时配置锁已被替换".to_string());
+    }
+    Ok(lock)
+}
+
+/// 在持有运行时配置锁且租约没有引用目标时执行手动清理。
+pub(crate) fn with_startup_backup_unreferenced<T>(
+    config_dir: &Path,
+    target: &Path,
+    action: impl FnOnce() -> T,
+) -> Result<T, String> {
+    if target.parent() != Some(config_dir.join("codex-backups").as_path()) {
+        return Err("目标不在受管启动配置备份目录内".to_string());
+    }
+    if target
+        .file_name()
+        .is_some_and(|name| crate::storage_cleanup::excluded_cleanup_name(&name.to_string_lossy()))
+    {
+        return Err("该路径必须保留".to_string());
+    }
+    let _lock = acquire_startup_backup_cleanup_lock(config_dir)?;
+    if let Some(reason) =
+        startup_backup_block_reason(false, &startup_backup_lease_reference(config_dir), target)
+    {
+        return Err(reason);
+    }
+    let meta = crate::fs_util::ensure_managed_non_symlink_path(config_dir, target)
+        .map_err(|error| format!("路径核验未通过：{error}"))?;
+    if meta.is_dir() {
+        collect_backup_tree_files(config_dir, target, &mut Vec::new(), &mut 0)?;
+    } else if !meta.is_file() {
+        return Err("备份路径包含特殊文件，保留原状".to_string());
+    }
+    Ok(action())
+}
+
+/// 在持有 `RuntimeConfigLock` 下重新核对租约引用、最近 5 份保留集与全部文件指纹后删除旧启动配置备份。
+pub(crate) fn delete_verified_startup_backup_at(
+    config_dir: &Path,
+    backup_dir: &Path,
+    expected_files: &[(PathBuf, crate::fs_util::FileFingerprint)],
+) -> std::io::Result<StartupBackupDeleteOutcome> {
+    let backup_root = config_dir.join("codex-backups");
+    if backup_dir.parent() != Some(backup_root.as_path())
+        || parse_startup_backup_dir_timestamp(backup_dir).is_none()
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "目标不在受管启动配置备份目录内".to_string(),
+        ));
+    }
+    let _lock = match acquire_startup_backup_cleanup_lock(config_dir) {
+        Ok(lock) => lock,
+        Err(reason) => return Ok(StartupBackupDeleteOutcome::Skipped(reason)),
+    };
+    match crate::fs_util::ensure_managed_non_symlink_path(config_dir, backup_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "备份路径已不再是普通目录".to_string(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "该启动配置备份已不存在".to_string(),
+            ));
+        }
+        Err(error) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(format!(
+                "路径核验未通过：{error}"
+            )));
+        }
+    }
+
+    let lease_reference = startup_backup_lease_reference(config_dir);
+    if let Some(reason) = startup_backup_block_reason(false, &lease_reference, backup_dir) {
+        return Ok(StartupBackupDeleteOutcome::Skipped(reason));
+    }
+
+    let mut current_valid = Vec::<(u128, String, PathBuf)>::new();
+    for entry in fs::read_dir(&backup_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        if let Some(ts) = parse_startup_backup_dir_timestamp(&path)
+            && startup_backup_block_reason(false, &lease_reference, &path).is_none()
+            && collect_backup_tree_files(config_dir, &path, &mut Vec::new(), &mut 0).is_ok()
+        {
+            current_valid.push((ts, entry.file_name().to_string_lossy().into_owned(), path));
+        }
+    }
+    current_valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    if current_valid
+        .iter()
+        .take(BACKUP_RETENTION_COUNT)
+        .any(|(_, _, path)| path == backup_dir)
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "该副本当前位于最近 5 份保留窗口内，已跳过".to_string(),
+        ));
+    }
+
+    let mut actual_files = Vec::new();
+    let mut _total = 0u64;
+    if let Err(reason) =
+        collect_backup_tree_files(config_dir, backup_dir, &mut actual_files, &mut _total)
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(reason));
+    }
+    actual_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected_sorted = expected_files.to_vec();
+    expected_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    if actual_files != expected_sorted {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "扫描后该启动配置备份内容已发生变化".to_string(),
+        ));
+    }
+
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+    for (file_path, expected_fp) in &expected_sorted {
+        let meta = crate::fs_util::ensure_managed_non_symlink_path(config_dir, file_path)?;
+        if crate::fs_util::FileFingerprint::from_metadata(&meta) != *expected_fp {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "删除前复核发现备份文件已变化".to_string(),
+            ));
+        }
+        fs::remove_file(file_path)?;
+        freed_bytes = freed_bytes.saturating_add(meta.len());
+        removed_files += 1;
+    }
+    remove_empty_dirs_bottom_up(backup_dir)?;
+    Ok(StartupBackupDeleteOutcome::Cleaned {
+        freed_bytes,
+        removed_files,
+    })
+}
 
 /// Best-effort retention for the launch backup root: keeps the newest few
 /// `{timestamp}-{pid}` run directories plus any directory a live lease still

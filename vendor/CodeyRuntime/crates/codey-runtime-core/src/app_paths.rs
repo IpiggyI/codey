@@ -223,7 +223,9 @@ pub fn find_macos_codex_app(search_roots: &[PathBuf]) -> Option<PathBuf> {
 
 pub fn find_macos_codex_app_default() -> Option<PathBuf> {
     let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+    if let Some(home) =
+        crate::std_ext::directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+    {
         roots.push(home.join("Applications"));
     }
     find_macos_codex_app(&roots)
@@ -1326,6 +1328,20 @@ pub fn packaged_app_full_name(app_dir: &Path) -> Option<String> {
     packaged_app_full_name_with_context(app_dir, &AppValidationContext::default())
         .ok()
         .flatten()
+}
+
+/// 提取已保存路径（应用目录或包内主程序文件）对应的 Windows Store 包全名。
+pub fn packaged_selection_full_name(path: &Path) -> Option<String> {
+    if let Some(name) = packaged_app_full_name(path) {
+        return Some(name);
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let (parent, file_name) = trimmed.rsplit_once('/')?;
+    if !parent.is_empty() && is_supported_app_executable_name(file_name) {
+        return packaged_app_full_name(Path::new(parent));
+    }
+    None
 }
 
 fn packaged_app_full_name_with_context(

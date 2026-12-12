@@ -62,11 +62,12 @@ async fn refresh_current_renderer(
 
 pub(crate) async fn hot_reload_runtime_models(state: &Arc<AppState>) -> ModelHotReloadOutcome {
     let _operation = state.runtime_operation.lock().await;
-    hot_reload_runtime_models_locked(state).await
+    hot_reload_runtime_models_locked(state, None).await
 }
 
 pub(crate) async fn hot_reload_runtime_models_locked(
     state: &Arc<AppState>,
+    config_snapshot: Option<&CodeyConfig>,
 ) -> ModelHotReloadOutcome {
     let _delivery = state.model_delivery_lock.lock().await;
     if state.is_shutting_down() {
@@ -75,7 +76,10 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     let Some(runtime) = state.runtime.lock().await.clone() else {
         return ModelHotReloadOutcome::default();
     };
-    let config = state.config.read().await.clone();
+    let config = match config_snapshot {
+        Some(config) => config.clone(),
+        None => state.config.read().await.clone(),
+    };
     if !runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, &config) {
         return ModelHotReloadOutcome::default();
     }

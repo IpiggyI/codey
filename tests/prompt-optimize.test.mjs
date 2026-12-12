@@ -1932,3 +1932,242 @@ test("resolves ProseMirror view on a child .ProseMirror inside a textbox wrapper
   assert.deepEqual(dispatched, [{ text: "子级回写成功", from: 0, to: 12 }]);
 });
 
+test("refreshButton reads composer text at most once without pending optimizations and skips edited drafts", async () => {
+  let resolveOptimization;
+  const optimizeResult = new Promise((resolve) => {
+    resolveOptimization = resolve;
+  });
+  const env = createEnvironment({
+    enabled: false,
+    apiKeyConfigured: true,
+    initialText: "原始草稿",
+    optimizeResult,
+  });
+  await flush();
+
+  let currentText = "原始草稿";
+  let reads = 0;
+  let writes = 0;
+  Object.defineProperty(env.textarea, "innerText", {
+    configurable: true,
+    get() {
+      reads += 1;
+      return currentText;
+    },
+    set(value) {
+      writes += 1;
+      currentText = value;
+    },
+  });
+
+  env.setConfig({
+    promptOptimization: { enabled: true, apiKeyConfigured: true },
+  });
+  env.emitConfigChanged();
+  await flush();
+  assert.equal(
+    reads,
+    1,
+    "首次绑定输入框时无待恢复结果，refreshButton 仅在 updateButtonState 读取一次文本",
+  );
+
+  // 同一输入框的重新扫描在无 pending 结果时不得触发额外的草稿读取。
+  reads = 0;
+  const extraControl = new FakeElement("button");
+  env.toolbar.appendChild(extraControl);
+  env.emitMutation([
+    {
+      type: "childList",
+      target: env.toolbar,
+      addedNodes: [extraControl],
+      removedNodes: [],
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 0, "无 pending 优化时重扫同一输入框不得重复读取文本");
+
+  const button = env.getElementById("codey-prompt-optimize-button");
+  button.dispatchEvent({
+    type: "click",
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-2",
+  );
+  resolveOptimization({ optimized: "优化后的草稿" });
+  await flush();
+  assert.equal(writes, 0, "切到其他会话时不得覆盖当前输入框");
+
+  // 返回原会话前草稿已被修改：命中 pending 时只读取一次校验文本，且不得覆盖新草稿。
+  currentText = "用户已编辑的新草稿";
+  reads = 0;
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-1",
+  );
+  env.emitMutation([
+    {
+      type: "attributes",
+      target: env.anchor,
+      attributeName: "data-above-composer-conversation-id",
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 1, "命中 pending 优化时只读取一次草稿做一致性校验");
+  assert.equal(writes, 0);
+  assert.equal(currentText, "用户已编辑的新草稿");
+});
+
+test("mounts before the model picker when the permissions control only carries data-composer-navigation-target across arbitrary locales", async () => {
+  for (const label of ["请求批准", "帮我批准", "自定义", "要求核准", "権限を変更"]) {
+    const env = createEnvironment({
+      enabled: true,
+      apiKeyConfigured: true,
+      anchors: false,
+      newChatComposer: true,
+    });
+    env.accessButton.setAttribute("data-composer-navigation-target", "permissions");
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.modelButton.removeAttribute("aria-label");
+    env.modelButton.removeAttribute("title");
+    env.modelButton.textContent = "Sol 极高";
+    await flush();
+
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.ok(button, `button should mount for permissions target label "${label}"`);
+    assert.equal(button.style.display, "inline-flex");
+    assert.equal(button.parentElement, env.toolbar);
+    assert.equal(env.modelButton.previousElementSibling, button);
+    assert.equal(env.snapshot().hasInput, true);
+  }
+});
+
+test("never anchors on controls tagged with other composer navigation targets or model-picker view toggles", async () => {
+  const variants = [
+    { name: "untagged control", attributes: [], expectsCompeting: true },
+    {
+      name: "permissions navigation target",
+      attributes: [["data-composer-navigation-target", "permissions"]],
+      expectsCompeting: false,
+    },
+    {
+      name: "environment navigation target",
+      attributes: [["data-composer-navigation-target", "environment"]],
+      expectsCompeting: false,
+    },
+    {
+      name: "model picker view toggle",
+      attributes: [["data-model-picker-view-toggle", "true"]],
+      expectsCompeting: false,
+    },
+  ];
+  for (const variant of variants) {
+    const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+    // 位置比模型按钮更靠右、文字像模型取值，未打标时会赢得锚点。
+    const competingButton = new FakeElement("button", {
+      rect: {
+        bottom: 290,
+        height: 36,
+        left: 600,
+        right: 790,
+        top: 254,
+        width: 190,
+      },
+    });
+    competingButton.textContent = "Auto";
+    competingButton.setAttribute("aria-haspopup", "menu");
+    for (const [name, value] of variant.attributes) {
+      competingButton.setAttribute(name, value);
+    }
+    env.toolbar.insertBefore(competingButton, env.microphoneButton);
+    const originalQuery = env.scope.querySelectorAll;
+    env.scope.querySelectorAll = (selector) =>
+      selector === "button, [role='button']"
+        ? [
+            env.accessButton,
+            env.modelButton,
+            competingButton,
+            env.microphoneButton,
+            env.sendButton,
+          ]
+        : originalQuery(selector);
+
+    await flush();
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.ok(button, `${variant.name}: button should mount`);
+    assert.equal(button.style.display, "inline-flex");
+    assert.equal(
+      competingButton.previousElementSibling === button,
+      variant.expectsCompeting,
+      `${variant.name}: anchor choice`,
+    );
+    assert.equal(
+      env.modelButton.previousElementSibling === button,
+      !variant.expectsCompeting,
+      `${variant.name}: model picker anchor`,
+    );
+  }
+});
+
+test("anchors on the control tagged data-composer-navigation-target='reasoning' even when its label carries no model hint", async () => {
+  const mount = async (tagged) => {
+    const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+    env.modelButton.removeAttribute("aria-label");
+    env.modelButton.removeAttribute("title");
+    env.modelButton.textContent = "ハイ";
+    if (tagged) env.modelButton.setAttribute("data-composer-navigation-target", "reasoning");
+    await flush();
+    return env;
+  };
+  const tagged = await mount(true);
+  const taggedButton = tagged.getElementById("codey-prompt-optimize-button");
+  assert.ok(taggedButton);
+  assert.equal(taggedButton.style.display, "inline-flex");
+  assert.equal(tagged.modelButton.previousElementSibling, taggedButton);
+
+  const untagged = await mount(false);
+  assert.equal(untagged.getElementById("codey-prompt-optimize-button")?.style.display ?? "none", "none");
+});
+
+test("localized permission labels still count as composer action context for the new-chat fallback", async () => {
+  for (const label of ["请求批准", "帮我批准", "Approve for me", "要求核准", "完全存取", "唯讀"]) {
+    const env = createEnvironment({
+      enabled: true,
+      apiKeyConfigured: true,
+      anchors: false,
+      newChatComposer: true,
+    });
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.modelButton.removeAttribute("aria-label");
+    env.modelButton.removeAttribute("title");
+    env.modelButton.textContent = "Sol 极高";
+    await flush();
+
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.ok(button, `button should mount next to the model picker for label "${label}"`);
+    assert.equal(button.style.display, "inline-flex");
+    assert.equal(env.modelButton.previousElementSibling, button);
+    assert.equal(env.snapshot().hasInput, true);
+  }
+
+  // 只有设置面板里的「自定义」按钮时没有输入框操作上下文。
+  const settingsOnly = createEnvironment({
+    enabled: true,
+    apiKeyConfigured: true,
+    anchors: false,
+    composerDom: false,
+    settingsPanel: true,
+    onlySettingsPanel: true,
+  });
+  settingsOnly.settingsToneControl.textContent = "自定义";
+  await flush();
+  assert.equal(settingsOnly.getElementById("codey-prompt-optimize-button"), null);
+  assert.equal(settingsOnly.snapshot().hasInput, false);
+});

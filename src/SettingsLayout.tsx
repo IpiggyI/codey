@@ -1,7 +1,8 @@
-import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   IconBook2,
   IconCpu,
+  IconDatabaseExport,
   IconLayoutDashboard,
   IconServer,
   IconSparkles,
@@ -17,6 +18,7 @@ const SETTINGS_PAGES = [
   { id: "subagents", title: "子代理优化", icon: IconUsersGroup, group: "核心配置" },
   { id: "mcp", title: "MCP 管理", icon: IconServer, group: "扩展生态" },
   { id: "skills", title: "Skill 管理", icon: IconBook2, group: "扩展生态" },
+  { id: "storageCleanup", title: "存储清理", icon: IconDatabaseExport, group: "系统维护" },
 ] as const;
 
 const SETTINGS_GROUPS = [...new Set(SETTINGS_PAGES.map((page) => page.group))];
@@ -44,6 +46,8 @@ type SettingsLayoutProps = {
   sidebarFooter?: ReactNode;
   /** 浮在内容区底部的操作条，例如未保存更改提示。 */
   contentFooter?: ReactNode;
+  /** 外部请求切换到指定页面；每次请求递增 seq，同一页面也能重复触发。 */
+  navigationRequest?: { page: SettingsPageId; seq: number } | null;
 };
 
 function SettingsPageContent({ children, labelledBy }: {
@@ -66,7 +70,7 @@ function SettingsPageContent({ children, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, hidden = false }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, hidden = false, navigationRequest }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
@@ -77,6 +81,11 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
     setVisitedPages((visited) => visited.has(page) ? visited : new Set([...visited, page]));
     setActivePage(page);
   }
+
+  useEffect(() => {
+    if (!navigationRequest) return;
+    selectPage(navigationRequest.page);
+  }, [navigationRequest]);
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (!MENU_NAVIGATION_KEYS.has(event.key)) return;

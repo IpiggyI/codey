@@ -91,7 +91,10 @@ class FakeElement extends FakeElementCore {
 }
 
 function loadInjection({
+  beforeRun,
   bridge,
+  disposeBrowserSidebarConversation,
+  sharedRuntime,
   sessionController,
   localManager,
   codexAssets,
@@ -321,7 +324,27 @@ function loadInjection({
       return dispatcher(signal, payload);
     };
   }
+  if (sharedRuntime) window.__codeySharedRuntime = sharedRuntime;
   window.window = window;
+  if (typeof beforeRun === "function") {
+    beforeRun({
+      actionBar,
+      archiveButton,
+      archiveTooltip,
+      body,
+      document,
+      hoverCard,
+      newTaskButton,
+      pinButton,
+      project,
+      tasksActionBar,
+      tasksOptionsButton,
+      tasksSection,
+      tasksToggle,
+      thread,
+      window,
+    });
+  }
   const MutationObserver = class {
     observe() {}
   };
@@ -337,7 +360,12 @@ function loadInjection({
     }
   }
 
+  const disposedConversations = [];
   const context = {
+    __codeyDisposeBrowserSidebarConversation(id) {
+      disposedConversations.push(id);
+      return disposeBrowserSidebarConversation?.(id);
+    },
     Blob,
     CustomEvent,
     Date: FakeDate,
@@ -391,6 +419,7 @@ function loadInjection({
     pinWrapper,
     rootFiber,
     bridgeCalls,
+    disposedConversations,
     dispatcherCalls,
     reinstall: () => vm.runInNewContext(source, context),
     reloadCalls,
@@ -1260,6 +1289,38 @@ test("destroys the residual browser webview only for the deleted session", async
   assert.equal(target.container.parentElement, null);
   assert.equal(survivor.container.parentElement, runtime.document.body);
   assert.equal(survivor.webview.stopped, 0);
+  assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
+});
+
+test("cleanupDeletedSessionWebviews purges internal browser sidebar state for normalized conversation ids even when DOM webview is absent or hook throws", () => {
+  const runtime = loadInjection({
+    disposeBrowserSidebarConversation(id) {
+      if (id === "conv-throw") throw new Error("sidebar store error");
+    },
+  });
+  const mountedBrowser = appendBrowserWebview(runtime.document.body, "conv-mounted", "tab-1");
+  const survivorBrowser = appendBrowserWebview(runtime.document.body, "conv-keep", "tab-2");
+
+  assert.equal(runtime.window.__codeyCleanupDeletedSessionWebviews(["", "   ", null]), 0);
+  assert.deepEqual(runtime.disposedConversations, []);
+
+  const removedCount = runtime.window.__codeyCleanupDeletedSessionWebviews([
+    "local:conv-throw",
+    "local:conv-mounted",
+    "conv-mounted",
+    "local:conv-headless",
+  ]);
+
+  assert.equal(removedCount, 1);
+  assert.equal(mountedBrowser.webview.stopped, 1);
+  assert.equal(mountedBrowser.webview.parentElement, null);
+  assert.equal(mountedBrowser.container.parentElement, null);
+  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.deepEqual(runtime.disposedConversations, [
+    "conv-throw",
+    "conv-mounted",
+    "conv-headless",
+  ]);
 });
 
 test("keeps the browser webview when the session deletion fails", async () => {
@@ -1400,4 +1461,556 @@ test("destroys browser webviews of threads removed through the native batch dele
   assert.equal(batchB.webview.stopped, 1);
   assert.equal(keep.container.parentElement, runtime.document.body);
   assert.equal(keep.webview.stopped, 0);
+});
+
+// 夹具默认走带提示层的归档按钮；这组按钮定位测试显式使用直接归档的行布局。
+const loadDirectInjection = (options = {}) => loadInjection({ directArchiveButton: true, ...options });
+
+test("findArchiveControl installs export and delete buttons in zh-TW/zh-HK (including unarchive titles mentioning pin) without matching Pin", () => {
+  for (const [pinLabel, archiveLabel] of [
+    ["釘選對話", "封存對話"],
+    ["固定對話", "取消封存 釘選功能測試"],
+  ]) {
+    const runtime = loadDirectInjection({
+      withPinButton: true,
+      beforeRun({ archiveButton, pinButton }) {
+        pinButton.setAttribute("aria-label", pinLabel);
+        archiveButton.setAttribute("aria-label", archiveLabel);
+      },
+    });
+    const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
+    assert.ok(exportButton, `expected export button for "${archiveLabel}"`);
+    assert.ok(deleteButton, `expected delete button for "${archiveLabel}"`);
+    assert.deepEqual(runtime.actionBar.children, [
+      runtime.pinButton,
+      exportButton,
+      runtime.archiveButton,
+      deleteButton,
+    ]);
+  }
+});
+
+test("findArchiveControl identifies Archive in arbitrary locales via semantic attributes, 545555 ep Fiber, archived actions Fiber, and intl message IDs without leaking TaskRowLayout.onArchive onto Pin", () => {
+  // 1. Real 545555 TaskRowLayout + ifdJ.z (Pin) + ep (Archive) Fiber structure in Japanese.
+  const fiberRuntime = loadDirectInjection({
+    withPinButton: true,
+    beforeRun({ archiveButton, pinButton, thread }) {
+      pinButton.setAttribute("aria-label", "チャットを固定");
+      archiveButton.setAttribute("aria-label", "チャットをアーカイブ");
+      const taskRowLayoutFiber = {
+        memoizedProps: {
+          archiveAriaLabel: "チャットをアーカイブ",
+          dataAttributes: { "data-app-action-sidebar-thread-row": "" },
+          indicatorHoverNode: {},
+          onArchive: () => {},
+          statusState: { type: "idle" },
+        },
+        return: null,
+        stateNode: null,
+      };
+      const threadDomFiber = {
+        memoizedProps: {},
+        return: taskRowLayoutFiber,
+        stateNode: thread,
+      };
+      // Pin button sits inside ifdJ.z ({ isPinned, onPin, onUnpin }) below TaskRowLayout.
+      pinButton.__reactFiber$test = {
+        memoizedProps: { "aria-label": "チャットを固定" },
+        return: {
+          memoizedProps: { isPinned: false, onPin: () => {}, onUnpin: () => {} },
+          return: threadDomFiber,
+        },
+      };
+      // Archive button sits inside ep ({ onArchive, archiveAriaLabel, useStableTrailingRail }).
+      archiveButton.__reactFiber$test = {
+        memoizedProps: { "aria-label": "チャットをアーカイブ" },
+        return: {
+          memoizedProps: { className: "trailing" },
+          return: {
+            memoizedProps: {
+              archiveAriaLabel: "チャットをアーカイブ",
+              onArchive: () => {},
+              useStableTrailingRail: true,
+            },
+            return: threadDomFiber,
+          },
+        },
+      };
+    },
+  });
+  assert.deepEqual(fiberRuntime.actionBar.children, [
+    fiberRuntime.pinButton,
+    fiberRuntime.thread.querySelector("[data-codey-session-export]"),
+    fiberRuntime.archiveButton,
+    fiberRuntime.thread.querySelector("[data-codey-session-delete]"),
+  ]);
+
+  // 2. Archived row gBBY.q actions Fiber (`thread-unarchive-action`) in German.
+  const unarchiveRuntime = loadDirectInjection({
+    beforeRun({ archiveButton }) {
+      archiveButton.setAttribute("aria-label", "Chat wiederherstellen");
+      archiveButton.__reactFiber$test = {
+        key: "thread-unarchive-action",
+        memoizedProps: { "aria-label": "Chat wiederherstellen" },
+        return: {
+          memoizedProps: {
+            actions: [
+              { id: "thread-unarchive-action", ariaLabel: "Chat wiederherstellen", onClick: () => {} },
+            ],
+          },
+          return: null,
+        },
+      };
+    },
+  });
+  assert.ok(unarchiveRuntime.thread.querySelector("[data-codey-session-export]"));
+  assert.ok(unarchiveRuntime.thread.querySelector("[data-codey-session-delete]"));
+
+  // 3. Semantic attribute (`data-testid`) and shared runtime intl ID (`sidebarElectron.archiveThread`).
+  const attrRuntime = loadDirectInjection({
+    withPinButton: true,
+    beforeRun({ archiveButton, pinButton }) {
+      pinButton.setAttribute("aria-label", "Anheften");
+      archiveButton.setAttribute("aria-label", "Archivieren");
+      archiveButton.setAttribute("data-testid", "archive-thread");
+    },
+  });
+  assert.deepEqual(attrRuntime.actionBar.children, [
+    attrRuntime.pinButton,
+    attrRuntime.thread.querySelector("[data-codey-session-export]"),
+    attrRuntime.archiveButton,
+    attrRuntime.thread.querySelector("[data-codey-session-delete]"),
+  ]);
+
+  const intlRuntime = loadDirectInjection({
+    withPinButton: true,
+    sharedRuntime: {
+      reactInternalGraphIncludes(element, predicate) {
+        return element.getAttribute("aria-label") === "Archivieren"
+          && predicate("sidebarElectron.archiveThread");
+      },
+    },
+    beforeRun({ archiveButton, pinButton }) {
+      pinButton.setAttribute("aria-label", "Anheften");
+      archiveButton.setAttribute("aria-label", "Archivieren");
+    },
+  });
+  assert.deepEqual(intlRuntime.actionBar.children, [
+    intlRuntime.pinButton,
+    intlRuntime.thread.querySelector("[data-codey-session-export]"),
+    intlRuntime.archiveButton,
+    intlRuntime.thread.querySelector("[data-codey-session-delete]"),
+  ]);
+});
+
+test("findArchiveControl supports safe trailing action-slot fallback in arbitrary locales and rejects Pin-only, Confirm, and menu buttons", () => {
+  // Trailing action slot (545555 `q` / `ep` structure) with Japanese label and no Fiber.
+  const trailingRuntime = loadDirectInjection({
+    beforeRun({ actionBar, archiveButton, thread }) {
+      actionBar.setAttribute(
+        "class",
+        "actionSlot-abc123 absolute end-0 top-0 z-10 flex items-center justify-end group-hover:opacity-100",
+      );
+      archiveButton.setAttribute("aria-label", "チャットをアーカイブ");
+      const leadingPinSlot = new FakeElement("div", { class: "flex w-4 shrink-0 items-center justify-center" });
+      const leadingPin = new FakeElement("button", { "aria-label": "チャットを固定" });
+      leadingPinSlot.appendChild(leadingPin);
+      thread.insertBefore(leadingPinSlot, thread.children[0]);
+    },
+  });
+  assert.ok(trailingRuntime.thread.querySelector("[data-codey-session-export]"));
+  assert.ok(trailingRuntime.thread.querySelector("[data-codey-session-delete]"));
+  assert.deepEqual(trailingRuntime.actionBar.children, [
+    trailingRuntime.thread.querySelector("[data-codey-session-export]"),
+    trailingRuntime.archiveButton,
+    trailingRuntime.thread.querySelector("[data-codey-session-delete]"),
+  ]);
+
+  // Row with ONLY a Pin button, Confirm button, or dropdown menu trigger must NOT inject export/delete.
+  for (const setupNonArchive of [
+    ({ actionBar, archiveButton }) => {
+      archiveButton.remove();
+      const pinOnly = new FakeElement("button", { "aria-label": "チャットを固定" });
+      pinOnly.__reactFiber$test = {
+        memoizedProps: {},
+        return: { memoizedProps: { isPinned: true, onPin: () => {}, onUnpin: () => {} }, return: null },
+      };
+      actionBar.appendChild(pinOnly);
+    },
+    ({ actionBar, archiveButton }) => {
+      actionBar.setAttribute("class", "actionSlot-abc123 absolute end-0 top-0 flex justify-end group-hover:opacity-100");
+      archiveButton.setAttribute("aria-label", "確認");
+      archiveButton.textContent = "確認";
+    },
+    ({ actionBar, archiveButton }) => {
+      actionBar.setAttribute("class", "actionSlot-abc123 absolute end-0 top-0 flex justify-end group-hover:opacity-100");
+      archiveButton.setAttribute("aria-label", "オプション");
+      archiveButton.setAttribute("aria-haspopup", "menu");
+    },
+  ]) {
+    const runtime = loadDirectInjection({ beforeRun: setupNonArchive });
+    assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+    assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
+  }
+});
+
+test("findArchiveControl handles real Codex 364303 eV -> 134057 M.q Fiber trees across all pin/menu/retainArchive combinations", () => {
+  // Helper mirroring Codex 364303 `eV` -> 134057 `M.q` -> Tooltip (with key=action.id) -> Button -> <button>.
+  const attachEvButtonFiber = (button, { key = null, tooltipWraps = 2, mqFiber, ekProps = null }) => {
+    let parent = mqFiber;
+    if (ekProps) {
+      parent = { memoizedProps: ekProps, return: mqFiber };
+    } else if (key) {
+      parent = { key, memoizedProps: { content: button.getAttribute("aria-label") }, return: mqFiber };
+      for (let i = 1; i < tooltipWraps; i += 1) {
+        parent = { memoizedProps: { asChild: true }, return: parent };
+      }
+    }
+    button.__reactFiber$test = {
+      memoizedProps: { "aria-label": button.getAttribute("aria-label") },
+      return: {
+        memoizedProps: { size: "3xs", uniform: true },
+        return: parent,
+      },
+    };
+  };
+
+  // (a) pinAction + archive (trailingAction: null) in BOTH EN and Japanese (and with archiveAriaLabel omitted like eH):
+  //     must pick thread-primary-action and NEVER mount beside thread-pin-action.
+  for (const scenario of [
+    { pinLabel: "Pin chat", archiveLabel: "Archive chat", archiveAriaLabel: "Archive chat", withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: "チャットをアーカイブ", withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: undefined, withKeys: true },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", archiveAriaLabel: "チャットをアーカイブ", withKeys: false },
+  ]) {
+    const runtime = loadDirectInjection({
+      withPinButton: true,
+      beforeRun({ archiveButton, pinButton, thread }) {
+        pinButton.setAttribute("aria-label", scenario.pinLabel);
+        archiveButton.setAttribute("aria-label", scenario.archiveLabel);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: scenario.archiveAriaLabel,
+            getMenuItems: undefined,
+            pinAction: { ariaLabel: scenario.pinLabel, isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: false,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: scenario.pinLabel, onClick: () => {} },
+              { id: "thread-primary-action", ariaLabel: scenario.archiveLabel, onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: null,
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, {
+          key: scenario.withKeys ? "thread-pin-action" : null,
+          mqFiber,
+        });
+        attachEvButtonFiber(archiveButton, {
+          key: scenario.withKeys ? "thread-primary-action" : null,
+          tooltipWraps: 4,
+          mqFiber,
+        });
+      },
+    });
+    const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
+    assert.ok(exportButton, `expected export button in eV combo (a) (${scenario.archiveLabel})`);
+    assert.ok(deleteButton, `expected delete button in eV combo (a) (${scenario.archiveLabel})`);
+    assert.deepEqual(runtime.actionBar.children, [
+      runtime.pinButton,
+      exportButton,
+      runtime.archiveButton,
+      deleteButton,
+    ]);
+  }
+
+  // (b) pinAction + getMenuItems + retainArchiveAction: true (non-null trailingAction containing MoreActionsButton)
+  //     in EN and Japanese -> must pick thread-primary-action, never Pin or MoreActions.
+  for (const scenario of [
+    { pinLabel: "Pin chat", archiveLabel: "Archive chat", moreLabel: "More actions" },
+    { pinLabel: "チャットを固定", archiveLabel: "チャットをアーカイブ", moreLabel: "その他の操作" },
+  ]) {
+    let moreButton;
+    const runtime = loadDirectInjection({
+      withPinButton: true,
+      beforeRun({ actionBar, archiveButton, pinButton, thread }) {
+        pinButton.setAttribute("aria-label", scenario.pinLabel);
+        archiveButton.setAttribute("aria-label", scenario.archiveLabel);
+        moreButton = new FakeElement("button", {
+          "aria-haspopup": "menu",
+          "aria-label": scenario.moreLabel,
+        });
+        actionBar.appendChild(moreButton);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: scenario.archiveLabel,
+            getMenuItems: () => [],
+            pinAction: { ariaLabel: scenario.pinLabel, isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: true,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: scenario.pinLabel, onClick: () => {} },
+              { id: "thread-primary-action", ariaLabel: scenario.archiveLabel, onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: { type: "Fragment", props: { children: [{}, null] } },
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, { key: "thread-pin-action", mqFiber });
+        attachEvButtonFiber(archiveButton, { key: "thread-primary-action", tooltipWraps: 3, mqFiber });
+        attachEvButtonFiber(moreButton, {
+          mqFiber,
+          ekProps: { ariaLabel: scenario.moreLabel, getItems: () => [], onBeforeOpen: () => {} },
+        });
+      },
+    });
+    const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
+    assert.ok(exportButton, `expected export button in eV combo (b) (${scenario.archiveLabel})`);
+    assert.ok(deleteButton, `expected delete button in eV combo (b) (${scenario.archiveLabel})`);
+    assert.deepEqual(runtime.actionBar.children, [
+      runtime.pinButton,
+      exportButton,
+      runtime.archiveButton,
+      deleteButton,
+      moreButton,
+    ]);
+  }
+
+  // (c) pinAction + getMenuItems + retainArchiveAction: false (`actions: [thread-pin-action]`,
+  //     archiveAriaLabel still set on eV, trailingAction = MoreActionsButton) -> must return undefined
+  //     and NEVER mount export/delete beside Pin or MoreActions (even without aria-haspopup on MoreActions).
+  for (const withAriaHasPopup of [true, false]) {
+    const runtime = loadDirectInjection({
+      withPinButton: true,
+      beforeRun({ actionBar, archiveButton, pinButton, thread }) {
+        archiveButton.remove();
+        pinButton.setAttribute("aria-label", "チャットを固定");
+        const moreButton = new FakeElement("button", {
+          "aria-label": "その他の操作",
+          ...(withAriaHasPopup ? { "aria-haspopup": "menu" } : {}),
+        });
+        actionBar.appendChild(moreButton);
+        const evFiber = {
+          memoizedProps: {
+            archive: () => {},
+            archiveAriaLabel: "Archive chat",
+            getMenuItems: () => [],
+            pinAction: { ariaLabel: "チャットを固定", isPinned: false, save: async () => {} },
+            primaryAction: undefined,
+            retainArchiveAction: false,
+          },
+          return: { memoizedProps: {}, return: null, stateNode: thread },
+        };
+        const mqFiber = {
+          memoizedProps: {
+            actions: [
+              { id: "thread-pin-action", ariaLabel: "チャットを固定", onClick: () => {} },
+            ],
+            leadingAction: null,
+            trailingAction: { type: "ek" },
+          },
+          return: evFiber,
+        };
+        attachEvButtonFiber(pinButton, { key: "thread-pin-action", mqFiber });
+        attachEvButtonFiber(moreButton, { mqFiber });
+      },
+    });
+    assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+    assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
+  }
+});
+
+test("installTasksImportButton works in zh-TW/zh-HK, zh-CN, and arbitrary locales via aria-haspopup='menu' and React Fiber IDs", () => {
+  // 1. zh-TW/zh-HK and zh-CN localized labels & headings.
+  for (const scenario of [
+    { heading: "Tasks", localizedHeading: "對話", optionsLabel: "對話側邊欄選項", newLabel: "新對話" },
+    { heading: "Recents", localizedHeading: "聊天", optionsLabel: "聊天侧边栏选项", newLabel: "新聊天" },
+    { heading: "Chats", localizedHeading: "Chats", optionsLabel: "Chat sidebar options", newLabel: "New chat" },
+  ]) {
+    const runtime = loadDirectInjection({
+      beforeRun({ newTaskButton, tasksOptionsButton, tasksSection, tasksToggle }) {
+        tasksSection.setAttribute("data-app-action-sidebar-section-heading", scenario.heading);
+        tasksToggle.textContent = scenario.localizedHeading;
+        tasksOptionsButton.setAttribute("aria-label", scenario.optionsLabel);
+        tasksOptionsButton.setAttribute("class", "native-options-only");
+        newTaskButton.setAttribute("aria-label", scenario.newLabel);
+        newTaskButton.setAttribute("class", "native-new-chat-pill");
+      },
+    });
+    const importButton = runtime.tasksSection.querySelector("[data-codey-tasks-import]");
+    assert.ok(importButton, `expected tasks import button for ${scenario.optionsLabel}`);
+    assert.equal(importButton.getAttribute("class"), "native-new-chat-pill");
+    assert.deepEqual(runtime.tasksActionBar.children, [
+      importButton,
+      runtime.tasksOptionsButton,
+      runtime.newTaskButton,
+    ]);
+  }
+
+  // 2. Arbitrary locale (Japanese) via aria-haspopup="menu" + sibling non-menu action button.
+  const menuAttrRuntime = loadDirectInjection({
+    beforeRun({ newTaskButton, tasksOptionsButton, tasksSection, tasksToggle }) {
+      tasksSection.setAttribute("data-app-action-sidebar-section-heading", "Tasks");
+      tasksToggle.textContent = "チャット";
+      tasksOptionsButton.setAttribute("aria-label", "チャットサイドバーオプション");
+      tasksOptionsButton.setAttribute("aria-haspopup", "menu");
+      tasksOptionsButton.setAttribute("class", "native-options-only");
+      newTaskButton.setAttribute("aria-label", "新しいチャット");
+      newTaskButton.setAttribute("class", "native-ja-new-chat-pill");
+    },
+  });
+  const jaImportButton = menuAttrRuntime.tasksSection.querySelector("[data-codey-tasks-import]");
+  assert.ok(jaImportButton);
+  assert.equal(jaImportButton.getAttribute("class"), "native-ja-new-chat-pill");
+  assert.deepEqual(menuAttrRuntime.tasksActionBar.children, [
+    jaImportButton,
+    menuAttrRuntime.tasksOptionsButton,
+    menuAttrRuntime.newTaskButton,
+  ]);
+
+  // 3. Arbitrary locale (German) via React Fiber IDs without aria-haspopup="menu".
+  const fiberTasksRuntime = loadDirectInjection({
+    beforeRun({ newTaskButton, tasksOptionsButton, tasksSection, tasksToggle }) {
+      tasksSection.setAttribute("data-app-action-sidebar-section-heading", "Recents");
+      tasksToggle.textContent = "Chats";
+      tasksOptionsButton.setAttribute("aria-label", "Chat-Seitenleistenoptionen");
+      tasksOptionsButton.setAttribute("class", "native-options-only");
+      tasksOptionsButton.__reactFiber$test = {
+        memoizedProps: {},
+        return: {
+          memoizedProps: { id: "sidebarElectron.flatProjectSidebar.chatOptionsLabel" },
+          return: null,
+        },
+      };
+      newTaskButton.setAttribute("aria-label", "Neuer Chat");
+      newTaskButton.setAttribute("class", "native-de-new-chat-pill");
+      newTaskButton.__reactFiber$test = {
+        memoizedProps: {
+          children: { props: { id: "sidebarElectron.newThread" } },
+        },
+        return: null,
+      };
+    },
+  });
+  const deImportButton = fiberTasksRuntime.tasksSection.querySelector("[data-codey-tasks-import]");
+  assert.ok(deImportButton);
+  assert.equal(deImportButton.getAttribute("class"), "native-de-new-chat-pill");
+  assert.deepEqual(fiberTasksRuntime.tasksActionBar.children, [
+    deImportButton,
+    fiberTasksRuntime.tasksOptionsButton,
+    fiberTasksRuntime.newTaskButton,
+  ]);
+});
+
+test("dictation Enter shortcut preserves zh-HK/zh-TW/zh-CN Stop button and works in arbitrary locales via [data-dictation-recording-controls] and React Fiber IDs", () => {
+  // 1. zh-HK ("停止口述" + "結束聽寫並提交") and zh-TW ("停止聽寫" + "轉錄並傳送").
+  for (const [stopLabel, submitLabel] of [
+    ["停止口述", "結束聽寫並提交"],
+    ["停止聽寫", "轉錄並傳送"],
+    ["停止听写", "转录并发送"],
+  ]) {
+    const runtime = loadDirectInjection();
+    const bar = runtime.document.body.appendChild(new FakeElement("div", {
+      "data-dictation-recording-controls": "",
+    }));
+    const cancelButton = bar.appendChild(new FakeElement("button", { "aria-label": "取消聽寫" }));
+    const stopButton = bar.appendChild(new FakeElement("button", { "aria-label": stopLabel }));
+    const submitButton = bar.appendChild(new FakeElement("button", { "aria-label": submitLabel }));
+    let submitClicks = 0;
+    submitButton.addEventListener("click", () => { submitClicks += 1; });
+
+    // Enter on Stop dictation button must keep native stop-and-insert behavior.
+    runtime.document.activeElement = stopButton;
+    const stopEnter = runtime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: stopButton });
+    assert.equal(stopEnter.defaultPrevented, false, `Enter on "${stopLabel}" should not be hijacked`);
+    assert.equal(submitClicks, 0);
+
+    // Enter on Cancel button triggers Transcribe and send.
+    runtime.document.activeElement = cancelButton;
+    const cancelEnter = runtime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: cancelButton });
+    assert.equal(cancelEnter.defaultPrevented, true);
+    assert.equal(submitClicks, 1);
+  }
+
+  // 2. Arbitrary locale (German) via React Fiber IDs (`composer.dictation.submit.aria` / `composer.dictation.cancel.aria`).
+  const deRuntime = loadDirectInjection();
+  const deBar = deRuntime.document.body.appendChild(new FakeElement("div", {
+    "data-dictation-recording-controls": "",
+  }));
+  const deCancel = deBar.appendChild(new FakeElement("button", { "aria-label": "Diktat abbrechen" }));
+  const deStop = deBar.appendChild(new FakeElement("button", { "aria-label": "Diktat beenden" }));
+  deStop.__reactFiber$test = {
+    memoizedProps: {},
+    return: { memoizedProps: { content: { props: { id: "composer.dictation.cancel.aria" } } }, return: null },
+  };
+  const deSubmit = deBar.appendChild(new FakeElement("button", { "aria-label": "Transkribieren und senden" }));
+  deSubmit.__reactFiber$test = {
+    memoizedProps: {},
+    return: { memoizedProps: { content: { props: { id: "composer.dictation.submit.aria" } } }, return: null },
+  };
+  let deSubmitClicks = 0;
+  deSubmit.addEventListener("click", () => { deSubmitClicks += 1; });
+
+  deRuntime.document.activeElement = deStop;
+  const deStopEnter = deRuntime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: deStop });
+  assert.equal(deStopEnter.defaultPrevented, false);
+  assert.equal(deSubmitClicks, 0);
+
+  deRuntime.document.activeElement = deCancel;
+  const deCancelEnter = deRuntime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: deCancel });
+  assert.equal(deCancelEnter.defaultPrevented, true);
+  assert.equal(deSubmitClicks, 1);
+
+  // 3. Arbitrary locale (Japanese) scoped by [data-dictation-recording-controls] + [data-dictation-button="dictating"] without Fiber.
+  const jaRuntime = loadDirectInjection();
+  const jaBar = jaRuntime.document.body.appendChild(new FakeElement("div", {
+    "data-dictation-recording-controls": "",
+  }));
+  const jaCancel = jaBar.appendChild(new FakeElement("button", { "aria-label": "音声入力をキャンセル" }));
+  const jaWaveform = jaBar.appendChild(new FakeElement("button", {
+    "aria-label": "ライブ文字起こしを表示",
+    "aria-pressed": "false",
+  }));
+  jaWaveform.appendChild(new FakeElement("canvas"));
+  const jaStop = jaBar.appendChild(new FakeElement("button", {
+    "aria-label": "音声入力を停止",
+    "data-dictation-button": "dictating",
+  }));
+  const jaSubmit = jaBar.appendChild(new FakeElement("button", { "aria-label": "文字起こしして送信" }));
+  let jaSubmitClicks = 0;
+  jaSubmit.addEventListener("click", () => { jaSubmitClicks += 1; });
+
+  jaRuntime.document.activeElement = jaStop;
+  const jaStopEnter = jaRuntime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: jaStop });
+  assert.equal(jaStopEnter.defaultPrevented, false);
+  assert.equal(jaSubmitClicks, 0);
+
+  jaRuntime.document.activeElement = jaCancel;
+  const jaCancelEnter = jaRuntime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: jaCancel });
+  assert.equal(jaCancelEnter.defaultPrevented, true);
+  assert.equal(jaSubmitClicks, 1);
+
+  // 4. [data-dictation-recording-controls] without a submit button after Stop must NOT hijack Enter.
+  jaSubmit.remove();
+  const noSubmitEnter = jaRuntime.dispatchWindowEvent("keydown", { key: "Enter", keyCode: 13, target: jaCancel });
+  assert.equal(noSubmitEnter.defaultPrevented, false);
+  assert.equal(jaSubmitClicks, 1);
 });

@@ -285,10 +285,21 @@
   const isVisible = (element, cache = null) =>
     measureInput(element, cache)?.visible === true;
 
-  const controlLooksLikeComposerAction = (control) =>
-    /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问/i.test(
+  const isComposerNavigationControl = (control) =>
+    Boolean(
+      control?.getAttribute?.("data-composer-navigation-target") ||
+        control?.hasAttribute?.("data-model-picker-view-toggle") ||
+        control?.matches?.(
+          "[data-composer-navigation-target], [data-model-picker-view-toggle]",
+        ),
+    );
+
+  const controlLooksLikeComposerAction = (control) => {
+    if (isComposerNavigationControl(control)) return true;
+    return /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access|permissions?|approvals?|approve)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问|完全存取|权限|權限|存取權|审批|批准|核准|只读|唯讀/i.test(
       controlDescriptor(control),
     );
+  };
 
   const measureVisibleControl = (control, cache = null) => {
     if (!control || control === button) return null;
@@ -419,6 +430,28 @@
     if (rect.bottom <= inputRect.top) return Number.NEGATIVE_INFINITY;
     if (!controlIsNearInput(control, inputRect, measured)) {
       return Number.NEGATIVE_INFINITY;
+    }
+    // Codex tags the model and reasoning trigger "reasoning" and every other
+    // composer picker (permissions, plugins, environment, ...) with its own
+    // navigation target; the view toggle lives inside the model menu. Only the
+    // former is the model picker, whatever language its label is in.
+    const navigationTarget = control.getAttribute?.(
+      "data-composer-navigation-target",
+    );
+    if (
+      (navigationTarget && navigationTarget !== "reasoning") ||
+      control.hasAttribute?.("data-model-picker-view-toggle") ||
+      control.matches?.("[data-model-picker-view-toggle]")
+    ) {
+      return Number.NEGATIVE_INFINITY;
+    }
+    if (navigationTarget === "reasoning") {
+      return (
+        1_000_000 +
+        (control.getAttribute?.("aria-haspopup") ? 100_000 : 0) +
+        Math.max(0, rect.right) * 10 +
+        Math.min(rect.width, 500)
+      );
     }
     const descriptor = controlDescriptor(control);
     const visibleText = (typeof control.textContent === "string" ? control.textContent : "")
@@ -557,10 +590,11 @@
     }
     button.style.top = "";
     button.style.left = "";
+    const shouldSyncState = buttonHiddenWithoutTarget;
     buttonHiddenWithoutTarget = false;
     button.style.display = "inline-flex";
     button.dataset.codeyPromptOptimizeLayout = "model-picker";
-    updateButtonState();
+    if (shouldSyncState) updateButtonState();
   };
 
   const extractProseMirrorView = (node) => {
@@ -747,11 +781,14 @@
   };
 
   const applyPendingOptimization = (element) => {
-    if (!element) return false;
-    const context = captureComposerContext(element);
-    const pending = pendingOptimizations.get(context.key);
+    if (!element || pendingOptimizations.size === 0) return false;
+    const key = composerContextKey(
+      findComposerConversationId(element),
+      currentLocationKey(),
+    );
+    const pending = pendingOptimizations.get(key);
     if (!pending) return false;
-    pendingOptimizations.delete(context.key);
+    pendingOptimizations.delete(key);
     if (readComposerText(element) !== pending.text) return false;
     replaceComposerText(pending.optimized, element);
     return true;
@@ -843,7 +880,10 @@
     if (!button) {
       button = createButton();
     }
-    if (inputChanged) updateButtonState();
+    if (inputChanged) {
+      buttonHiddenWithoutTarget = false;
+      updateButtonState();
+    }
     updateButtonPosition(geometryCache);
     syncScopedComposerObserver();
   };

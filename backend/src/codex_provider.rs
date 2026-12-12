@@ -141,18 +141,20 @@ pub enum OfficialAccountProfileStatus {
 pub fn current_official_account_profile_status_for_launch(
     codex_home: &Path,
     configured_codex_app_path: &str,
+    config: &CodeyConfig,
 ) -> Result<OfficialAccountProfileStatus> {
     let executable = resolve_native_status_executable(configured_codex_app_path);
-    current_official_account_profile_status_with_probe(codex_home, |home| {
+    current_official_account_profile_status_with_probe(codex_home, config, |home| {
         native_login_status_with_path_fallback(home, &executable)
     })
 }
 
 fn current_official_account_profile_status_with_probe(
     codex_home: &Path,
+    config: &CodeyConfig,
     native_probe: impl FnOnce(&Path) -> NativeLoginStatus,
 ) -> Result<OfficialAccountProfileStatus> {
-    let mut snapshot = local_provider_with_auth_policy(codex_home, AuthProbePolicy::Lenient)?;
+    let mut snapshot = local_provider_for_config(codex_home, AuthProbePolicy::Lenient, config)?;
     let native_status = native_probe(codex_home);
     snapshot.official_account_auth = if !snapshot.provider.official
         && let NativeLoginStatus::Unknown(reason) = &native_status
@@ -565,7 +567,7 @@ pub fn status_from_config(config: &CodeyConfig) -> ProviderStatus {
 }
 
 fn local_provider(codex_home: &Path) -> Result<LocalProviderSnapshot> {
-    local_provider_with_auth_policy(codex_home, AuthProbePolicy::Strict)
+    local_provider_for_config(codex_home, AuthProbePolicy::Strict, &CodeyConfig::default())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,13 +579,6 @@ enum AuthProbePolicy {
 struct AuthProbe {
     value: Option<Value>,
     status: OfficialAccountAuthProbe,
-}
-
-fn local_provider_with_auth_policy(
-    codex_home: &Path,
-    auth_policy: AuthProbePolicy,
-) -> Result<LocalProviderSnapshot> {
-    local_provider_for_config(codex_home, auth_policy, &CodeyConfig::default())
 }
 
 fn local_provider_for_config(
@@ -1249,7 +1244,20 @@ fn auth_file_safe_summary(auth: &Value) -> String {
 }
 
 fn resolve_native_status_executable(configured_codex_app_path: &str) -> PathBuf {
-    resolve_codex_app_dir_with_saved(None, Some(configured_codex_app_path))
+    resolve_native_status_executable_with_app_lookup(
+        configured_codex_app_path,
+        crate::launcher::find_configured_codex_app_dir_sync,
+    )
+}
+
+fn resolve_native_status_executable_with_app_lookup(
+    configured_codex_app_path: &str,
+    find_configured_app: impl FnOnce(&str) -> Result<Option<PathBuf>>,
+) -> PathBuf {
+    find_configured_app(configured_codex_app_path)
+        .ok()
+        .flatten()
+        .or_else(|| resolve_codex_app_dir_with_saved(None, Some(configured_codex_app_path)))
         .as_deref()
         .and_then(codex_runtime_executable)
         .unwrap_or_else(|| PathBuf::from("codex"))
@@ -2237,7 +2245,7 @@ experimental_bearer_token = "sk-relay"
     }
 
     fn status_with_unknown_native(home: &Path) -> Result<OfficialAccountProfileStatus> {
-        current_official_account_profile_status_with_probe(home, |_| {
+        current_official_account_profile_status_with_probe(home, &CodeyConfig::default(), |_| {
             NativeLoginStatus::Unknown("probe unavailable".into())
         })
     }
@@ -2387,9 +2395,11 @@ experimental_bearer_token = "sk-relay"
         let file_home = TempDir::new().unwrap();
         write_config(file_home.path(), r#"cli_auth_credentials_store = "file""#);
         let OfficialAccountProfileStatus::Unavailable { reason } =
-            current_official_account_profile_status_with_probe(file_home.path(), |_| {
-                NativeLoginStatus::Unknown("probe unavailable".into())
-            })
+            current_official_account_profile_status_with_probe(
+                file_home.path(),
+                &CodeyConfig::default(),
+                |_| NativeLoginStatus::Unknown("probe unavailable".into()),
+            )
             .unwrap()
         else {
             panic!("missing auth.json under file store should be unavailable");
@@ -2399,9 +2409,11 @@ experimental_bearer_token = "sk-relay"
 
         let auto_home = TempDir::new().unwrap();
         write_config(auto_home.path(), r#"cli_auth_credentials_store = "auto""#);
-        let status = current_official_account_profile_status_with_probe(auto_home.path(), |_| {
-            NativeLoginStatus::Unknown("probe unavailable".into())
-        })
+        let status = current_official_account_profile_status_with_probe(
+            auto_home.path(),
+            &CodeyConfig::default(),
+            |_| NativeLoginStatus::Unknown("probe unavailable".into()),
+        )
         .unwrap();
         let OfficialAccountProfileStatus::Unknown { reason } = status else {
             panic!("missing auth.json under auto store should be unknown");
@@ -2414,9 +2426,11 @@ experimental_bearer_token = "sk-relay"
         let home = TempDir::new().unwrap();
         write_config(home.path(), r#"cli_auth_credentials_store = "keyring""#);
 
-        let status = current_official_account_profile_status_with_probe(home.path(), |_| {
-            NativeLoginStatus::ChatGpt
-        })
+        let status = current_official_account_profile_status_with_probe(
+            home.path(),
+            &CodeyConfig::default(),
+            |_| NativeLoginStatus::ChatGpt,
+        )
         .unwrap();
         let OfficialAccountProfileStatus::Available = status else {
             panic!("native ChatGPT login should be authoritative");
@@ -2430,9 +2444,11 @@ experimental_bearer_token = "sk-relay"
             }),
         );
         let OfficialAccountProfileStatus::Unavailable { reason } =
-            current_official_account_profile_status_with_probe(home.path(), |_| {
-                NativeLoginStatus::NotLoggedIn("native probe says not logged in".into())
-            })
+            current_official_account_profile_status_with_probe(
+                home.path(),
+                &CodeyConfig::default(),
+                |_| NativeLoginStatus::NotLoggedIn("native probe says not logged in".into()),
+            )
             .unwrap()
         else {
             panic!("native not-logged-in result should be authoritative");
@@ -2548,9 +2564,11 @@ experimental_bearer_token = "sk-relay"
             );
             write_auth(home.path(), serde_json::json!({}));
 
-            let status = current_official_account_profile_status_with_probe(home.path(), |_| {
-                NativeLoginStatus::Unknown("probe unavailable".into())
-            })
+            let status = current_official_account_profile_status_with_probe(
+                home.path(),
+                &CodeyConfig::default(),
+                |_| NativeLoginStatus::Unknown("probe unavailable".into()),
+            )
             .unwrap();
 
             assert!(matches!(
@@ -2591,9 +2609,11 @@ experimental_bearer_token = "sk-relay"
             OfficialAccountProfileStatus::Unavailable { .. }
         ));
         assert!(matches!(
-            current_official_account_profile_status_with_probe(home.path(), |_| {
-                NativeLoginStatus::ChatGpt
-            })
+            current_official_account_profile_status_with_probe(
+                home.path(),
+                &CodeyConfig::default(),
+                |_| { NativeLoginStatus::ChatGpt }
+            )
             .unwrap(),
             OfficialAccountProfileStatus::Available
         ));
@@ -2601,6 +2621,46 @@ experimental_bearer_token = "sk-relay"
         let current = current_provider(home.path()).unwrap();
         assert!(!current.official);
         assert_eq!(current.id, "relay");
+    }
+
+    #[test]
+    fn startup_regression_unknown_native_probe_accepts_selected_official_channel() {
+        let (home, mut config) = crate::channels::tests::fixture();
+        let official = crate::channels::list(home.path(), &config)
+            .unwrap()
+            .channels[2]
+            .id
+            .clone();
+        crate::channels::select(home.path(), &mut config, Some(&official)).unwrap();
+        assert_eq!(
+            current_provider_snapshot_for_config(home.path(), &config)
+                .unwrap()
+                .id,
+            "openai"
+        );
+        let status =
+            current_official_account_profile_status_with_probe(home.path(), &config, |_| {
+                NativeLoginStatus::Unknown("probe unavailable".into())
+            })
+            .unwrap();
+        assert_eq!(status, OfficialAccountProfileStatus::Available);
+    }
+
+    #[test]
+    fn startup_regression_native_probe_uses_refreshed_app_for_stale_saved_path() {
+        let home = TempDir::new().unwrap();
+        let stale = home.path().join("Codex-old");
+        let refreshed = home.path().join("Codex-new");
+        let executable = refreshed.join("resources/codex.exe");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"fixture").unwrap();
+
+        let resolved =
+            resolve_native_status_executable_with_app_lookup(stale.to_str().unwrap(), |saved| {
+                assert_eq!(Path::new(saved), stale);
+                Ok(Some(refreshed))
+            });
+        assert_eq!(resolved, executable);
     }
 
     #[test]

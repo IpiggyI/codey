@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
 
 use super::{ConversationStatsSnapshot, state::State};
 use crate::rollout_file::{self, FileVersion};

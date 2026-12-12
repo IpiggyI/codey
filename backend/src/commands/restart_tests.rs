@@ -140,15 +140,23 @@ fn unknown_official_auth_from_auto_store_allows_official_only_launch_to_reach_ru
     let mut previous = CodeyConfig::default();
     previous.attach_current_provider_snapshot(
         crate::model_ownership::CurrentProviderSnapshot::from_parts(
-            "openai",
-            "https://chatgpt.com/backend-api/codex",
+            "relay",
+            "https://relay.example/v1",
             "responses",
-            true,
+            false,
         ),
     );
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "openai",
+        "https://chatgpt.com/backend-api/codex",
+        "responses",
+        true,
+    )
+    .into();
 
     let next = route_config_for_official_probe(
         &previous,
+        &snapshot,
         crate::codex_provider::OfficialAccountProfileStatus::Unknown {
             reason: concat!(
                 "无法运行 codex login status：拒绝访问。 (os error 5)；",
@@ -167,11 +175,7 @@ fn unknown_official_auth_from_auto_store_allows_official_only_launch_to_reach_ru
         next.official_account_status_this_launch,
         crate::config::LaunchOfficialAccountStatus::Unknown
     );
-    assert!(
-        next.current_provider_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.uses_official_account_auth)
-    );
+    assert_eq!(next.current_provider_id(), Some("relay"));
 }
 
 #[test]
@@ -195,6 +199,7 @@ fn unknown_official_auth_does_not_force_openai_auth_for_third_party_launches() {
 
     let next = route_config_for_official_probe(
         &previous,
+        previous.current_provider_snapshot.as_ref().unwrap(),
         crate::codex_provider::OfficialAccountProfileStatus::Unknown {
             reason: "auth.json not found under auto store".into(),
         },
@@ -212,18 +217,18 @@ fn unknown_official_auth_does_not_force_openai_auth_for_third_party_launches() {
 
 #[test]
 fn unavailable_official_auth_error_keeps_safe_probe_diagnostics() {
-    let mut previous = CodeyConfig::default();
-    previous.attach_current_provider_snapshot(
-        crate::model_ownership::CurrentProviderSnapshot::from_parts(
-            "openai",
-            "https://chatgpt.com/backend-api/codex",
-            "responses",
-            true,
-        ),
-    );
+    let previous = CodeyConfig::default();
+    let snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "openai",
+        "https://chatgpt.com/backend-api/codex",
+        "responses",
+        true,
+    )
+    .into();
 
     let error = route_config_for_official_probe(
         &previous,
+        &snapshot,
         crate::codex_provider::OfficialAccountProfileStatus::Unavailable {
             reason: "nativeStatus=not_logged_in; executable=codex.exe; credentialsIncluded=false"
                 .into(),
@@ -850,4 +855,47 @@ fn manual_model_selection_rejects_official_models_in_the_other_model_input() {
         validate_manual_model_selection(&official, &[], &[" GPT-5.6-SOL ".into()]).unwrap_err();
 
     assert!(error.contains("已在官方模型列表中"));
+}
+
+#[tokio::test]
+async fn message_delete_rejects_malformed_ids_without_deleting_valid_members() {
+    let home = message_delete_test_home();
+    let too_long = "x".repeat(MAX_BRIDGE_ID_BYTES + 1);
+    for payload in [
+        json!({"sessionId":"s1", "messageIds":["m1", ""], "restartCodex":true}),
+        json!({"sessionId":"s1", "messageIds":["m1", " \t\n"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "conversation-turn"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "s1:turn: "]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail::local:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0::temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0:local:"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:+0:local:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:invalid:local:turn:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:invalid"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", 7], "restartCodex":true}),
+        json!({"sessionId":"s1", "messageIds":["m1", too_long]}),
+        json!({"sessionId":"s1", "messageIds":"m1"}),
+        json!({"sessionId":7, "messageIds":["m1"]}),
+        json!({"sessionId":too_long, "messageIds":["m1"]}),
+    ] {
+        let result = delete_selected_messages(home.path().to_path_buf(), payload, || {
+            std::future::ready(Err("invalid requests must not restart Codex".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["code"], "invalid_argument", "{result}");
+    }
+    let connection = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+    let count: u64 = connection
+        .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(
+        !home
+            .path()
+            .join(".codey-message-delete-tombstones-v1")
+            .exists()
+    );
 }

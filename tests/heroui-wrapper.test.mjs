@@ -315,3 +315,18 @@ test("notification channel select and input fields preserve proper icon gap and 
     "HeroUI Input must stretch horizontally by default",
   );
 });
+
+test("input keeps one DOM structure while a section toggles between null and content", async () => {
+  const [wrapper, featurePolicy] = await Promise.all([
+    readFile(new URL("src/components/ui/index.tsx", root), "utf8"),
+    readFile(new URL("src/FeaturePolicyCard.tsx", root), "utf8"),
+  ]);
+
+  // 结构切换会重建 <input>，焦点被设置对话框的焦点范围移到「跳至设置内容」。
+  assert.match(wrapper, /if \(leftSection === undefined && rightSection === undefined\) \{/);
+  const proxyInput = featurePolicy.slice(
+    featurePolicy.indexOf('id="codex-launch-proxy-input"'),
+    featurePolicy.indexOf("onChange=", featurePolicy.indexOf('id="codex-launch-proxy-input"')),
+  );
+  assert.match(proxyInput, /rightSection=\{\s*launchProxy \? \([\s\S]*?\) : null\s*\}/);
+});

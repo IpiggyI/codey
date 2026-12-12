@@ -296,6 +296,11 @@ fn official_accounts_copy_back_respects_refresh_freshness() {
             Some("2026-10-28T18:00:00+08:00"),
             true,
         ),
+        (
+            Some("2026-10-28T10:00:00.123456+00:00"),
+            Some("2026-10-28T18:00:00.123+08:00"),
+            false,
+        ),
         (None, Some("2026-10-28T10:00:00Z"), true),
         (Some("2026-10-28T10:00:00Z"), None, true),
     ] {

@@ -1,6 +1,10 @@
+#[allow(unused_imports, reason = "std_ext re-exports match upstream")]
+pub(crate) use codey_runtime_core::std_ext::{arc_swap, chrono, directories, semver, sha2, uuid};
+
 mod account_partition_patch;
 mod account_usage;
 mod cdp;
+mod channel_launch_choice;
 mod channels;
 mod codex_config;
 mod codex_config_guidance;
@@ -53,6 +57,7 @@ mod session_index_cleanup;
 mod session_metadata;
 mod session_transfer;
 mod sqlite_util;
+mod storage_cleanup;
 mod subagent;
 mod subagent_gate;
 mod subagent_orchestrator;
@@ -69,14 +74,42 @@ mod windows_session;
 // 正式二进制都不包含这段代码。
 #[cfg(test)]
 mod test_state_isolation {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    extern "C" fn cleanup_test_state_dir() {
+        let _ = codey_runtime_core::diagnostic_log::flush_diagnostic_log();
+        if let Some(dir) = TEST_STATE_DIR.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+    }
+
     extern "C" fn isolate_app_state_dir() {
         const KEY: &str = "CODEY_APP_STATE_DIR";
         if std::env::var_os(KEY).is_some_and(|value| !value.is_empty()) {
             return;
         }
-        let dir = std::env::temp_dir().join(format!("codey-test-state-{}", std::process::id()));
+        let dir = tempfile::Builder::new()
+            .prefix("codey-test-state-")
+            .tempdir()
+            .expect("创建测试状态目录失败")
+            .keep();
+        let _ = TEST_STATE_DIR.set(dir.clone());
         // SAFETY: runs as a pre-main initializer before any other thread exists.
-        unsafe { std::env::set_var(KEY, dir) };
+        unsafe {
+            std::env::set_var(KEY, dir);
+            #[cfg(unix)]
+            let _ = libc::atexit(cleanup_test_state_dir);
+            #[cfg(windows)]
+            let _ = atexit(cleanup_test_state_dir);
+        }
     }
 
     #[used]

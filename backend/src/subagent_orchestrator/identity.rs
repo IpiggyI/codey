@@ -310,18 +310,42 @@ pub(super) fn task_id_from_subagent_transcript(
     let canonical_transcript =
         resolve_verified_subagent_transcript(state_root, session_id, agent_id, transcript_path)?;
 
-    let reader = BufReader::new(crate::rollout_file::reader_current(&canonical_transcript).ok()?);
+    let metadata = read_session_meta(&canonical_transcript)?;
+    task_id_from_session_meta(
+        metadata.as_object()?,
+        session_id,
+        agent_id,
+        agent_type,
+        ledger,
+    )
+}
+
+fn read_session_meta(path: &Path) -> Option<Value> {
+    let reader = BufReader::new(
+        crate::rollout_file::reader_current(path)
+            .inspect_err(|error| eprintln!("读取子代理会话记录失败：{error}"))
+            .ok()?,
+    );
     let mut limited = reader.take((MAX_TRANSCRIPT_METADATA_LINE_BYTES + 1) as u64);
     let mut first_line = Vec::new();
     let read = limited.read_until(b'\n', &mut first_line).ok()?;
     if read == 0 || read > MAX_TRANSCRIPT_METADATA_LINE_BYTES {
         return None;
     }
-    let value: Value = serde_json::from_slice(&first_line).ok()?;
+    let mut value: Value = serde_json::from_slice(&first_line).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("session_meta") {
         return None;
     }
-    let payload = value.get("payload")?.as_object()?;
+    value.get_mut("payload").map(Value::take)
+}
+
+fn task_id_from_session_meta(
+    payload: &Map<String, Value>,
+    session_id: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    ledger: &SessionLedger,
+) -> Option<String> {
     let nested = payload
         .get("source")
         .and_then(|value| value.get("subagent"))
@@ -583,31 +607,6 @@ fn collect_recent_session_rollout_files(
     }
 }
 
-fn session_meta_agent_id(path: &Path) -> Option<String> {
-    let reader = BufReader::new(
-        crate::rollout_file::reader_current(path)
-            .inspect_err(|error| eprintln!("读取子代理会话记录失败：{error}"))
-            .ok()?,
-    );
-    let mut limited = reader.take((MAX_TRANSCRIPT_METADATA_LINE_BYTES + 1) as u64);
-    let mut first_line = Vec::new();
-    let read = limited.read_until(b'\n', &mut first_line).ok()?;
-    if read == 0 || read > MAX_TRANSCRIPT_METADATA_LINE_BYTES {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&first_line).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return None;
-    }
-    let payload = value.get("payload")?.as_object()?;
-    consistent_string_field(payload, &["id"])
-        .ok()
-        .flatten()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 pub(super) fn rebind_provisional_reservations_from_sessions(
     state_root: &Path,
     session_id: &str,
@@ -634,23 +633,33 @@ pub(super) fn rebind_provisional_reservations_from_sessions(
     collect_recent_session_rollout_files(&sessions_root, &sessions_root, 0, 64, &mut files);
     let mut changed = false;
     for file in files {
-        let Some(agent_id) = session_meta_agent_id(&file) else {
+        let Some(metadata) = read_session_meta(&file) else {
             continue;
         };
-        let Some(path_str) = file.to_str() else {
+        let Some(payload) = metadata.as_object() else {
             continue;
         };
-        let Some(task_id) = task_id_from_subagent_transcript(
-            state_root,
-            session_id,
-            &agent_id,
-            None,
-            Some(path_str),
-            ledger,
-        ) else {
+        let Some(agent_id) = consistent_string_field(payload, &["id"])
+            .ok()
+            .flatten()
+            .map(str::trim)
+        else {
             continue;
         };
-        let agent_hash = hash_component(&agent_id);
+        let Some(file_name) = file.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if agent_id.trim().is_empty()
+            || session_id.trim().is_empty()
+            || !crate::rollout_file::plain_name(file_name).ends_with(&format!("-{agent_id}.jsonl"))
+        {
+            continue;
+        }
+        let Some(task_id) = task_id_from_session_meta(payload, session_id, agent_id, None, ledger)
+        else {
+            continue;
+        };
+        let agent_hash = hash_component(agent_id);
         let already_owned = ledger.reservations.iter().any(|(other_task, other)| {
             other_task != &task_id
                 && (other.agent_id_hash.as_deref() == Some(agent_hash.as_str())
@@ -741,4 +750,51 @@ pub(super) use crate::fs_util::sha256_hex_str as hash_component;
 
 pub(super) fn hash_component_bytes(value: &[u8]) -> String {
     crate::fs_util::sha256_hex(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recovers_provisional_binding_with_one_open_of_a_compressed_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("gate");
+        let sessions = temp.path().join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let session_id = "parent";
+        let task_id = "scan";
+        let agent_id = "native-child";
+        let mut ledger = SessionLedger::new("runtime", session_id, 0);
+        ledger.reservations.insert(
+            task_id.into(),
+            serde_json::from_value(json!({
+                "task_id":task_id, "role":"codey_explorer", "state":"pending",
+                "agent_id_hash":hash_component("/root/scan"), "created_at_ms":0, "updated_at_ms":0
+            }))
+            .unwrap(),
+        );
+        let record = json!({"type":"session_meta","payload":{"id":agent_id,"source":{
+            "subagent":{"thread_spawn":{"parent_thread_id":session_id,"agent_path":"/root/scan","agent_role":"codey_explorer"}}
+        }}});
+        let path = sessions.join(format!("rollout-child-{agent_id}.jsonl.zst"));
+        fs::write(
+            path,
+            zstd::encode_all(record.to_string().as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+        let before = crate::rollout_file::DECODER_OPENS.get();
+        assert!(rebind_provisional_reservations_from_sessions(
+            &state,
+            session_id,
+            &mut ledger,
+            1
+        ));
+        assert_eq!(crate::rollout_file::DECODER_OPENS.get() - before, 1);
+        assert_eq!(
+            ledger.reservations[task_id].agent_id_hash,
+            Some(hash_component(agent_id))
+        );
+    }
 }

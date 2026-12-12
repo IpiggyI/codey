@@ -2790,6 +2790,73 @@ test("the first model-menu click overrides a lagging prewarm payload", async () 
   runtime.patch.dispose();
 });
 
+test("Escape, drag-off pointerup and pointercancel cancel the pending menu route intent so the next prewarm is never ghost-hijacked", async () => {
+  const oldModel = "route-a/gpt-5.5";
+  const selectedModel = "route-a/claude-opus-5";
+  const setup = async () => {
+    const body = new FakeElementCore("body", { connected: true });
+    const menu = body.appendChild(new FakeElementCore("div", {
+      attributes: { role: "menu" },
+    }));
+    const oldItem = menu.appendChild(new FakeElementCore("div", {
+      attributes: { role: "menuitemradio" },
+    }));
+    oldItem.textContent = "线路 A / gpt-5.5";
+    const selectedItem = menu.appendChild(new FakeElementCore("div", {
+      attributes: { role: "menuitemradio" },
+    }));
+    selectedItem.textContent = "线路 A / claude-opus-5";
+    const runtime = await loadPatch({
+      status: "ok",
+      models: [oldModel, selectedModel],
+      default_model: oldModel,
+      model_metadata: [oldModel, selectedModel].map((model) => ({
+        model,
+        display_name: `线路 A / ${model.split("/")[1]}`,
+        route_name: "线路 A",
+        provider_id: "codey_router",
+        route_provider_id: "route-a",
+        source_model: model.split("/")[1],
+      })),
+    }, [statsigClient()], { documentBody: body });
+    runtime.patch.enhanceModelMenus();
+    return { runtime, selectedItem };
+  };
+  const prewarmModel = (runtime, id) => runtime.patch.rewriteOutgoingMessage({
+    type: "thread-prewarm-start",
+    request: {
+      id,
+      method: "thread/start",
+      params: { model: oldModel, modelProvider: "codey_router" },
+    },
+  }).request.params.model;
+
+  // 对照：未取消的菜单点选仍改写滞后的预热请求。
+  const confirmed = await setup();
+  confirmed.runtime.dispatchDocumentEvent("pointerdown", { target: confirmed.selectedItem });
+  assert.equal(prewarmModel(confirmed.runtime, "confirmed"), selectedModel);
+  confirmed.runtime.patch.dispose();
+
+  for (const [name, cancel] of [
+    ["Escape", (runtime) => runtime.dispatchDocumentEvent("keydown", { key: "Escape", target: {} })],
+    ["pointerup outside the menu items", (runtime) => runtime.dispatchDocumentEvent("pointerup", { target: { closest: () => null } })],
+    ["pointercancel", (runtime) => runtime.dispatchDocumentEvent("pointercancel", { target: {} })],
+  ]) {
+    const { runtime, selectedItem } = await setup();
+    runtime.dispatchDocumentEvent("pointerdown", { target: selectedItem });
+    cancel(runtime);
+    assert.equal(prewarmModel(runtime, `cancelled-${name}`), oldModel, name);
+    runtime.patch.dispose();
+  }
+
+  // 松手仍在菜单项上不取消意图。
+  const released = await setup();
+  released.runtime.dispatchDocumentEvent("pointerdown", { target: released.selectedItem });
+  released.runtime.dispatchDocumentEvent("pointerup", { target: released.selectedItem });
+  assert.equal(prewarmModel(released.runtime, "released-on-item"), selectedModel);
+  released.runtime.patch.dispose();
+});
+
 test("wrapped host thread starts preserve their envelope at the transport preflight", async () => {
   const alias = "route-mt6lv4lx-i2bfax/gpt-5.5";
   const runtime = await loadPatch({

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import vm from "node:vm";
 
 import { loadStartupPatchTemplate } from "./helpers/startup-patch.mjs";
 
@@ -401,20 +402,25 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   assert.equal(spy.s, 1);
   assert.equal(appended.length, 0);
 
-  // 3. Startup secondary route prefetch: e_() becomes a no-op without prefetching settings/dialog chunks.
+  // 3. Startup settings and dialog bundles stay lazy in both callback forms.
   const prefetchUrl = "app://-/assets/async/55935.5583618e49.js";
-  const prefetchSource = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);Promise.all([t.e(1),t.e(2)]).then(t.bind(t,"njHN")).catch(()=>void 0)}()}';
-  const patchedPrefetch = patch(prefetchSource, prefetchUrl);
-  assert.ok(patchedPrefetch?.includes("/*codey-startup-prefetch-skip*/"));
-  assert.equal(patch(patchedPrefetch, prefetchUrl), null);
-  let prefetchCalls = 0;
-  Function("ea", "O", "en", "t", `${patchedPrefetch};e_();`)(
-    { x: { prefetch() { prefetchCalls += 1; } } },
-    { B: { prefetch() { prefetchCalls += 1; } } },
-    { OU: async () => { prefetchCalls += 1; } },
-    { e() { prefetchCalls += 1; return Promise.resolve(); }, bind() {} },
-  );
-  assert.equal(prefetchCalls, 0);
+  const prefetchPrelude = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);';
+  for (const [padding, loader] of [
+    ["", 't.bind(t,"njHN")'],
+    ["t.e(100).catch(()=>void 0);".repeat(90), '()=>t("njHN")'],
+  ]) {
+    const source = `${prefetchPrelude}${padding}Promise.all([t.e(1),t.e(2)]).then(${loader}).catch(()=>void 0)}()}`;
+    const patched = patch(source, prefetchUrl);
+    assert.ok(patched?.includes("/*codey-startup-prefetch-skip*/"));
+    assert.equal(patch(patched, prefetchUrl), null);
+    const unexpected = () => assert.fail("startup prefetch executed");
+    Function("ea", "O", "en", "t", `${patched};e_();`)(
+      { x: { prefetch: unexpected } },
+      { B: { prefetch: unexpected } },
+      { OU: unexpected },
+      Object.assign(unexpected, { e: unexpected, bind: unexpected }),
+    );
+  }
 
   // 4. Orbit navigation startup prefetch: effect body becomes a no-op while preserving hook slots.
   const orbitNavSource = 'function e_(){ea.x.prefetch(),function(){for(let e of(O.B.prefetch(),["general-settings","appearance","keyboard-shortcuts"]))(0,en.OU)(e).catch(()=>void 0);Promise.all([t.e(1)]).then(t.bind(t,"njHN")).catch(()=>void 0)}()}function run(eU,l,c,b,n,V){let O,H;let eZ=(0,l._U)(c.G,{name:"orbit.navigation"})?.isCapable;eU[18]!==eZ?(O=()=>{eZ&&(b.$O.prefetch(),n.e(271496).then(n.bind(n,"gjBn")).catch(()=>void 0),(0,V.Wy)().catch(()=>void 0))},H=[eZ],eU[18]=eZ,eU[19]=O,eU[20]=H):(O=eU[19],H=eU[20]);O();return H}';
@@ -471,7 +477,7 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   const hangUrl = "app://-/assets/async/49792.d8d33ace73.js";
   const hangSource = 'function init(e,added){let n;e.rendererHangDetectionEnabled&&function(i){added.push(i.name)}((n=500,{name:"EventLoopBlockRenderer",setup(){}}))}';
   const patchedHang = patch(hangSource, hangUrl);
-  assert.ok(patchedHang?.includes("/*codey-hang-detection-skip*/"));
+  assert.ok(patchedHang?.includes("/*codey-hang-detect-skip*/"));
   assert.equal(patch(patchedHang, hangUrl), null);
   const addedIntegrations = [];
   Function(`${patchedHang};return init`)()({ rendererHangDetectionEnabled: true }, addedIntegrations);
@@ -1227,4 +1233,656 @@ test("rspack 26.1120 patches fix breadcrumb ResizeObserver loop, turn-diff telem
   assert.deepEqual(await queryDef.queryFn(), []);
   assert.equal(rpcLoads, 0);
   assert.deepEqual(slim.logs, []);
+});
+
+test("rspack 26.1204 Ultra reasoning and hosted model/list gates work without isCustomModelProvider", async () => {
+  const { logs, patch } = await installPatch();
+  const url = "app://-/assets/async/130707.947216d3b0.js";
+  const source = [
+    'const q=({additionalAvailableModels:e,authMethod:t,enabledReasoningEfforts:n,hostId:r,includeUltraReasoningEffort:o=!0,limit:l,teamCatalog:a,conversationId:d},{get:m,queryClient:p,scope:h})=>{',
+    'let{data:g}=m(S.I2,r,{enabled:!1}),w=null==g?null:(0,f.Y$)(g.config),M=null==d||null!=a?void 0:d.provider,T=null==M&&(0,f.cc)(w),L="string"==typeof w?.model_catalog_json?w.model_catalog_json:null,z=o&&m(j.JW,"1186680773");',
+    'return{queryKey:["models","list",r],queryFn:async({queryKey:e,signal:t})=>{',
+    'let o=(0,s.V)(h,r),i=[],a=null;',
+    'do{t.throwIfAborted();let e=await o.sendRequest("model/list",{modelProvider:M,includeHidden:!0,cursor:a,limit:l??100},{priority:"interactive"});',
+    'if(null!=l)return e;i.push(...e.data),a=e.nextCursor}while(null!=a)return{data:i,nextCursor:null}},',
+    'select:({data:n,isTeamCatalog:r=!1})=>({includeUltraReasoningEffort:z,models:n,isTeamCatalog:r})}};',
+  ].join("");
+  const patched = patch(source, url);
+  assert.ok(patched?.includes("/*codey:third-party Ultra reasoning*/"));
+  assert.ok(patched?.includes("/*codey-hosted-model-list*/"));
+  assert.equal(patch(patched, url), null, "26.1204 model/list + ultra patch is idempotent");
+  assert.deepEqual(logs, []);
+
+  const rewrites = [];
+  globalThis.__codeyModelWhitelistPatch = {
+    rewriteIncomingResult: (method, value, hostId) => {
+      rewrites.push({ method, hostId, count: value.data.length });
+      return { ...value, data: value.data.map((entry) => ({ ...entry, displayName: `[custom] ${entry.model}` })) };
+    },
+  };
+  let pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const makeQuery = Function("S", "f", "j", "s", `${patched};return q`)(
+    { I2: "cfgAtom" },
+    { Y$: (cfg) => cfg, cc: (cfg) => Boolean(cfg?.custom) },
+    { JW: "gate" },
+    { V: () => ({ sendRequest: async () => pages.shift() }) },
+  );
+  const makeGet = ({ customCfg = false, gateVal = false } = {}) => (atom) =>
+    atom === "cfgAtom" ? { data: { config: { custom: customCfg } } } : gateVal;
+
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: { provider: "custom-provider" } }, { get: makeGet() }).select({ data: [] }).includeUltraReasoningEffort,
+    true,
+    "thread custom modelProvider unlocks Ultra",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: null }, { get: makeGet({ customCfg: true }) }).select({ data: [] }).includeUltraReasoningEffort,
+    true,
+    "config custom provider unlocks Ultra",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: true, teamCatalog: null, conversationId: null }, { get: makeGet({ customCfg: false, gateVal: false }) }).select({ data: [] }).includeUltraReasoningEffort,
+    false,
+    "official provider still obeys Statsig gate",
+  );
+  assert.equal(
+    makeQuery({ hostId: "local", includeUltraReasoningEffort: false, teamCatalog: null, conversationId: { provider: "custom-provider" } }, { get: makeGet({ customCfg: true, gateVal: true }) }).select({ data: [] }).includeUltraReasoningEffort,
+    false,
+    "explicit includeUltraReasoningEffort=false is respected",
+  );
+
+  const signal = { throwIfAborted() {} };
+  const localRes = await makeQuery({ hostId: "local", limit: null, teamCatalog: null, conversationId: null }, { get: makeGet() }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(localRes.data.map((m) => m.displayName), ["[custom] gpt-6.2-sol"]);
+
+  pages = [{ data: [{ model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }], nextCursor: null }];
+  const teamRes = await makeQuery({ hostId: "local", limit: 100, teamCatalog: "team-1", conversationId: null }, { get: makeGet() }).queryFn({ queryKey: ["models", "list"], signal });
+  assert.deepEqual(teamRes.data.map((m) => m.displayName), ["GPT-6.2-Sol"], "teamCatalog skips rewrite");
+  assert.equal(rewrites.length, 1);
+  assert.deepEqual(logs, []);
+});
+test("rspack breadcrumbs keep both newer layouts stable at subpixel boundaries", async () => {
+  const { logs, patch } = await installPatch();
+  const mainChunkUrl = chunkUrl;
+  // (a) File breadcrumb ResizeObserver subpixel guard + post-recovery showRoot (#62669)
+  const breadcrumbSource = [
+    'const label="review.fileSource.breadcrumb.ariaLabel";',
+    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
+    'let props=new Map(),e={currentCSSZoom:zoom,style:{getPropertyValue:k=>props.get(k)??"",setProperty:(k,v)=>props.set(k,v)}};',
+    "let state={first:0,showRoot:!1,empty:!1};",
+    'let d=avail,s=[...trailWidths,ellipsisW,sepW],[o,l]=s.splice(-2),u=s.at(-1)??0,p=s.reduce((x,y)=>x+y,0),f=d<Math.min(u,l),c=d+.01<p?s.length-1:0,g=d-u-o,h=c>0&&g>=0;for(;c>0&&g>=Math.min(s[c-1],o+l);)c-=1,g-=s[c];let v=s.slice(c).reduce((x,y)=>x+y,0),w=`${v/(e.currentCSSZoom||1)}px`;e.style.getPropertyValue("--path-width")!==w&&e.style.setProperty("--path-width",w),(t=>{state=t(state)})(e=>e.first===c&&e.showRoot===h&&e.empty===f?e:{first:c,showRoot:h,empty:f});',
+    "return state}",
+  ].join("");
+  const patchedBreadcrumb = patch(breadcrumbSource, mainChunkUrl);
+  assert.ok(patchedBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
+  assert.equal(patch(patchedBreadcrumb, mainChunkUrl), null);
+  const computeBreadcrumb = Function(`${patchedBreadcrumb};return compute`)();
+  assert.deepEqual(
+    computeBreadcrumb(99.7, [40, 60], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "0.3px subpixel rounding difference does not trigger false overflow",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(84, [40, 45], 12, 8, 1),
+    { first: 0, showRoot: false, empty: false },
+    "when recovery loop restores all segments (c===0), showRoot must be false",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(70, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: false, empty: false },
+    "when restored segment borrows ellipsis space (g < 0), showRoot must turn off to prevent overflow",
+  );
+  assert.deepEqual(
+    computeBreadcrumb(75, [35, 30, 30], 12, 8, 1),
+    { first: 1, showRoot: true, empty: false },
+    "genuinely truncated path with room for ellipsis displays showRoot",
+  );
+
+  // (a.3) 26.1204 CSS-grid file breadcrumb layout (#62669)
+  const gridBreadcrumbSource = [
+    'const label="review.fileSource.breadcrumb.ariaLabel";',
+    "function compute(avail,trailWidths,ellipsisW,sepW,zoom){",
+    'let props=new Map(),n={style:{getPropertyValue:k=>props.get(k)??"",setProperty:(k,v)=>props.set(k,v)}},t={currentCSSZoom:zoom},Q=(x,y)=>x+y;',
+    'let a=ellipsisW,s=sepW,o=[...trailWidths],u=0,d=avail,c=o.at(-1)??0,p=o.reduce(Q,0),h=d+.01<p,f=d+.01<Math.min(p,a),g=h&&d+.01>=Math.min(c,a)+s,_=h?g?s:a:0,I=h?o.length-1:0,v=d-c-_+.01;for(;I>0&&v>=Math.min(o[I-1],s);)I-=1,v-=o[I];let y=o.slice(I).reduce(Q,_);let E=`${p+u+.01}px`;n.style.getPropertyValue("--path-width")!==E&&n.style.setProperty("--path-width",E);',
+    "return{first:I,collapsed:h,showSeparator:g,empty:f,suffixWidth:y}}",
+  ].join("");
+  const patchedGridBreadcrumb = patch(gridBreadcrumbSource, mainChunkUrl);
+  assert.ok(patchedGridBreadcrumb?.includes("/*codey-breadcrumb-subpixel-guard*/"));
+  assert.equal(patch(patchedGridBreadcrumb, mainChunkUrl), null);
+  new vm.Script(patchedGridBreadcrumb);
+  const computeGridBreadcrumb = Function(`${patchedGridBreadcrumb};return compute`)();
+  assert.deepEqual(
+    computeGridBreadcrumb(99.7, [40, 60], 12, 20, 1),
+    { first: 0, collapsed: false, showSeparator: false, empty: false, suffixWidth: 100 },
+    "26.1204 0.3px subpixel rounding difference does not trigger false collapse",
+  );
+  const overflowGrid = computeGridBreadcrumb(85, [40, 60], 12, 20, 1);
+  assert.equal(overflowGrid.collapsed, true, "26.1204 genuine overflow still collapses");
+  assert.equal(overflowGrid.first, 1);
+  assert.deepEqual(logs, []);
+});
+
+test("rspack 26.1204 sidebar sorts recent projects and retains manual ordering", async () => {
+  const { logs, patch } = await installPatch();
+  const mainChunkUrl = chunkUrl;
+  // (f.2) 26.1204 hoisted-helper let-declarator sidebar projectGroups updated_at sort (#31836)
+  const projectSort261204Source = [
+    'const U_KEY="chatgpt-work-flat-project-sidebar-mode-v2",ORDER_KEY="SIDEBAR_PROJECT_THREAD_ORDERS";',
+    "function buildSidebar261204({groups:V,recencyByKey,projectSortMode:C,mode:K}){",
+    "const O=e=>recencyByKey[e]??0;",
+    "const Z=new Map(Object.keys(recencyByKey).map(k=>[k,{key:k}]));",
+    "const ee=(items,getAt)=>[...items].sort((a,b)=>getAt(b.key)-getAt(a.key));",
+    "const et=(items)=>items;",
+    "const R={vJ:(prev,next)=>next};",
+    'let er={},ei=e=>(function({getRecencyAt:e,items:t,manualThreadIds:n,sortMode:r}){return"manual"===r?et(t,n).map(e=>e.key):ee(t,e).map(e=>e.key)})({getRecencyAt:O,items:e.threadKeys.flatMap(e=>{let t=Z.get(e);return null==t?[]:[t]}),manualThreadIds:er?.[e.projectId]?.threadIds??[],sortMode:C}),ea=V.map(e=>{let t=(0,R.vJ)(e.threadKeys,ei(e));return t===e.threadKeys?e:{...e,threadKeys:t}}),es="connection"===K?[]:void 0;',
+    "return{connectionGroups:es,projectGroups:ea}}",
+  ].join("");
+  const patchedProjectSort261204 = patch(projectSort261204Source, mainChunkUrl);
+  assert.ok(patchedProjectSort261204?.includes("/*codey-project-groups-updated-sort*/"));
+  assert.equal(patch(patchedProjectSort261204, mainChunkUrl), null);
+  new vm.Script(patchedProjectSort261204);
+  const buildSidebar261204 = Function(`${patchedProjectSort261204};return buildSidebar261204`)();
+  const sampleGroups = [
+    { projectId: "older", threadKeys: ["t-old"] },
+    { projectId: "empty-a", threadKeys: [] },
+    { projectId: "newest", threadKeys: ["t-mid", "t-latest"] },
+    { projectId: "empty-b", threadKeys: [] },
+  ];
+  const recencyByKey = { "t-old": 100, "t-mid": 250, "t-latest": 900 };
+  const updated261204 = buildSidebar261204({
+    groups: sampleGroups,
+    recencyByKey,
+    projectSortMode: "updated_at",
+    mode: "project",
+  });
+  assert.deepEqual(
+    updated261204.projectGroups.map((g) => g.projectId),
+    ["newest", "older", "empty-a", "empty-b"],
+  );
+  assert.deepEqual(updated261204.projectGroups[0].threadKeys, ["t-latest", "t-mid"]);
+  const manual261204 = buildSidebar261204({
+    groups: sampleGroups,
+    recencyByKey,
+    projectSortMode: "manual",
+    mode: "project",
+  });
+  assert.deepEqual(
+    manual261204.projectGroups.map((g) => g.projectId),
+    ["older", "empty-a", "newest", "empty-b"],
+  );
+  assert.deepEqual(logs, []);
+});
+
+test("rspack durable hosts probe LSP only while connected", async () => {
+  const { logs, patch } = await installPatch();
+  const mainChunkUrl = chunkUrl;
+  // (g.1b) Disconnected durable host LSP configured languages skip (#65144)
+  const skipToken = Symbol("skipToken");
+  const lspSource = [
+    "function createLspQuery(r,a,o,l){",
+    'return(e,{get:t})=>{let n=l.appServices?.lsp,i=t(a.kA,e),s="connected"!==t(i.state$)&&((0,o.C)(e)||t(i.error$)?.code!=="login-required")?{offline:t(i.disconnectCount$)}:{connected:t(i.revision$)};return{queryKey:["lsp-configured-languages",e,s],queryFn:null==n?r.hT:()=>n.configuredLanguageIds(e),staleTime:1/0}}}',
+  ].join("");
+  const patchedLsp = patch(lspSource, mainChunkUrl);
+  assert.ok(patchedLsp?.includes("/*codey-lsp-durable-host-skip*/"));
+  assert.equal(patch(patchedLsp, mainChunkUrl), null);
+  new vm.Script(patchedLsp);
+  const lspProbes = [];
+  const createLspQuery = Function(`${patchedLsp};return createLspQuery`)();
+  const buildLspQuery = createLspQuery(
+    { hT: skipToken },
+    { kA: "connAtom" },
+    { C: (host) => host === "durable" || host.startsWith("durable:") },
+    { appServices: { lsp: { configuredLanguageIds: async (host) => { lspProbes.push(host); return host.startsWith("durable") ? ["latex"] : ["typescript"]; } } } },
+  );
+  let disconnectReads = 0;
+  const makeGetter = (records) => (atom, host) => {
+    if (atom === "connAtom") return records[host];
+    if (atom && typeof atom === "object" && "disconnect" in atom) {
+      disconnectReads += 1;
+      return atom.disconnect;
+    }
+    return atom;
+  };
+  const offlineDurable = buildLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "disconnected", error$: { code: "auth" }, disconnectCount$: { disconnect: 9 }, revision$: 0 },
+    }),
+  });
+  assert.deepEqual(offlineDurable.queryKey, ["lsp-configured-languages", "durable", "offline"]);
+  assert.equal(offlineDurable.staleTime, Infinity);
+  assert.deepEqual(await offlineDurable.queryFn(), []);
+  assert.equal(disconnectReads, 0, "disconnected durable host must not subscribe to disconnectCount$");
+  assert.deepEqual(lspProbes, []);
+
+  const connectedDurable = buildLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "connected", error$: null, disconnectCount$: { disconnect: 9 }, revision$: 3 },
+    }),
+  });
+  assert.deepEqual(connectedDurable.queryKey, ["lsp-configured-languages", "durable", { connected: 3 }]);
+  assert.deepEqual(await connectedDurable.queryFn(), ["latex"]);
+  assert.equal(disconnectReads, 0);
+  assert.deepEqual(lspProbes, ["durable"]);
+
+  const offlineLocal = buildLspQuery("local", {
+    get: makeGetter({
+      local: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 1 },
+    }),
+  });
+  assert.deepEqual(offlineLocal.queryKey, ["lsp-configured-languages", "local", { offline: 2 }]);
+  assert.deepEqual(await offlineLocal.queryFn(), ["typescript"]);
+  assert.equal(disconnectReads, 1);
+
+  const connectedLocal = buildLspQuery("local", {
+    get: makeGetter({
+      local: { state$: "connected", error$: null, disconnectCount$: { disconnect: 2 }, revision$: 5 },
+    }),
+  });
+  assert.deepEqual(connectedLocal.queryKey, ["lsp-configured-languages", "local", { connected: 5 }]);
+  assert.deepEqual(await connectedLocal.queryFn(), ["typescript"]);
+  assert.deepEqual(lspProbes, ["durable", "local", "local"]);
+
+  const buildNoLspQuery = createLspQuery(
+    { hT: skipToken },
+    { kA: "connAtom" },
+    { C: (host) => host === "durable" },
+    { appServices: { lsp: null } },
+  );
+  const noLspDurable = buildNoLspQuery("durable", {
+    get: makeGetter({
+      durable: { state$: "disconnected", error$: null, disconnectCount$: { disconnect: 1 }, revision$: 0 },
+    }),
+  });
+  assert.equal(noLspDurable.queryFn, skipToken, "missing lsp service preserves skipToken");
+  assert.deepEqual(logs, []);
+});
+
+test("rspack streaming messages without a phase stay expanded until the turn ends", async () => {
+  const { logs, patch } = await installPatch();
+  const mainChunkUrl = chunkUrl;
+  // (g.1c) In-progress null-phase worked-for and collapse guards (#65908)
+  const workedSource = [
+    'const KIND="worked-for";',
+    "function splitIdx(e,t,n){",
+    "let meta={workedCompletedAtMs:1,finalAssistantStartedAtMs:0,kind:KIND};",
+    'if("in_progress"===e){for(let i=0,r;i<t.length;i++)if(r=t[i],"assistant"===r.type&&("final_answer"===r.phase||i===t.length-1&&null==r.phase&&!(0,n.X)(r)))return i;return t.length}',
+    "return meta.finalAssistantStartedAtMs}",
+  ].join("");
+  const patchedWorked = patch(workedSource, mainChunkUrl);
+  assert.ok(patchedWorked?.includes("/*codey-inprogress-null-phase-worked-guard*/"));
+  assert.equal(patch(patchedWorked, mainChunkUrl), null);
+  new vm.Script(patchedWorked);
+  const splitIdx = Function(`${patchedWorked};return splitIdx`)();
+  assert.equal(
+    splitIdx("in_progress", [{ type: "assistant", phase: null }], { X: () => false }),
+    1,
+    "in-progress null-phase message must not trigger premature worked-for split",
+  );
+  assert.equal(
+    splitIdx("in_progress", [{ type: "assistant", phase: "final_answer" }], { X: () => false }),
+    0,
+    "explicit final_answer phase still splits while in progress",
+  );
+  assert.equal(
+    splitIdx("completed", [{ type: "assistant", phase: null }], { X: () => false }),
+    0,
+    "completed turn falls through normally",
+  );
+
+  const collapseSource = [
+    "function shouldCollapse({isTurnInProgress:e,assistantItem:t,hasSteps:n}){",
+    'let r=Boolean(t?.phase==="final_answer"),i=(r||n&&t?.phase==null&&t?.delivery!=="async"&&t?.requestUserInputAsync==null)&&!0;',
+    "return i}",
+  ].join("");
+  const patchedCollapse = patch(collapseSource, mainChunkUrl);
+  assert.ok(patchedCollapse?.includes("/*codey-inprogress-null-phase-collapse-guard*/"));
+  assert.equal(patch(patchedCollapse, mainChunkUrl), null);
+  new vm.Script(patchedCollapse);
+  const shouldCollapse = Function(`${patchedCollapse};return shouldCollapse`)();
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: true, assistantItem: { phase: null, delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    false,
+    "in-progress null-phase message must not collapse prematurely",
+  );
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: false, assistantItem: { phase: null, delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    true,
+    "completed turn with null-phase message collapses normally",
+  );
+  assert.equal(
+    shouldCollapse({ isTurnInProgress: true, assistantItem: { phase: "final_answer", delivery: "sync", requestUserInputAsync: null }, hasSteps: true }),
+    true,
+    "explicit final_answer message still collapses during turn",
+  );
+  assert.deepEqual(logs, []);
+});
+
+test("rspack active conversations keep marking new replies read", async () => {
+  const { logs, patch } = await installPatch();
+  // (g.4) Active ChatGPT conversation reactive mark-read guard (#66663)
+  const activeMarkReadUrl = "app://-/assets/async/282069.dc269f3623.js";
+  const activeMarkReadSource = [
+    "function createMarkReadEffect(o,a,c,u,d,h){",
+    "return function mount(y,f,v){",
+    "let marker={isTranscriptVisible:v,dismiss:()=>y.get(h.m)?.dismissCurrent()};",
+    "if(!v)return()=>{};",
+    'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if((0,d.q)(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&(0,u.L4)(y,n).catch(()=>{r=!1}))})});',
+    "return()=>{e(),(0,d.q)(y,f,!1)}}}",
+  ].join("");
+  const patchedMarkRead = patch(activeMarkReadSource, activeMarkReadUrl);
+  assert.ok(patchedMarkRead?.includes("/*codey-active-chat-mark-read*/"));
+  assert.equal(patch(patchedMarkRead, activeMarkReadUrl), null, "#66663 patch is idempotent");
+  new vm.Script(patchedMarkRead);
+
+  const createReactiveScope = (initialState) => {
+    const state = new Map(Object.entries(initialState));
+    const watchers = new Set();
+    const keyOf = (atom, key) => (key === undefined ? String(atom) : `${String(atom)}:${String(key)}`);
+    const get = (atom, key) => state.get(keyOf(atom, key));
+    const runWatcher = (entry) => {
+      if (entry.disposed) return;
+      if (typeof entry.childCleanup === "function") {
+        entry.childCleanup();
+        entry.childCleanup = null;
+      }
+      const deps = new Set();
+      entry.deps = deps;
+      const trackedGet = (atom, key) => {
+        const k = keyOf(atom, key);
+        deps.add(k);
+        return state.get(k);
+      };
+      const nextCleanup = entry.fn({ get: trackedGet });
+      if (typeof nextCleanup === "function") entry.childCleanup = nextCleanup;
+    };
+    const watch = (fn) => {
+      const entry = { fn, disposed: false, childCleanup: null, deps: new Set() };
+      watchers.add(entry);
+      runWatcher(entry);
+      return () => {
+        entry.disposed = true;
+        if (typeof entry.childCleanup === "function") entry.childCleanup();
+        entry.childCleanup = null;
+        watchers.delete(entry);
+      };
+    };
+    const set = (atom, key, value) => {
+      const k = keyOf(atom, key);
+      if (state.get(k) === value) return;
+      state.set(k, value);
+      for (const entry of [...watchers]) {
+        if (!entry.disposed && entry.deps.has(k)) runWatcher(entry);
+      }
+    };
+    return { get, set, watch };
+  };
+  const flushMicrotasks = async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  const createMarkReadEffect = Function(`${patchedMarkRead};return createMarkReadEffect`)();
+  const focusCalls = [];
+  const markReadCalls = [];
+  let markReadImpl = async () => {};
+  const oMod = { $O: "focused" };
+  const aMod = { sx: "manualUnread" };
+  const cMod = { chatGptConversationQueryById$: "convQuery" };
+  const uMod = { L4: (scope, id) => { markReadCalls.push(id); return markReadImpl(scope, id); } };
+  const dMod = {
+    jS: "serverId",
+    uh: "origin",
+    oZ: "localUnread",
+    r4: "asyncStatus",
+    F1: "turnState",
+    Od: "currentNode",
+    QN: (s) => s === "streaming" || s === "active-async-turn" || s === "active-tpp-turn",
+    q: (_scope, id, active) => { focusCalls.push([id, active]); },
+  };
+  const hMod = { m: "toast" };
+  const mountMarkRead = createMarkReadEffect(oMod, aMod, cMod, uMod, dMod, hMod);
+
+  // 1) Active chat: open once, ignore streaming, clear on reply completion and delayed unread flip without duplicate calls.
+  const chatScope = createReactiveScope({
+    focused: true,
+    "serverId:conv-1": "srv-1",
+    "origin:conv-1": null,
+    "localUnread:conv-1": false,
+    "asyncStatus:conv-1": null,
+    "turnState:conv-1": "idle",
+    "currentNode:conv-1": "m1",
+    "manualUnread:conv-1": null,
+    "convQuery:srv-1": { data: { id: "srv-1" } },
+  });
+  markReadImpl = async (scope) => {
+    scope.set("localUnread", "conv-1", false);
+    scope.set("asyncStatus", "conv-1", null);
+  };
+  const unmountChat = mountMarkRead(chatScope, "conv-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["srv-1"], "initial open marks read once");
+
+  chatScope.set("turnState", "conv-1", "streaming");
+  chatScope.set("currentNode", "conv-1", "m2-delta");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 1, "streaming tokens do not spam markRead");
+
+  chatScope.set("currentNode", "conv-1", "m2");
+  chatScope.set("turnState", "conv-1", "idle");
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["srv-1", "srv-1"], "reply completion marks active focused chat read");
+
+  chatScope.set("asyncStatus", "conv-1", "unread");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 3, "delayed unread flip clears active chat once without re-triggering on clear");
+
+  // Manual unread suppresses auto markRead until cleared.
+  chatScope.set("manualUnread", "conv-1", { clear() {} });
+  chatScope.set("asyncStatus", "conv-1", "unread");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 3, "manual unread blocks auto markRead");
+  chatScope.set("manualUnread", "conv-1", null);
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 4, "clearing manual unread resumes auto markRead");
+
+  // Offline rejection must not loop infinitely.
+  markReadImpl = async () => { throw Error("offline"); };
+  chatScope.set("currentNode", "conv-1", "m3");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 5, "offline rejection attempts once for the new node without looping");
+
+  // Unfocused window records focus=false and suppresses markRead.
+  chatScope.set("focused", undefined, false);
+  chatScope.set("currentNode", "conv-1", "m4");
+  await flushMicrotasks();
+  assert.equal(markReadCalls.length, 5, "unfocused window does not call markRead");
+  assert.deepEqual(focusCalls.at(-1), ["conv-1", false]);
+  unmountChat();
+
+  // 2) Work tpp conversation clears local unread (oZ) via L4(scope, convId) and skips when read.
+  markReadCalls.length = 0;
+  markReadImpl = async (scope, id) => {
+    scope.set("localUnread", id, false);
+  };
+  const tppScope = createReactiveScope({
+    focused: true,
+    "serverId:tpp-1": "srv-tpp-1",
+    "origin:tpp-1": "tpp",
+    "localUnread:tpp-1": false,
+    "asyncStatus:tpp-1": null,
+    "turnState:tpp-1": "idle",
+    "currentNode:tpp-1": "t1",
+    "manualUnread:tpp-1": null,
+    "convQuery:srv-tpp-1": { data: { id: "srv-tpp-1" } },
+  });
+  const unmountTpp = mountMarkRead(tppScope, "tpp-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, [], "already-read tpp conversation does not call markRead");
+  tppScope.set("localUnread", "tpp-1", true);
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears local unread via convId");
+  unmountTpp();
+  assert.deepEqual(logs, []);
+});
+
+const usageBannerFixture = `function createUsageBannerModule(){
+const memo=() => Array(40).fill(Symbol.for("react.memo_cache_sentinel"));
+const warningId="codex.upsellBanner.enterprise.warning.title";
+const hooks=[];
+function useAuth(){hooks.push("auth");return{accountId:"acc-1",userId:"usr-1"}}
+function useAtom(name){hooks.push(name);return{data:null}}
+function useRef(init){hooks.push("ref");return{current:init}}
+function B(e){
+  let t,n,o,l=memo(),i={active:!0,hardBlocked:!0},s={account_id:"acc-1",rate_limit_upsell:{banner_type:"plus_rate_limit_reached",ctas:[{action:"reset_usage"}]}},c=!0,d=s?.rate_limit_upsell;
+  t=d?.banner_type==="workspace_member_usage_limit_reached";
+  let u=t;
+  n=null!=s&&(!e||u||c)&&(i.active||i.hardBlocked||c||null!=s.rate_limit_upsell);
+  let m=i.hardBlocked||c;
+  return l[9]!==s||l[10]!==n||l[11]!==m?(o={canShowUsageBanners:n,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:s,sendBlocked:m},l[9]=s,l[10]=n,l[11]=m,l[12]=o):o=l[12],o;
+}
+function L(e,t){
+  let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,_=e.hostId??"local",{accountId:S,userId:w}=useAuth(),A=useAtom("imgFailure"),E=useRef(null);
+  n=null!=h&&null!=A?"img-key":void 0;
+  let I=n;
+  s={accountId:S,userId:w,selectedModel:y};
+  let T=f&&null!=h;
+  c={enabled:T};
+  let{data:M}=useAtom(c.enabled?"imgQuery:on":"imgQuery:off"),D=null==h||v?g:M??g,R=D?.rate_limit_upsell,N=R?.banner_type==="image_generation_limit_reached",B2=useAtom("luna");
+  d=f&&null!=g&&null!=e.rateLimitWarningThreshold?{type:"enterprise-warning",warningId}:e.lowerPriorityContent??null;
+  let U=d;
+  u=null!=D&&null!=R?{banner:R,fallbackContent:"unified"===t?null:U,hostId:_,mode:t,status:D,props:e}:null;
+  let P=u;
+  return m={backend:P,hostId:_,status:D,render:n=>!f||null==P||"legacy"!==t&&null==n?U:{type:"upsell-banner",banner:N?P.banner:n}},m;
+}
+return{yw:B,qs:L,hooks};
+}`;
+
+test("composer usage banners leave safety content, hooks and send blocking intact", async () => {
+  const { patch, logs } = await installPatch();
+  const assetUrl = "app://-/assets/async/220329.ab050e1e0c.js";
+  const patched = patch(usageBannerFixture, assetUrl);
+  assert.ok(patched.includes("/*codey-composer-usage-banner-state*/"));
+  assert.ok(patched.includes("/*codey-composer-usage-banner-skip*/"));
+  assert.equal(patch(patched, assetUrl), null);
+  assert.deepEqual(logs, []);
+
+  const mod = Function(`${patched};return createUsageBannerModule()`)();
+  const state = mod.yw(false);
+  assert.equal(state.canShowUsageBanners, false);
+  assert.equal(state.rateLimit, null);
+  assert.equal(state.sendBlocked, true);
+
+  const safetyFallback = { type: "safety-banner" };
+  const legacy = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: { resetsAt: 9999999999 },
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 85,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+    lowerPriorityContent: safetyFallback,
+  }, "legacy");
+  assert.equal(legacy.backend, null);
+  assert.equal(legacy.status, null);
+  assert.equal(legacy.render({ type: "rendered-upsell" }), safetyFallback);
+  assert.deepEqual([...mod.hooks], ["auth", "imgFailure", "ref", "imgQuery:off", "luna"]);
+
+  const unified = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: null,
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 90,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+  }, "unified");
+  assert.equal(unified.backend, null);
+  assert.equal(unified.status, null);
+  assert.equal(unified.render({ type: "rendered-upsell" }), null);
+
+  // Reordered destructuring keys and optional rspack temp var declarations still match.
+  const reordered = usageBannerFixture.replace(
+    "let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,rateLimit:g,selectedModel:y,sendBlocked:v}=e,",
+    "var tmp;let n,s,c,d,u,m,p=memo(),{selectedModel:y,rateLimit:g,sendBlocked:v,imageGenerationLimit:h,canShowUsageBanners:f}=e,",
+  );
+  const reorderedPatched = patch(reordered, "app://-/assets/async/220330.ab050e1e0c.js");
+  assert.ok(reorderedPatched.includes("/*codey-composer-usage-banner-skip*/f=!1,h=null,g=null;"));
+  assert.deepEqual(logs, []);
+});
+
+test("rspack settleRequest rewrites only the completed result before resolution and lifecycle reporting", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'class C{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error("AppServerRequestClient is missing a message dispatcher");return this.enqueueRequest(e,t,n)}',
+    'enqueueRequest(e,t,n,r=t=>{this.dispatchMessage?.("mcp-request",{request:t,hostId:this.hostId,widget:n?.widget})},i=null,a){if(a?.aborted)return Promise.reject(new Error("aborted"));log("mcp_request_enqueued");let{request:o,promise:l}=this.createRequest(e,t,n,i);r(o);return l}',
+    'settleRequest(e,t,n,r,i){"completed"===r.type?t.resolve(r.result):t.reject(i),this.emitRequestLifecycleEvent({...r,id:e,endedAtMs:n,hostId:this.hostId,method:t.method})}}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched);
+  assert.equal(patch(patched), null);
+  const calls = [];
+  const nativeResult = { data: [{ id: "native" }] };
+  const rewritten = { data: [{ id: "configured" }] };
+  globalThis.__codeyModelWhitelistPatch = {
+    rewriteIncomingResult(method, result) {
+      assert.equal(method, "model/list");
+      assert.equal(result, nativeResult);
+      calls.push(["rewrite"]);
+      return rewritten;
+    },
+  };
+  const C = Function("log", `${patched};return C`)(() => {});
+  const client = new C();
+  client.emitRequestLifecycleEvent = (event) => calls.push([event.type, event.result]);
+  const pending = {
+    method: "model/list",
+    resolve: (value) => calls.push(["resolved", value]),
+    reject: (error) => calls.push(["rejected", error]),
+  };
+  client.settleRequest("req-1", pending, 123, { type: "completed", result: nativeResult });
+  const error = new Error("failed");
+  client.settleRequest("req-2", pending, 124, { type: "failed" }, error);
+  assert.deepEqual(calls, [
+    ["rewrite"], ["resolved", rewritten], ["completed", rewritten],
+    ["rejected", error], ["failed", undefined],
+  ]);
+  assert.deepEqual(logs, []);
+});
+
+test("rspack 26.1123 skips comma-declared turn analytics and preserves the paste limit export", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'const exports={other:()=>5e3,huD:()=>5e3};',
+    'async function run(git,vis){let ctx={capture:async function(e){try{return await (0,git.V)("git").request({method:"turn-diff-capture-start",params:{operationSource:"turn_diff_analytics"}})}catch(e){return console.warn("Failed to start turn diff analytics capture",{}),null}}(0),visualizationSnapshot:(async function(e){return await vis()})(0).catch(e=>(console.warn("Failed to start visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))};',
+    'let [u,c]=await Promise.all([ctx.capture,ctx.visualizationSnapshot]),[p,h]=await Promise.all([(0,git.V)("git").request({method:"turn-diff-capture-complete",params:{operationSource:"turn_diff_analytics"}}),null==c||!vis()?null:(async function(e){return await vis()})(0).catch(e=>(console.warn("Failed to complete visualization turn diff snapshot",{safe:{},sensitive:{error:e}}),null))]);if(p.diff)return 1;return 2}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-turn-diff-analytics-skip*/"));
+  assert.ok(patched?.includes("/*codey-turn-diff-complete-skip*/"));
+  assert.equal(patch(patched), null);
+  const { run, exports } = Function(`${patched};return{run,exports}`)();
+  const unexpected = () => assert.fail("turned-off analytics executed");
+  await run({ V: unexpected }, unexpected);
+  assert.deepEqual([exports.other(), exports.huD()], [5_000, 500_000]);
+  assert.deepEqual(logs, []);
+});
+
+test("rspack slim pet query preserves the newer avatar directory result shape", async () => {
+  const { logs, patch } = await installPatch({ disablePet: true });
+  const source = [
+    'function list(i){let k=["custom-avatars"];return {queryKey:k,queryFn:()=>i.appServices.customAvatars.load(),enabled:!0,networkMode:"always"}}',
+    'function byId(i,id){return i.appServices.customAvatars.loadAvatar(id)}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-custom-avatars-slim-skip*/"));
+  assert.equal(patch(patched), null);
+  const list = Function(`${patched};return list`)();
+  const avatars = await list({}).queryFn();
+  assert.deepEqual(avatars, { avatarDirectory: null, avatars: [] });
+  assert.deepEqual(logs, []);
 });

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use super::{
     AppState, RestartInProgressGuard, ScheduledRestart, make_bridge_handler,
     prepare_routes_for_current_launch, runtime_requires_restart, sync_provider_models_for_launch,
 };
+use crate::channel_launch_choice::{self, Choice, Conflict};
 use crate::codex_config::codex_home;
 use crate::error_log;
 use crate::launcher::{CodexExit, CodeyRuntime, restore_previous_runtime_state};
@@ -457,6 +458,48 @@ async fn launch_codey_inner_locked_for_intent(
     state: &Arc<AppState>,
     recovery_intent: Option<u64>,
 ) -> anyhow::Result<Value> {
+    launch_codey_inner_locked_with_channel_choice(state, recovery_intent, false).await
+}
+
+async fn resolve_launch_channel_choice(
+    state: &AppState,
+    home: &Path,
+    interactive: bool,
+    recovery_intent: Option<u64>,
+    prompt: impl AsyncFnOnce(&str) -> Result<Choice, String>,
+) -> Result<(), String> {
+    if !interactive || recovery_intent.is_some() {
+        return Ok(());
+    }
+    let config = state.config.read().await.clone();
+    let config_error = |error| format!("{}：{error:#}", super::USER_CONFIG_PARSE_ERROR_PREFIX);
+    let Some(conflict) = Conflict::detect(home, &config).map_err(config_error)? else {
+        return Ok(());
+    };
+    let choice = prompt(&conflict.description()).await?;
+    if matches!(choice, Choice::Dismissed) {
+        return Ok(());
+    }
+
+    let _write = state.config_write_lock.lock().await;
+    let mut next = state.config.read().await.clone();
+    if next.settings_revision != config.settings_revision
+        || crate::channels::configured_provider_id_at(home).map_err(config_error)?
+            != conflict.configured_provider_id
+    {
+        return Ok(());
+    }
+    conflict.apply(&mut next, choice);
+    super::save_config_to_store(state, &next).await?;
+    *state.config.write().await = next;
+    Ok(())
+}
+
+async fn launch_codey_inner_locked_with_channel_choice(
+    state: &Arc<AppState>,
+    recovery_intent: Option<u64>,
+    interactive: bool,
+) -> anyhow::Result<Value> {
     ensure_launch_intent(state, recovery_intent).map_err(anyhow::Error::msg)?;
     if state.failed_runtime_start.lock().await.is_some() {
         // 确认上次启动遗留的进程已停止后，才能恢复配置或重新启动。
@@ -478,6 +521,15 @@ async fn launch_codey_inner_locked_for_intent(
         .await
         .map_err(|error| anyhow::anyhow!("恢复上次 Codey 临时 Codex 配置失败：{error}"))?;
     let restore_preparation_ms = launch_started.elapsed().as_millis() as u64 - resolve_app_path_ms;
+    resolve_launch_channel_choice(
+        state,
+        codex_home(),
+        interactive,
+        recovery_intent,
+        channel_launch_choice::prompt,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
     let routes_started = std::time::Instant::now();
     prepare_routes_for_current_launch(state)
         .await
@@ -592,7 +644,9 @@ pub(super) async fn launch_codey_inner(state: &Arc<AppState>) -> Result<Value, S
     ensure_runtime_can_start(state)?;
     let _operation = state.runtime_operation.lock().await;
     ensure_runtime_can_start(state)?;
-    launch_codey_inner_locked(state).await
+    launch_codey_inner_locked_with_channel_choice(state, None, true)
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 pub async fn launch_codey_runtime(state: &Arc<AppState>) -> Result<Value, String> {
@@ -943,11 +997,202 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CodexExit, classify_runtime_start_error, forward_codex_exit_to_codey_shutdown,
-        runtime_feature_status_value, runtime_start_failure_context,
+        Choice, CodexExit, classify_runtime_start_error, forward_codex_exit_to_codey_shutdown,
+        resolve_launch_channel_choice, runtime_feature_status_value, runtime_start_failure_context,
     };
     use crate::commands::{AppShutdownReason, AppState};
-    use crate::config::CodeyConfig;
+    use crate::config::{CodeyConfig, ConfigStore};
+
+    fn channel_choice_fixture() -> (tempfile::TempDir, AppState) {
+        let (home, mut config) = crate::channels::tests::fixture();
+        config.selected_channel_id = Some("provider:b.dot".into());
+        config.settings_revision = 5;
+        let store = ConfigStore::new(home.path().join("codey/config.json"));
+        store.save(&config).unwrap();
+        let state = AppState::with_store(store);
+        (home, state)
+    }
+
+    #[tokio::test]
+    async fn cold_launch_channel_choice_persists_explicit_choices_and_preserves_user_files() {
+        for (choice, selected, baseline, revision) in [
+            (Choice::FollowConfig, None, None, 6),
+            (Choice::KeepChannel, Some("provider:b.dot"), Some("a"), 6),
+            (Choice::Dismissed, Some("provider:b.dot"), None, 5),
+        ] {
+            let (home, state) = channel_choice_fixture();
+            let user_files = [
+                home.path().join("config.toml"),
+                home.path().join("auth.json"),
+            ];
+            let before = user_files
+                .each_ref()
+                .map(|path| std::fs::read(path).unwrap());
+            #[cfg(unix)]
+            for path in &user_files {
+                let mut permissions = std::fs::metadata(path).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(path, permissions).unwrap();
+            }
+            let saved_before = std::fs::read(state.store.path()).unwrap();
+            let legacy: serde_json::Value = serde_json::from_slice(&saved_before).unwrap();
+            assert!(legacy.get("selectedChannelConfigProviderId").is_none());
+
+            resolve_launch_channel_choice(&state, home.path(), true, None, async |message| {
+                assert!(message.contains("Codex 配置中的服务提供商：a"));
+                assert!(message.contains("Codey 当前渠道：B"));
+                Ok(choice)
+            })
+            .await
+            .unwrap();
+
+            for config in [
+                state.config.read().await.clone(),
+                state.store.load().unwrap(),
+            ] {
+                assert_eq!(config.selected_channel_id.as_deref(), selected);
+                assert_eq!(
+                    config.selected_channel_config_provider_id.as_deref(),
+                    baseline
+                );
+                assert_eq!(config.settings_revision, revision);
+                let effective =
+                    crate::codex_provider::current_provider_id_for_config(home.path(), &config)
+                        .unwrap();
+                assert_eq!(effective, if selected.is_some() { "b.dot" } else { "a" });
+            }
+            let saved = std::fs::read(state.store.path()).unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(
+                stored
+                    .get("selectedChannelConfigProviderId")
+                    .and_then(|value| value.as_str()),
+                baseline
+            );
+            let should_prompt_again = revision == 5;
+            if should_prompt_again {
+                assert_eq!(saved, saved_before);
+            }
+            let prompted_again = std::cell::Cell::new(false);
+            resolve_launch_channel_choice(&state, home.path(), true, None, async |_| {
+                prompted_again.set(true);
+                Ok(Choice::Dismissed)
+            })
+            .await
+            .unwrap();
+            assert_eq!(prompted_again.get(), should_prompt_again);
+            assert_eq!(
+                user_files
+                    .each_ref()
+                    .map(|path| std::fs::read(path).unwrap()),
+                before
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_choice_skips_unavailable_or_matching_channels_restart_and_recovery() {
+        for (selected, baseline, interactive, recovery_intent) in [
+            (None, None, true, None),
+            (Some("provider:removed"), None, true, None),
+            (Some("provider:a"), None, true, None),
+            (Some("provider:b.dot"), Some("a"), true, None),
+            (Some("provider:b.dot"), None, false, None),
+            (Some("provider:b.dot"), None, true, Some(1)),
+        ] {
+            let (home, state) = channel_choice_fixture();
+            {
+                let mut config = state.config.write().await;
+                config.selected_channel_id = selected.map(str::to_string);
+                config.selected_channel_config_provider_id = baseline.map(str::to_string);
+                state.store.save(&config).unwrap();
+            }
+            let before = std::fs::read(state.store.path()).unwrap();
+            resolve_launch_channel_choice(
+                &state,
+                home.path(),
+                interactive,
+                recovery_intent,
+                async |_| panic!("出现了意外的渠道选择提示"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.config.read().await.settings_revision, 5);
+            assert_eq!(std::fs::read(state.store.path()).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_launch_channel_choice_discards_answer_after_revision_changes() {
+        let (home, state) = channel_choice_fixture();
+        resolve_launch_channel_choice(&state, home.path(), true, None, async |_| {
+            let _write = state.config_write_lock.try_lock().unwrap();
+            let mut config = state.config.write().await;
+            config.selected_channel_id = Some("provider:a".into());
+            config.selected_channel_config_provider_id = Some("a".into());
+            config.settings_revision = 6;
+            state.store.save(&config).unwrap();
+            Ok(Choice::FollowConfig)
+        })
+        .await
+        .unwrap();
+        for config in [
+            state.config.read().await.clone(),
+            state.store.load().unwrap(),
+        ] {
+            assert_eq!(config.selected_channel_id.as_deref(), Some("provider:a"));
+            assert_eq!(
+                config.selected_channel_config_provider_id.as_deref(),
+                Some("a")
+            );
+            assert_eq!(config.settings_revision, 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_launch_channel_choice_uses_and_rechecks_active_profile_provider() {
+        let (home, state) = channel_choice_fixture();
+        let path = home.path().join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let original = original.replacen("model_provider = \"a\"", "model_provider = \"b.dot\"", 1);
+        std::fs::write(
+            &path,
+            format!("profile = \"work\"\n{original}\n[profiles.work]\nmodel_provider = \"a\"\n"),
+        )
+        .unwrap();
+        let before = std::fs::read(state.store.path()).unwrap();
+        let changed = format!(
+            "profile = \"work\"\n{original}\n[profiles.work]\nmodel_provider = \"b.dot\"\n"
+        );
+        resolve_launch_channel_choice(&state, home.path(), true, None, async |message| {
+            assert!(message.contains("Codex 配置中的服务提供商：a"));
+            std::fs::write(&path, &changed).unwrap();
+            Ok(Choice::FollowConfig)
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.config.read().await.settings_revision, 5);
+        assert_eq!(std::fs::read(state.store.path()).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[tokio::test]
+    async fn cold_launch_channel_choice_keeps_channel_on_platform_without_dialog() {
+        let (home, state) = channel_choice_fixture();
+        let before = std::fs::read(state.store.path()).unwrap();
+        resolve_launch_channel_choice(
+            &state,
+            home.path(),
+            true,
+            None,
+            crate::channel_launch_choice::prompt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.config.read().await.settings_revision, 5);
+        assert_eq!(std::fs::read(state.store.path()).unwrap(), before);
+    }
 
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {

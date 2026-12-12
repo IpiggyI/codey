@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::codey_router_session_migrate::ROUTER_PROVIDER_ID;
 pub use crate::notifications::WebhookConfig;
@@ -642,6 +642,8 @@ impl RouteRequestLogConfig {
 pub struct CodeyConfig {
     #[serde(default)]
     pub selected_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_channel_config_provider_id: Option<String>,
     #[serde(default)]
     pub default_models_by_channel: BTreeMap<String, String>,
     #[serde(default)]
@@ -817,6 +819,7 @@ impl Default for CodeyConfig {
         Self {
             settings_revision: 0,
             selected_channel_id: None,
+            selected_channel_config_provider_id: None,
             default_models_by_channel: BTreeMap::new(),
             local_router_enabled: false,
             route_request_log: RouteRequestLogConfig::default(),
@@ -2318,7 +2321,7 @@ fn default_subagent_reasoning_effort() -> String {
 
 #[cfg(not(test))]
 pub fn default_config_path() -> PathBuf {
-    directories::ProjectDirs::from("com", "Codey", "Codey")
+    crate::directories::ProjectDirs::from("com", "Codey", "Codey")
         .map(|dirs| dirs.config_dir().join("config.json"))
         .unwrap_or_else(|| PathBuf::from(".codey").join("config.json"))
 }

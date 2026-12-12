@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -22,10 +22,11 @@ pub const DEFAULT_OPTIMIZER_INSTRUCTION: &str = "你是一名资深提示词架�
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT_CHARS: usize = 32 * 1024;
-const MAX_OUTPUT_CHARS: usize = 8192;
+const MAX_OUTPUT_CHARS: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_TOKENS: u32 = 2048;
+const MAX_TOKENS: u32 = 8192;
+const MAX_SCALED_TOKENS: u32 = 16_384;
 const MAX_MODELS: usize = 2000;
 const MAX_MODEL_ID_CHARS: usize = 512;
 
@@ -411,12 +412,19 @@ fn responses_user_input(text: &str) -> Value {
     }])
 }
 
-fn responses_payload(model: &str, instruction: &str, text: &str) -> Value {
+fn optimization_max_tokens(text: &str) -> u32 {
+    let chars = text.chars().count().min(u32::MAX as usize) as u32;
+    chars
+        .saturating_add(2048)
+        .clamp(MAX_TOKENS, MAX_SCALED_TOKENS)
+}
+
+fn responses_payload(model: &str, instruction: &str, text: &str, max_tokens: u32) -> Value {
     json!({
         "model": model.trim(),
         "instructions": effective_instruction(instruction),
         "input": responses_user_input(text),
-        "max_output_tokens": MAX_TOKENS,
+        "max_output_tokens": max_tokens,
         "stream": false,
     })
 }
@@ -459,15 +467,16 @@ fn optimization_payload(
     response_stream: Option<bool>,
     response_omit_max_output_tokens: bool,
 ) -> Value {
+    let max_tokens = optimization_max_tokens(text);
     let mut payload = match protocol {
         OptimizationUpstreamProtocol::OpenAiResponses => {
-            responses_payload(model, instruction, text)
+            responses_payload(model, instruction, text, max_tokens)
         }
         OptimizationUpstreamProtocol::OpenAiChatCompletions => {
-            openai_chat_payload(model, instruction, text, MAX_TOKENS)
+            openai_chat_payload(model, instruction, text, max_tokens)
         }
         OptimizationUpstreamProtocol::AnthropicMessages => {
-            anthropic_payload(model, instruction, text, MAX_TOKENS)
+            anthropic_payload(model, instruction, text, max_tokens)
         }
     };
     if protocol == OptimizationUpstreamProtocol::OpenAiResponses && response_omit_max_output_tokens
@@ -766,37 +775,64 @@ async fn parse_optimized_response(
                 "优化 API 返回了空的优化结果".to_string(),
             ));
         }
-        return Ok(optimized.chars().take(MAX_OUTPUT_CHARS).collect());
+        return ensure_optimized_output_within_limit(optimized, endpoint)
+            .map_err(OptimizedResponseError::fatal);
     }
 
-    let value: Value = serde_json::from_slice(&body).map_err(|_| {
-        let preview = sanitize_resolved_error(String::from_utf8_lossy(&body).trim(), config);
+    optimized_text_from_json_body(&body, endpoint, config, protocol)
+        .map_err(OptimizedResponseError::fatal)
+}
+
+fn optimized_text_from_json_body(
+    body: &[u8],
+    endpoint: &str,
+    config: &ResolvedPromptOptimizationConfig,
+    protocol: OptimizationUpstreamProtocol,
+) -> Result<String, String> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| {
+        let preview = sanitize_resolved_error(String::from_utf8_lossy(body).trim(), config);
         let preview: String = preview.chars().take(200).collect();
         let preview = if preview.is_empty() {
             "空响应".to_string()
         } else {
             preview
         };
-        OptimizedResponseError::fatal(format!(
-            "优化 API 返回的不是有效 JSON（{endpoint}）。响应摘要：{preview}"
-        ))
+        format!("优化 API 返回的不是有效 JSON（{endpoint}）。响应摘要：{preview}")
     })?;
-    let optimized = extract_optimized_text(&value, protocol)
-        .ok_or_else(|| OptimizedResponseError::fatal("优化 API 响应中缺少优化结果".to_string()))?;
-    let optimized = optimized.trim();
-    if optimized.is_empty() {
-        return Err(OptimizedResponseError::fatal(
-            "优化 API 返回了空的优化结果".to_string(),
+    if let Some(failure) = json_terminal_error_message(&value, protocol) {
+        let failure = sanitize_resolved_error(&failure, config);
+        let detail: String = failure.chars().take(200).collect();
+        return Err(format!(
+            "优化 API 返回了未成功完成的响应（{endpoint}）：{detail}"
         ));
     }
-    Ok(optimized.chars().take(MAX_OUTPUT_CHARS).collect())
+    let optimized = extract_optimized_text(&value, protocol)
+        .ok_or_else(|| "优化 API 响应中缺少优化结果".to_string())?;
+    let optimized = optimized.trim();
+    if optimized.is_empty() {
+        return Err("优化 API 返回了空的优化结果".to_string());
+    }
+    ensure_optimized_output_within_limit(optimized, endpoint)
+}
+
+fn ensure_optimized_output_within_limit(optimized: &str, endpoint: &str) -> Result<String, String> {
+    if optimized.chars().count() > MAX_OUTPUT_CHARS {
+        return Err(format!(
+            "优化结果过长，超过上限 {MAX_OUTPUT_CHARS} 个字符（{endpoint}）"
+        ));
+    }
+    Ok(optimized.to_string())
 }
 
 fn extract_responses_stream_optimized_text(body: &[u8]) -> Result<String, String> {
     let body = body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body);
     let mut cursor = 0;
-    let mut text = String::new();
-    let mut final_text = None;
+    let mut delta_text = String::new();
+    let mut done_text = String::new();
+    let mut completed_text = None;
+    let mut saw_output_text_done = false;
+    let mut open_text_segments = BTreeSet::new();
+    let mut saw_completed = false;
     while cursor < body.len() {
         let (frame, trailing) = match take_next_sse_frame(body, &mut cursor) {
             Some(frame) => (frame, false),
@@ -813,7 +849,10 @@ fn extract_responses_stream_optimized_text(body: &[u8]) -> Result<String, String
             continue;
         };
         let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data == "[DONE]" {
+            break;
+        }
+        if data.is_empty() {
             continue;
         }
         let event: Value = serde_json::from_str(data).map_err(|error| {
@@ -824,33 +863,124 @@ fn extract_responses_stream_optimized_text(body: &[u8]) -> Result<String, String
             return Err(message);
         }
         match event.get("type").and_then(Value::as_str) {
-            Some("response.output_text.delta") => {
-                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                    text.push_str(delta);
-                }
-            }
-            Some("response.output_text.done") => {
-                if text.is_empty()
-                    && let Some(done_text) = event.get("text").and_then(Value::as_str)
-                {
-                    final_text = Some(done_text.to_string());
+            Some(kind @ ("response.output_text.delta" | "response.output_text.done")) => {
+                let output_index = event["output_index"].as_u64();
+                let segment = (
+                    output_index,
+                    event["content_index"].as_u64(),
+                    event["item_id"]
+                        .as_str()
+                        .filter(|_| output_index.is_none())
+                        .map(str::to_owned),
+                );
+                if kind == "response.output_text.delta" {
+                    open_text_segments.insert(segment);
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        delta_text.push_str(delta);
+                    }
+                } else {
+                    open_text_segments.remove(&segment);
+                    saw_output_text_done = true;
+                    if let Some(segment) = event.get("text").and_then(Value::as_str) {
+                        done_text.push_str(segment);
+                    }
                 }
             }
             Some("response.completed") => {
-                if let Some(response) = event.get("response")
-                    && let Some(completed_text) = extract_responses_optimized_text(response)
-                {
-                    final_text = Some(completed_text);
+                saw_completed = true;
+                if let Some(response) = event.get("response") {
+                    if let Some(failure) = responses_terminal_error_message(response) {
+                        return Err(failure);
+                    }
+                    if let Some(text) =
+                        extract_responses_optimized_text(response).filter(|text| !text.is_empty())
+                    {
+                        // The completed response includes the full output, even
+                        // when the relay omits individual text completion events.
+                        completed_text = Some(text);
+                        open_text_segments.clear();
+                    }
                 }
             }
             _ => {}
         }
     }
-    if text.is_empty() {
-        Ok(final_text.unwrap_or_default())
-    } else {
-        Ok(text)
+    if !open_text_segments.is_empty() || !(saw_completed || saw_output_text_done) {
+        return Err("Responses SSE 未收到完成事件，流式响应不完整".to_string());
     }
+    if let Some(completed) = completed_text {
+        Ok(completed)
+    } else if !done_text.is_empty() {
+        Ok(done_text)
+    } else {
+        Ok(delta_text)
+    }
+}
+
+fn json_terminal_error_message(
+    response: &Value,
+    protocol: OptimizationUpstreamProtocol,
+) -> Option<String> {
+    match protocol {
+        OptimizationUpstreamProtocol::OpenAiResponses => responses_terminal_error_message(response),
+        OptimizationUpstreamProtocol::OpenAiChatCompletions => {
+            openai_chat_terminal_error_message(response)
+        }
+        OptimizationUpstreamProtocol::AnthropicMessages => {
+            anthropic_terminal_error_message(response)
+        }
+    }
+}
+
+fn openai_chat_terminal_error_message(response: &Value) -> Option<String> {
+    match response
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+    {
+        Some("length") => Some("生成因达到输出长度上限被截断（finish_reason=length）".to_string()),
+        Some("content_filter") => {
+            Some("生成被上游内容安全策略拦截（finish_reason=content_filter）".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn anthropic_terminal_error_message(response: &Value) -> Option<String> {
+    match response.get("stop_reason").and_then(Value::as_str) {
+        Some("max_tokens") => {
+            Some("生成因达到输出 token 上限被截断（stop_reason=max_tokens）".to_string())
+        }
+        Some("model_context_window_exceeded") => Some(
+            "生成超出模型上下文窗口上限（stop_reason=model_context_window_exceeded）".to_string(),
+        ),
+        Some("refusal") => Some("生成被模型拒绝（stop_reason=refusal）".to_string()),
+        Some("pause_turn") => Some("生成中途暂停未完成（stop_reason=pause_turn）".to_string()),
+        _ => None,
+    }
+}
+
+/// 终态失败信息，JSON 正文与 SSE 事件共用同一判断：两种响应形式承载同一份
+/// `status`、`error` 与 `incomplete_details` 契约，同一种结果不应被一种形式
+/// 接受、被另一种形式拒绝。缺少 `status` 的旧响应不视为失败。
+fn responses_terminal_error_message(response: &Value) -> Option<String> {
+    let status = response.get("status").and_then(Value::as_str);
+    let error = response
+        .get("error")
+        .filter(|error| !error.is_null())
+        .filter(|error| error.is_object() || error.is_string());
+    if error.is_none() && !matches!(status, Some("failed" | "incomplete")) {
+        return None;
+    }
+    [
+        response.pointer("/error/message"),
+        response.pointer("/incomplete_details/reason"),
+        response.get("message"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .map(str::to_string)
+    .or_else(|| Some(response.to_string()))
 }
 
 fn responses_stream_error_message(event: &Value) -> Option<String> {
@@ -1084,7 +1214,7 @@ mod tests {
 
     #[test]
     fn responses_stream_preserves_first_delta_after_bom() {
-        let body = "\u{feff}data: {\"type\":\"response.output_text.delta\",\"delta\":\"优化\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"结果\"}";
+        let body = "\u{feff}data: {\"type\":\"response.output_text.delta\",\"delta\":\"优化\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"结果\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: [DONE]";
         assert_eq!(
             super::extract_responses_stream_optimized_text(body.as_bytes()).unwrap(),
             "优化结果"
@@ -1756,6 +1886,7 @@ mod tests {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"优化\"}\n\n",
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"结果\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"优化结果\"}\n\n",
             "data: [DONE]\n\n"
         );
         assert_eq!(
@@ -1789,6 +1920,285 @@ mod tests {
             extract_responses_stream_optimized_text(error.as_bytes()).unwrap_err(),
             "stream rejected"
         );
+    }
+
+    #[test]
+    fn responses_stream_handles_trailing_events_consistently() {
+        let delta = json!({"type": "response.output_text.delta", "delta": "优化结果"});
+        let done = json!({"type": "response.output_text.done", "text": "优化结果"});
+        for terminal in [
+            format!(
+                "data: {}",
+                json!({"type": "response.output_text.done", "text": "优化结果"})
+            ),
+            format!(
+                "data: {}",
+                json!({"type": "response.completed", "response": {"output_text": "优化结果"}})
+            ),
+            format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]"),
+        ] {
+            for ending in ["", "\n", "\n\n", "\r\n\r\n"] {
+                let body = format!("{terminal}{ending}");
+                assert_eq!(
+                    extract_responses_stream_optimized_text(body.as_bytes()).unwrap(),
+                    "优化结果",
+                    "{body:?}"
+                );
+            }
+        }
+
+        // 仅有 delta、缺少完成标记的断流响应必须拒绝，不能把半截提示词写回输入框。
+        for ending in ["", "\n", "\n\n", "\r\n\r\n"] {
+            for terminal in ["", "\n\ndata: [DONE]"] {
+                let truncated = format!("data: {delta}{terminal}{ending}");
+                let error =
+                    extract_responses_stream_optimized_text(truncated.as_bytes()).unwrap_err();
+                assert!(error.contains("未收到完成事件"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn responses_stream_rejects_an_open_segment_after_another_segment_finishes() {
+        let first_delta = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n";
+        let first_done = "data: {\"type\":\"response.output_text.done\",\"output_index\":0,\"text\":\"first complete\"}\n\n";
+        let second_delta = "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"partial\"}\n\n";
+        let second_done = "data: {\"type\":\"response.output_text.done\",\"output_index\":1,\"text\":\"second complete\"}\n\n";
+        for chunks in [
+            [first_delta, first_done, second_delta],
+            [first_delta, second_delta, first_done],
+        ] {
+            let body = chunks.concat();
+            let full = format!("{body}{second_done}");
+            for ending in ["", "data: [DONE]\n\n"] {
+                let truncated = format!("{body}{ending}");
+                let error =
+                    extract_responses_stream_optimized_text(truncated.as_bytes()).unwrap_err();
+                assert!(error.contains("流式响应不完整"), "{error}");
+                assert_eq!(
+                    extract_responses_stream_optimized_text(format!("{full}{ending}").as_bytes())
+                        .unwrap(),
+                    "first completesecond complete"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn responses_stream_prefers_completed_over_accumulated_done_over_delta() {
+        // delta 后收到 done 时，不能因 delta 非空而跳过 done 的完整正文。
+        let done_overrides_partial_delta = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"partial now complete\"}\n\n",
+        );
+        assert_eq!(
+            extract_responses_stream_optimized_text(done_overrides_partial_delta.as_bytes())
+                .unwrap(),
+            "partial now complete"
+        );
+
+        // 多个 output_text 分段按顺序拼接，不会只保留最后一段 Option<String>。
+        let multi_part_done = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"第一\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"第一段完整内容\\n\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"第二\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"第二段完整内容\"}\n\n",
+        );
+        assert_eq!(
+            extract_responses_stream_optimized_text(multi_part_done.as_bytes()).unwrap(),
+            "第一段完整内容\n第二段完整内容"
+        );
+
+        // response.completed 拥有最高优先级，覆盖更早的 delta 与 output_text.done。
+        let completed_overrides_all = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"done draft\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"next\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"partial now complete\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(
+            extract_responses_stream_optimized_text(completed_overrides_all.as_bytes()).unwrap(),
+            "partial now complete"
+        );
+    }
+
+    #[test]
+    fn chat_and_anthropic_json_reject_truncated_or_filtered_responses() {
+        let config = ResolvedPromptOptimizationConfig::from_custom(&configured());
+        for (reason, expected) in [
+            ("length", "finish_reason=length"),
+            ("content_filter", "finish_reason=content_filter"),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "choices": [{
+                    "finish_reason": reason,
+                    "message": { "content": "半截提示词 sk-test-key" }
+                }]
+            }))
+            .unwrap();
+            let error = optimized_text_from_json_body(
+                &body,
+                "https://relay.test/v1/chat/completions",
+                &config,
+                OptimizationUpstreamProtocol::OpenAiChatCompletions,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("sk-test-key"), "{error}");
+        }
+        assert_eq!(
+            optimized_text_from_json_body(
+                &serde_json::to_vec(&json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": "完整聊天优化结果" }
+                    }]
+                }))
+                .unwrap(),
+                "https://relay.test/v1/chat/completions",
+                &config,
+                OptimizationUpstreamProtocol::OpenAiChatCompletions,
+            )
+            .unwrap(),
+            "完整聊天优化结果"
+        );
+
+        for (reason, expected) in [
+            ("max_tokens", "stop_reason=max_tokens"),
+            (
+                "model_context_window_exceeded",
+                "stop_reason=model_context_window_exceeded",
+            ),
+            ("refusal", "stop_reason=refusal"),
+            ("pause_turn", "stop_reason=pause_turn"),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "stop_reason": reason,
+                "content": [{ "type": "text", "text": "半截 Anthropic 提示词" }]
+            }))
+            .unwrap();
+            let error = optimized_text_from_json_body(
+                &body,
+                "https://relay.test/v1/messages",
+                &config,
+                OptimizationUpstreamProtocol::AnthropicMessages,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        for stop_reason in ["end_turn", "stop_sequence"] {
+            assert_eq!(
+                optimized_text_from_json_body(
+                    &serde_json::to_vec(&json!({
+                        "stop_reason": stop_reason,
+                        "content": [{ "type": "text", "text": "完整 Anthropic 优化结果" }]
+                    }))
+                    .unwrap(),
+                    "https://relay.test/v1/messages",
+                    &config,
+                    OptimizationUpstreamProtocol::AnthropicMessages,
+                )
+                .unwrap(),
+                "完整 Anthropic 优化结果"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quotas_scale_for_large_drafts_and_reject_outputs_exceeding_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const { assert!(MAX_OUTPUT_CHARS > MAX_INPUT_CHARS) };
+        let large_draft = "长".repeat(20_000);
+        for (protocol, token_field) in [
+            (
+                OptimizationUpstreamProtocol::OpenAiResponses,
+                "max_output_tokens",
+            ),
+            (
+                OptimizationUpstreamProtocol::OpenAiChatCompletions,
+                "max_tokens",
+            ),
+            (
+                OptimizationUpstreamProtocol::AnthropicMessages,
+                "max_tokens",
+            ),
+        ] {
+            let scaled = optimization_payload(
+                "gpt-test",
+                "保持原意",
+                &large_draft,
+                protocol,
+                None,
+                None,
+                false,
+            );
+            assert_eq!(scaled[token_field], MAX_SCALED_TOKENS);
+
+            let connectivity = configuration_test_payload("gpt-test", protocol, None, None, false);
+            assert_eq!(connectivity[token_field], 16);
+        }
+
+        let endpoint = "https://relay.test/v1/responses";
+        let config = ResolvedPromptOptimizationConfig::from_custom(&configured());
+        let exact_limit = "优".repeat(MAX_OUTPUT_CHARS);
+        assert_eq!(
+            optimized_text_from_json_body(
+                &serde_json::to_vec(&json!({ "output_text": exact_limit })).unwrap(),
+                endpoint,
+                &config,
+                OptimizationUpstreamProtocol::OpenAiResponses,
+            )
+            .unwrap()
+            .chars()
+            .count(),
+            MAX_OUTPUT_CHARS
+        );
+
+        let oversized = "优".repeat(MAX_OUTPUT_CHARS + 1);
+        let json_error = optimized_text_from_json_body(
+            &serde_json::to_vec(&json!({ "output_text": &oversized })).unwrap(),
+            endpoint,
+            &config,
+            OptimizationUpstreamProtocol::OpenAiResponses,
+        )
+        .unwrap_err();
+        assert!(
+            json_error.contains(&MAX_OUTPUT_CHARS.to_string()),
+            "{json_error}"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let sse_body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"type": "response.output_text.done", "text": oversized})
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut custom = configured();
+        custom.base_url = format!("http://{address}");
+        let mut stream_config = ResolvedPromptOptimizationConfig::from_custom(&custom);
+        stream_config.response_stream = Some(true);
+        let stream_error = optimize_prompt_resolved(&test_client(), &stream_config, "测试")
+            .await
+            .unwrap_err();
+        assert!(
+            stream_error.contains(&MAX_OUTPUT_CHARS.to_string()),
+            "{stream_error}"
+        );
+        server.await.unwrap();
     }
 
     #[test]
@@ -2081,6 +2491,7 @@ mod tests {
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"官方\"}\n\n",
                 "event: response.output_text.delta\n",
                 "data: {\"type\":\"response.output_text.delta\",\"delta\":\"优化\"}\n\n",
+                "data: {\"type\":\"response.output_text.done\",\"text\":\"官方优化\"}\n\n",
                 "data: [DONE]\n\n"
             );
             let response = format!(

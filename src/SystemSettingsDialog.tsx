@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import {
   IconCheck,
   IconCopy,
+  IconDatabaseExport,
   IconFolder,
   IconLoader2 as LoaderCircle,
   IconSettings,
@@ -38,6 +39,8 @@ export type SystemSettingsDialogProps = {
   /** 点击后由 App 先弹出确认框；确认前不向后端发送任何命令。 */
   onRepairCodexConfig: () => void;
   configRepairNotice?: { tone: "info" | "success" | "error"; text: string } | null;
+  /** 关闭对话框并切到设置的「存储清理」页。 */
+  onOpenStorageCleanup?: () => void;
 };
 
 type CopyState = "idle" | "copied" | "error";
@@ -54,6 +57,7 @@ function SystemSettingsDialogComponent({
   busy,
   onRepairCodexConfig,
   configRepairNotice,
+  onOpenStorageCleanup,
 }: SystemSettingsDialogProps) {
   const [reading, setReading] = useState(true);
   const [readError, setReadError] = useState<string | null>(null);
@@ -127,7 +131,7 @@ function SystemSettingsDialogComponent({
             <div className="min-w-0 flex-1">
               <DialogTitle>系统设置与偏好</DialogTitle>
               <DialogDescription>
-                查看 Codey 与 Codex 的版本和本地路径，维护 Codex 配置。
+                查看 Codey 与 Codex 的版本和本地路径，维护 Codex 配置，清理存储。
               </DialogDescription>
             </div>
           </div>
@@ -238,6 +242,25 @@ function SystemSettingsDialogComponent({
               </p>
             )}
           </div>
+
+          {/* 存储清理：跳转到设置里的「存储清理」页，不在对话框内执行任何清理 */}
+          {onOpenStorageCleanup && (
+            <div className="system-settings-card">
+              <div className="flex items-center justify-between gap-3">
+                <span className="system-settings-label">存储清理</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={isBusy}
+                  onPress={onOpenStorageCleanup}
+                  className="shrink-0 whitespace-nowrap"
+                >
+                  <IconDatabaseExport size={14} aria-hidden="true" />
+                  <span>打开</span>
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
 
         <DialogFooter>

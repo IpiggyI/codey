@@ -39,6 +39,11 @@ export const CODEY_API_COMMANDS = [
   "repair_plugin_marketplace",
   "codex_extensions",
   "subagent_runtime_overview",
+  "scan_storage_cleanup",
+  "cancel_storage_cleanup_scan",
+  "get_storage_cleanup_scan_progress",
+  "execute_storage_cleanup",
+  "reveal_storage_cleanup_path",
   "check_codex_config",
   "repair_codex_config",
 ] as const;

@@ -86,22 +86,31 @@ pub fn process_ids_with_descendants(
     roots: impl IntoIterator<Item = u32>,
     excluded_process_id: u32,
 ) -> HashSet<u32> {
-    let mut process_ids = roots
+    let mut process_ids: HashSet<u32> = roots
         .into_iter()
         .filter(|process_id| *process_id > 1 && *process_id != excluded_process_id)
-        .collect::<HashSet<_>>();
-    loop {
-        let previous_len = process_ids.len();
-        for process in processes {
-            if process.process_id != excluded_process_id
-                && process.process_id > 1
-                && process_ids.contains(&process.parent_process_id)
-            {
-                process_ids.insert(process.process_id);
-            }
+        .collect();
+    if process_ids.is_empty() {
+        return process_ids;
+    }
+    // 单趟构建 ppid -> children 邻接表后做队列 BFS，将 O(D * P) 固定点循环降为 O(P)。
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::with_capacity(processes.len());
+    for process in processes {
+        if process.process_id > 1 && process.process_id != excluded_process_id {
+            children_by_ppid
+                .entry(process.parent_process_id)
+                .or_default()
+                .push(process.process_id);
         }
-        if process_ids.len() == previous_len {
-            break;
+    }
+    let mut queue: std::collections::VecDeque<u32> = process_ids.iter().copied().collect();
+    while let Some(pid) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child in children {
+                if process_ids.insert(child) {
+                    queue.push_back(child);
+                }
+            }
         }
     }
     process_ids
@@ -142,24 +151,35 @@ pub fn matching_process_ids(
         .collect()
 }
 
+/// 在进程列表循环外预解析一次 `fs::canonicalize`，消除遍历全系统进程表时的数千次重复系统调用。
 #[cfg(unix)]
-pub fn command_uses_path(command: &str, path: &Path) -> bool {
-    let mut candidates = vec![path.to_path_buf()];
-    if let Ok(canonical) = std::fs::canonicalize(path)
-        && canonical != path
-    {
-        candidates.push(canonical);
+pub struct CanonicalPathMatcher {
+    candidates: Vec<String>,
+}
+
+#[cfg(unix)]
+impl CanonicalPathMatcher {
+    pub fn new(path: &Path) -> Self {
+        let mut candidates = vec![path.to_string_lossy().into_owned()];
+        if let Ok(canonical) = std::fs::canonicalize(path)
+            && canonical != path
+        {
+            candidates.push(canonical.to_string_lossy().into_owned());
+        }
+        Self { candidates }
     }
-    candidates.iter().any(|candidate| {
-        let candidate = candidate.to_string_lossy();
-        command == candidate
-            || command
-                .strip_prefix(candidate.as_ref())
-                .is_some_and(|rest| {
-                    rest.starts_with(std::path::MAIN_SEPARATOR)
-                        || rest.chars().next().is_some_and(char::is_whitespace)
-                })
-    })
+
+    pub fn matches_command(&self, command: &str) -> bool {
+        self.candidates.iter().any(|candidate| {
+            command == candidate
+                || command
+                    .strip_prefix(candidate.as_str())
+                    .is_some_and(|rest| {
+                        rest.starts_with(std::path::MAIN_SEPARATOR)
+                            || rest.chars().next().is_some_and(char::is_whitespace)
+                    })
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -273,15 +293,9 @@ mod tests {
 
     #[test]
     fn path_match_requires_a_path_or_argument_boundary() {
-        let app = Path::new("/Applications/ChatGPT.app");
-        assert!(command_uses_path(
-            "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --flag",
-            app
-        ));
-        assert!(!command_uses_path(
-            "/Applications/ChatGPT.app-copy/Contents/MacOS/ChatGPT",
-            app
-        ));
+        let app = CanonicalPathMatcher::new(Path::new("/Applications/ChatGPT.app"));
+        assert!(app.matches_command("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT --flag"));
+        assert!(!app.matches_command("/Applications/ChatGPT.app-copy/Contents/MacOS/ChatGPT"));
     }
 
     #[test]
@@ -303,5 +317,22 @@ mod tests {
         let identities = identities_for_process_ids(&original, &HashSet::from([100]));
         let reused = parse_unix_process_snapshot(b"100 1 100 Thu Jul 23 19:24:12 2026 unrelated\n");
         assert!(matching_process_ids(&reused, &identities).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_matcher_accepts_both_the_selected_path_and_its_canonical_target() {
+        let temp = tempfile::tempdir().unwrap();
+        // macOS 的临时目录本身经过 /var -> /private/var 链接；先取真实路径，目标目录才是规范路径。
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("Codex app");
+        let alias = root.join("Codex alias");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let matcher = CanonicalPathMatcher::new(&alias);
+        for path in [&target, &alias] {
+            assert!(matcher.matches_command(&format!("{}/Codex --flag", path.display())));
+            assert!(!matcher.matches_command(&format!("{}-other/Codex", path.display())));
+        }
     }
 }

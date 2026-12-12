@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 mod anchors;
 mod cache;
 mod startup;
-use anchors::renderer_patch_anchors_for_mode;
+use anchors::{compile_prefilter, renderer_patch_anchors_for_mode};
 use cache::{CACHE_DIR_NAME, CachedAsset, PatchCache, StoredPatch};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -113,14 +113,20 @@ pub(crate) struct CodexPaths {
 /// Codex 启动前调用：替换旧服务，从端点一出现就开始挂载页面。
 pub(crate) fn start_service(debug_port: u16, disable_pet: bool, paths: Option<CodexPaths>) {
     error_log::begin_renderer_patch_launch();
-    start_service_at(debug_port, disable_pet, paths, chrono::Utc::now(), true);
+    start_service_at(
+        debug_port,
+        disable_pet,
+        paths,
+        crate::chrono::Utc::now(),
+        true,
+    );
 }
 
 fn start_service_at(
     debug_port: u16,
     disable_pet: bool,
     paths: Option<CodexPaths>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: crate::chrono::DateTime<crate::chrono::Utc>,
     cold_start: bool,
 ) {
     let mut context = ServiceContext::new(disable_pet, default_cache_dir());
@@ -161,7 +167,7 @@ pub(crate) fn ensure_service(debug_port: u16, disable_pet: bool) {
             service.and_then(|service| service.paths.clone()),
             service
                 .map(|service| service.context.started_at)
-                .unwrap_or_else(chrono::Utc::now),
+                .unwrap_or_else(crate::chrono::Utc::now),
         )
     };
     if !running {
@@ -273,6 +279,8 @@ pub(crate) struct PageStats {
     pub(crate) patched: u64,
     pub(crate) cache_hits: u64,
     pub(crate) skipped: u64,
+    /// 补丁执行期上报的失败门控数，含部分改写成功的资源。
+    pub(crate) failed_gates: u64,
     /// 关闭宠物时拦下的未选中宠物精灵图。
     pub(crate) blocked: u64,
 }
@@ -292,7 +300,7 @@ struct CachedSelectedPet {
 }
 
 struct ServiceContext {
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: crate::chrono::DateTime<crate::chrono::Utc>,
     main_target: Mutex<Option<String>>,
     scan: Mutex<Option<crate::renderer_asset_scan::AssetScan>>,
     failures: Mutex<std::collections::BTreeSet<String>>,
@@ -308,7 +316,7 @@ struct ServiceContext {
     /// 与连接调试端点并行进行的资源扫描，服务开始时取走。
     pending_scan: Mutex<Option<PendingAssetScan>>,
     /// 页面补丁的前置字面量；资源一个都不含时不必送进页面求值。
-    anchors: Vec<String>,
+    prefilter: aho_corasick::AhoCorasick,
     cache: PatchCache,
     /// 按扁平化会话 id 记录已挂上的页面。
     pages: Mutex<HashMap<String, PageEntry>>,
@@ -320,8 +328,10 @@ struct ServiceContext {
 impl ServiceContext {
     fn new(disable_pet: bool, cache_dir: PathBuf) -> Self {
         let install_script: Arc<str> = Arc::from(renderer_asset_patch_document_script(disable_pet));
+        let anchors = renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, disable_pet)
+            .expect("renderer_asset_patch.js 内置前置字面量表无效");
         Self {
-            started_at: chrono::Utc::now(),
+            started_at: crate::chrono::Utc::now(),
             main_target: Mutex::new(None),
             scan: Mutex::new(None),
             failures: Mutex::new(std::collections::BTreeSet::new()),
@@ -333,8 +343,7 @@ impl ServiceContext {
             codex_home: None,
             selected_pet: tokio::sync::Mutex::new(None),
             pending_scan: Mutex::new(None),
-            anchors: renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, disable_pet)
-                .expect("renderer_asset_patch.js 内置前置字面量表无效"),
+            prefilter: compile_prefilter(&anchors).expect("无法编译内置补丁的预筛字面量"),
             pages: Mutex::new(HashMap::new()),
             permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_PATCHES),
             startup_animation: false,
@@ -348,7 +357,9 @@ impl ServiceContext {
             .cache
             .dir
             .join(format!("{}-asset-scan.json", self.cache.tag));
-        let anchors = self.anchors.clone();
+        let anchors =
+            renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, self.disable_pet)
+                .expect("renderer_asset_patch.js 内置前置字面量表无效");
         *self
             .pending_scan
             .get_mut()
@@ -464,6 +475,77 @@ impl ServiceContext {
 
 fn default_cache_dir() -> PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join(CACHE_DIR_NAME)
+}
+
+pub(crate) const PATCH_CACHE_SUBDIR: &str = CACHE_DIR_NAME;
+pub(crate) const PATCH_CACHE_TEMP_GRACE: Duration = cache::IN_FLIGHT_TEMP_GRACE;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ActivePatchCacheSnapshot {
+    pub active_scan_file: Option<PathBuf>,
+}
+
+pub(crate) fn active_patch_cache_snapshot(cache_dir: &std::path::Path) -> ActivePatchCacheSnapshot {
+    let slot = service_slot().lock().expect("patch service slot poisoned");
+    let Some(service) = slot.as_ref() else {
+        return ActivePatchCacheSnapshot::default();
+    };
+    if !crate::fs_util::same_managed_dir(&service.context.cache.dir, cache_dir) {
+        return ActivePatchCacheSnapshot::default();
+    }
+    let scan_running = service
+        .context
+        .pending_scan
+        .lock()
+        .expect("asset scan slot poisoned")
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished());
+    ActivePatchCacheSnapshot {
+        active_scan_file: scan_running
+            .then(|| cache_dir.join(format!("{}-asset-scan.json", service.context.cache.tag))),
+    }
+}
+
+pub(crate) fn is_recognized_cache_file(file_name: &str) -> Option<String> {
+    cache::recognized_patch_cache_entry_base(file_name)
+}
+
+pub(crate) fn is_recognized_cache_temp_file(file_name: &str) -> bool {
+    cache::is_recognized_patch_cache_temp(file_name)
+}
+
+/// 在与运行期 `PatchCache` 协调互斥下执行文件清理回调，并同步淘汰内存 `unchanged_entries`。
+pub(crate) fn with_coordinated_patch_cache_cleanup<R>(
+    cache_dir: &std::path::Path,
+    run: impl FnOnce(Option<&std::path::Path>) -> (R, Vec<String>),
+) -> Result<R, String> {
+    let context = {
+        let slot = service_slot().lock().expect("patch service slot poisoned");
+        slot.as_ref()
+            .filter(|service| {
+                crate::fs_util::same_managed_dir(&service.context.cache.dir, cache_dir)
+            })
+            .map(|service| Arc::clone(&service.context))
+    };
+    if let Some(context) = context {
+        let Some(_guard) = context.cache.acquire_cleanup_guard() else {
+            return Err("页面补丁缓存正在后台整理，请稍后重试".to_string());
+        };
+        let scan_running = context
+            .pending_scan
+            .lock()
+            .expect("asset scan slot poisoned")
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        let active_scan =
+            scan_running.then(|| cache_dir.join(format!("{}-asset-scan.json", context.cache.tag)));
+        let (result, removed_bases) = run(active_scan.as_deref());
+        context.cache.remove_unchanged_keys(&removed_bases);
+        Ok(result)
+    } else {
+        let (result, _removed_bases) = run(None);
+        Ok(result)
+    }
 }
 
 /// 只在请求阶段拦截名单内的脚本；未命中缓存的请求再要求暂停在响应阶段。
@@ -1237,10 +1319,10 @@ async fn on_request_paused(
                 "requestId": request_id,
                 "responseCode": status,
                 "responseHeaders": headers,
+                "body": body_base64,
             });
-            params["body"] = Value::String(body_base64.clone());
             let fulfilled = connection
-                .call("Fetch.fulfillRequest", params, session)
+                .call_ref("Fetch.fulfillRequest", &params, session)
                 .await;
             drop(permit);
             if let Err(error) = fulfilled {
@@ -1252,8 +1334,14 @@ async fn on_request_paused(
             context.update_page(&session_id, |stats| stats.patched += 1);
             let patch = StoredPatch {
                 status,
-                headers,
-                body_base64,
+                headers: match params["responseHeaders"].take() {
+                    Value::Array(headers) => headers,
+                    _ => unreachable!("responseHeaders was built from a Vec"),
+                },
+                body_base64: match params["body"].take() {
+                    Value::String(body) => body,
+                    _ => unreachable!("body was built from a String"),
+                },
             };
             log_service_event(
                 "renderer_asset_patch.rewrite",
@@ -1373,11 +1461,7 @@ async fn patch_response(
         .await?;
     let source = take_response_source(body)?;
     // 数字分包大多与补丁无关。先筛选前置字面量，避免传输无需改写的源码。
-    if !context
-        .anchors
-        .iter()
-        .any(|anchor| source.contains(anchor.as_str()))
-    {
+    if !context.prefilter.is_match(source.as_bytes()) {
         return Ok(None);
     }
     let (object_id, reused) = ensure_patch_object_id(connection, context, session_id, None).await?;
@@ -1423,6 +1507,9 @@ async fn patch_response(
     };
     // 同一页面会抑制重复失配日志；本次启动内始终禁止缓存失配资产。
     if !outcome.logs.is_empty() {
+        context.update_page(session_id, |stats| {
+            stats.failed_gates += outcome.logs.len() as u64
+        });
         context
             .uncacheable_assets
             .lock()

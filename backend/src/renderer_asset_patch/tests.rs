@@ -400,6 +400,7 @@ async fn renderer_asset_mismatches_are_rechecked_on_the_next_launch() {
             let context = service.context.clone();
             service.finish().await;
             assert!(context.cache.load(url).await.is_none());
+            assert_eq!(context.page_stats("main").unwrap().failed_gates, 1);
             // 重复求值不再输出日志时，仍不能把该资产写入缓存。
             context.cache_response(url, None);
             assert!(!context.cache.is_known_unchanged(url));
@@ -839,9 +840,9 @@ async fn cached_fulfillment_errors_release_the_shared_slot() {
 
 #[test]
 fn renderer_asset_component_only_counts_current_launch_records() {
-    let start = chrono::DateTime::parse_from_rfc3339("2026-11-05T00:00:00.500Z")
+    let start = crate::chrono::DateTime::parse_from_rfc3339("2026-11-05T00:00:00.500Z")
         .unwrap()
-        .with_timezone(&chrono::Utc);
+        .with_timezone(&crate::chrono::Utc);
     let record = |time: &str| {
         json!({
             "timestamp": time, "platform": "test", "event": "patch_failed",

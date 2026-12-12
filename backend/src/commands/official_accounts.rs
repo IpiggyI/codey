@@ -36,14 +36,12 @@ pub(super) async fn invoke(
             poll_login(state, &string_argument(args, "loginId")?, home).await
         }
         "cancel_official_account_login" => {
-            if let Some(session) = state
-                .official_account_logins
-                .lock()
-                .await
-                .remove(&string_argument(args, "loginId")?)
-            {
-                session.cancel();
+            let id = string_argument(args, "loginId")?;
+            let mut logins = state.official_account_logins.lock().await;
+            if logins.was_committed(&id) {
+                return Err("登录已写入官方账号库，无法取消".into());
             }
+            logins.cancel(&id).await;
             Ok(json!({"status":"ok"}))
         }
         "query_official_account_usage" => Ok(query_usage(state, args, home)
@@ -125,8 +123,16 @@ fn add_account(
 ) -> Result<Value, String> {
     let store = state.official_accounts();
     let account = store.upsert(account).map_err(|e| e.to_string())?;
+    added_account_payload(&store, &account.id, home)
+}
+
+fn added_account_payload(
+    store: &OfficialAccountStore,
+    id: &str,
+    home: &Path,
+) -> Result<Value, String> {
     let mut payload = store.payload(home).map_err(|e| e.to_string())?;
-    payload["accountId"] = json!(account.id);
+    payload["accountId"] = json!(id);
     Ok(payload)
 }
 
@@ -145,7 +151,7 @@ async fn start_login(state: &Arc<AppState>) -> Result<Value, String> {
     let auth_url = session.auth_url.clone();
     let callback_listening = session.callback_listening;
     let callback_error = session.callback_error.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
+    let login_id = crate::uuid::Uuid::new_v4().to_string();
     logins.insert(login_id.clone(), session);
     drop(logins);
     let url = auth_url.clone();
@@ -184,25 +190,30 @@ fn open_browser(url: &str) -> bool {
 async fn poll_login(state: &Arc<AppState>, id: &str, home: &Path) -> Result<Value, String> {
     let phase = {
         let mut logins = state.official_account_logins.lock().await;
-        logins.remove_expired();
+        logins.remove_expired().await;
         let Some(session) = logins.get(id) else {
-            return Ok(json!({"status":"expired","message":"登录已过期或已取消，请重新添加账号"}));
+            return Ok(expired_login());
         };
         let phase = session.phase();
-        if !matches!(phase, LoginPhase::Waiting | LoginPhase::Exchanging) {
-            logins.remove(id);
+        if matches!(phase, LoginPhase::Failed(_)) {
+            logins.cancel(id).await;
         }
         phase
     };
     match phase {
         LoginPhase::Waiting | LoginPhase::Exchanging => Ok(json!({"status":"wait"})),
         LoginPhase::Failed(message) => Ok(json!({"status":"failed","message":message})),
-        LoginPhase::Completed(account) => {
-            let _guard = state.official_account_lock.lock().await;
-            add_account(state, *account, home)
-        }
+        LoginPhase::Completed(account) => Ok(persist_login(state, id, *account, home)
+            .await?
+            .unwrap_or_else(expired_login)),
     }
 }
+
+fn expired_login() -> Value {
+    json!({"status":"expired","message":LOGIN_EXPIRED})
+}
+
+const LOGIN_EXPIRED: &str = "登录已过期或已取消，请重新添加账号";
 
 async fn submit_login_callback(
     state: &Arc<AppState>,
@@ -210,17 +221,47 @@ async fn submit_login_callback(
     callback_url: &str,
     home: &Path,
 ) -> Result<Value, String> {
+    let exchange = {
+        let mut logins = state.official_account_logins.lock().await;
+        logins.remove_expired().await;
+        let session = logins.get_mut(id).ok_or(LOGIN_EXPIRED)?;
+        session
+            .claim_manual_callback(callback_url)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let account = exchange.await.map_err(|e| e.to_string())?;
+    persist_login(state, id, account, home)
+        .await?
+        .ok_or_else(|| LOGIN_EXPIRED.into())
+}
+
+async fn persist_login(
+    state: &AppState,
+    id: &str,
+    account: crate::official_accounts::Account,
+    home: &Path,
+) -> Result<Option<Value>, String> {
+    // Cancel can remove the session while this command waits for the store.
+    // Hold the session lock from the final check through the credential write.
+    let _store_guard = state.official_account_lock.lock().await;
     let mut logins = state.official_account_logins.lock().await;
-    logins.remove_expired();
-    let session = logins.get(id).ok_or("登录已过期或已取消，请重新添加账号")?;
-    let account = session
-        .submit_callback(callback_url)
-        .await
-        .map_err(|e| e.to_string())?;
-    logins.remove(id);
+    logins.remove_expired().await;
+    if logins.get(id).is_none() {
+        return Ok(None);
+    }
+    let store = state.official_accounts();
+    let saved = store.upsert(account).map_err(|e| e.to_string());
+    let account = match saved {
+        Ok(account) => account,
+        Err(error) => {
+            logins.cancel(id).await;
+            return Err(error);
+        }
+    };
+    logins.mark_committed(id).await;
     drop(logins);
-    let _guard = state.official_account_lock.lock().await;
-    add_account(state, account, home)
+    added_account_payload(&store, &account.id, home).map(Some)
 }
 
 pub(super) async fn switch_account(
@@ -236,7 +277,8 @@ pub(super) async fn switch_account(
     let channel_id = format!("official:{id}");
     crate::channels::require_switch_model(home, &config, &channel_id)
         .map_err(|error| error.to_string())?;
-    config.selected_channel_id = Some(channel_id);
+    crate::channels::record_selection(home, &mut config, Some(channel_id))
+        .map_err(|error| error.to_string())?;
     config.settings_revision = config.settings_revision.saturating_add(1);
     let store = state.official_accounts();
     let payload = store
@@ -252,7 +294,9 @@ pub(super) async fn switch_account(
             Ok(payload)
         })
         .map_err(|e| format!("{e:#}"))?;
-    *state.config.write().await = config;
+    let mut current = state.config.write().await;
+    *current = config;
+    super::config_apply::supersede_running(state);
     Ok(payload)
 }
 
@@ -587,6 +631,15 @@ mod tests {
             .unwrap();
             assert_eq!(result["accounts"].as_array().unwrap().len(), 2);
             assert!(result["accountId"].is_string());
+            let cancel_error = invoke(
+                &state,
+                "cancel_official_account_login",
+                &json!({"loginId":"paste"}),
+                &home,
+            )
+            .await
+            .unwrap_err();
+            assert!(cancel_error.contains("无法取消"), "{cancel_error}");
             assert_eq!(
                 poll_login(&state, "paste", &home).await.unwrap()["status"],
                 "expired"
@@ -610,12 +663,13 @@ mod tests {
     #[tokio::test]
     async fn commands_official_account_oauth_unknown_cancelled_reject_paste() {
         let (_dir, home, state, _) = fixture();
-        let session = oauth::start_login_on_port(
-            Arc::new(CallbackExchange(std::sync::atomic::AtomicUsize::new(0))),
-            0,
-        )
-        .await
-        .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let exchange = Arc::new(CallbackExchange(std::sync::atomic::AtomicUsize::new(0)));
+        let session = oauth::start_login_with_listener(exchange.clone(), Ok(listener));
+        assert!(session.callback_listening);
         state
             .official_account_logins
             .lock()
@@ -629,6 +683,12 @@ mod tests {
         )
         .await
         .unwrap();
+        let replacement = oauth::start_login_on_port(exchange, port).await.unwrap();
+        assert!(
+            replacement.callback_listening,
+            "{:?}",
+            replacement.callback_error
+        );
         for id in ["unknown", "cancelled"] {
             assert!(
                 submit_login_callback(&state, id, "code=fake", &home)
@@ -661,6 +721,38 @@ mod tests {
             .await
             .insert("listener".into(), session);
         let query = format!("code=fake&state={expected}");
+        finish_browser_callback(address, &query).await;
+        let before = state.official_accounts().payload(&home).unwrap();
+        assert!(
+            submit_login_callback(&state, "listener", &query, &home)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.official_accounts().payload(&home).unwrap(), before);
+        let result = poll_login(&state, "listener", &home).await.unwrap();
+        assert_eq!(result["accounts"].as_array().unwrap().len(), 2);
+        let cancel_error = invoke(
+            &state,
+            "cancel_official_account_login",
+            &json!({"loginId":"listener"}),
+            &home,
+        )
+        .await
+        .unwrap_err();
+        assert!(cancel_error.contains("无法取消"), "{cancel_error}");
+        assert_eq!(
+            poll_login(&state, "listener", &home).await.unwrap()["status"],
+            "expired"
+        );
+        assert!(
+            submit_login_callback(&state, "listener", &query, &home)
+                .await
+                .is_err()
+        );
+        assert_eq!(exchange.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    async fn finish_browser_callback(address: std::net::SocketAddr, query: &str) {
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         socket
@@ -676,25 +768,80 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(response.starts_with("HTTP/1.1 200"));
-        let before = state.official_accounts().payload(&home).unwrap();
-        assert!(
-            submit_login_callback(&state, "listener", &query, &home)
-                .await
-                .is_err()
-        );
-        assert_eq!(state.official_accounts().payload(&home).unwrap(), before);
-        let result = poll_login(&state, "listener", &home).await.unwrap();
-        assert_eq!(result["accounts"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn official_accounts_cancel_prevents_browser_login_waiting_to_write() {
+        assert_cancel_prevents_login_write(false).await;
+    }
+
+    #[tokio::test]
+    async fn official_accounts_cancel_prevents_manual_login_waiting_to_write() {
+        assert_cancel_prevents_login_write(true).await;
+    }
+
+    async fn assert_cancel_prevents_login_write(manual: bool) {
+        let (_dir, home, state, _) = fixture();
+        let auth_path = home.join("auth.json");
+        let auth_before = std::fs::read(&auth_path).unwrap();
+        let accounts_before = state.official_accounts().payload(&home).unwrap();
+        let exchange = Arc::new(CallbackExchange(Default::default()));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener = if manual {
+            Err(anyhow::anyhow!("test uses an injected callback"))
+        } else {
+            Ok(listener)
+        };
+        let session = oauth::start_login_with_listener(exchange.clone(), listener);
+        let url = reqwest::Url::parse(&session.auth_url).unwrap();
+        let callback_state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1;
+        let query = format!("code=fake&state={callback_state}");
+        if !manual {
+            finish_browser_callback(address, &query).await;
+        }
+        state
+            .official_account_logins
+            .lock()
+            .await
+            .insert("login".into(), session);
+        let write_guard = state.official_account_lock.lock().await;
+        let finish = async {
+            if manual {
+                submit_login_callback(&state, "login", &query, &home).await
+            } else {
+                poll_login(&state, "login", &home).await
+            }
+        };
+        tokio::pin!(finish);
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        assert_eq!(exchange.0.load(Ordering::SeqCst), 1);
         assert_eq!(
-            poll_login(&state, "listener", &home).await.unwrap()["status"],
-            "expired"
+            invoke(
+                &state,
+                "cancel_official_account_login",
+                &json!({"loginId":"login"}),
+                &home
+            )
+            .await
+            .unwrap()["status"],
+            "ok"
         );
-        assert!(
-            submit_login_callback(&state, "listener", &query, &home)
-                .await
-                .is_err()
+        drop(write_guard);
+        let result = finish.await;
+        assert_eq!(
+            state.official_accounts().payload(&home).unwrap(),
+            accounts_before,
+            "manual={manual}, result={result:?}"
         );
-        assert_eq!(exchange.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&auth_path).unwrap(), auth_before);
+        if manual {
+            assert!(result.unwrap_err().contains("已过期或已取消"));
+        } else {
+            assert_eq!(result.unwrap()["status"], "expired");
+        }
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, Arc<AppState>, String) {
@@ -717,6 +864,8 @@ mod tests {
     #[tokio::test]
     async fn commands_official_accounts_import_list_switch_remove_never_start_runtime() {
         let (_dir, home, state, id) = fixture();
+        let config_toml = b"profile = 'work'\n[profiles.work]\nmodel_provider = 'relay'\n[model_providers.relay]\nbase_url = 'https://relay.example/v1'\n";
+        std::fs::write(home.join("config.toml"), config_toml).unwrap();
         state.config.write().await.default_model = "global-model".into();
         let original = std::fs::read(home.join("auth.json")).unwrap();
         let modified = std::fs::metadata(home.join("auth.json"))
@@ -750,6 +899,19 @@ mod tests {
         assert_eq!(
             state.config.read().await.selected_channel_id,
             Some(format!("official:{id}"))
+        );
+        assert_eq!(
+            state
+                .store
+                .load()
+                .unwrap()
+                .selected_channel_config_provider_id
+                .as_deref(),
+            Some("relay")
+        );
+        assert_eq!(
+            std::fs::read(home.join("config.toml")).unwrap(),
+            config_toml
         );
         assert!(state.runtime.lock().await.is_none());
         let before_remove = std::fs::read(home.join("auth.json")).unwrap();

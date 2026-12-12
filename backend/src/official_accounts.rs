@@ -75,7 +75,7 @@ impl Account {
         Ok(Self {
             id: account_key(auth["tokens"]["account_id"].as_str().unwrap()),
             added_at: unix_timestamp(),
-            generation: uuid::Uuid::new_v4().to_string(),
+            generation: crate::uuid::Uuid::new_v4().to_string(),
             plan_type: None,
             email: None,
             invalid: false,
@@ -216,7 +216,7 @@ impl OfficialAccountStore {
     }
 
     pub(crate) fn save_credentials(&self, mut account: Account) -> Result<Account> {
-        account.generation = uuid::Uuid::new_v4().to_string();
+        account.generation = crate::uuid::Uuid::new_v4().to_string();
         storage::write_private(&self.path(&account.id)?, &serde_json::to_vec(&account)?)?;
         Ok(account)
     }
@@ -253,7 +253,7 @@ impl OfficialAccountStore {
             let parse_refresh = |auth: &Value| {
                 auth["last_refresh"]
                     .as_str()
-                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
             };
             let newer = match (parse_refresh(&account.auth), parse_refresh(&stored.auth)) {
                 (Some(current), Some(saved)) => current >= saved,
@@ -327,7 +327,7 @@ impl OfficialAccountStore {
         let backup = self
             .root
             .join("backups")
-            .join(format!("{}.json", uuid::Uuid::new_v4()));
+            .join(format!("{}.json", crate::uuid::Uuid::new_v4()));
         if let Some(bytes) = &original {
             storage::write_private(&backup, bytes).context("备份当前官方登录失败")?;
             ensure!(fs::read(&backup)? == *bytes, "官方登录备份校验失败");

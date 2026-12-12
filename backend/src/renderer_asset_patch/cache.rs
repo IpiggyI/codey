@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{css_asset_name, log_service_event};
 
@@ -180,6 +180,36 @@ impl PatchCache {
         true
     }
 
+    pub(super) fn acquire_cleanup_guard(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, Option<Instant>>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.last_pruned.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) fn remove_unchanged_keys(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .unchanged_entries
+            .write()
+            .expect("unchanged cache index poisoned");
+        for key in keys {
+            guard.remove(key);
+        }
+    }
+
     /// 删掉其他补丁版本的条目，并按最近使用时间把总量和条目数压到上限以内。
     pub(super) fn prune_to(&self, max_bytes: u64, max_entries: usize) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -318,4 +348,42 @@ pub(super) fn store_entry(dir: &Path, name: &str, patch: Option<StoredPatch>) ->
 
 fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     crate::fs_util::atomic_write(path, contents)
+}
+
+fn is_known_tag_prefix(name: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = name.split_once('-')?;
+    if tag.len() == 16
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !rest.is_empty()
+    {
+        Some((tag, rest))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn recognized_patch_cache_entry_base(file_name: &str) -> Option<String> {
+    if let Some((tag, rest)) = is_known_tag_prefix(file_name) {
+        if rest == "asset-scan.json" {
+            return Some(file_name.to_string());
+        }
+        if let Some(asset) = rest.strip_suffix(".meta.json")
+            && cacheable_asset_name(asset)
+        {
+            return Some(format!("{tag}-{asset}"));
+        }
+        if cacheable_asset_name(rest) {
+            return Some(file_name.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_recognized_patch_cache_temp(file_name: &str) -> bool {
+    let Some(stripped) = file_name.strip_prefix('.') else {
+        return false;
+    };
+    file_name.ends_with(".tmp") && is_known_tag_prefix(stripped).is_some()
 }

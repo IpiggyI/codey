@@ -1,5 +1,4 @@
 use anyhow::Result;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -303,7 +302,7 @@ pub(crate) fn rewrite_if_unchanged(
             .read(true)
             .write(true)
             .open(destination)?;
-        file.try_lock_exclusive()?;
+        file.try_lock()?;
         return replace_with_check(destination, contents, metadata, || {
             let mut reader = zstd::Decoder::new(&mut file)?;
             compare_content(&mut reader, original)?;
@@ -342,7 +341,7 @@ pub(crate) fn rewrite_if_unchanged(
             .read(true)
             .write(true)
             .open(destination)?;
-        current.try_lock_exclusive()?;
+        current.try_lock()?;
         compare_content(&mut current, original)?;
         ensure_current_path(destination)?;
         anyhow::ensure!(
@@ -423,7 +422,7 @@ pub(crate) fn recover_rollout_write(destination: &Path) -> Result<()> {
         .read(true)
         .write(true)
         .open(destination)?;
-    file.try_lock_exclusive()?;
+    file.try_lock()?;
     anyhow::ensure!(
         rollout_identity(&file.metadata()?) == recovery.identity,
         "会话文件身份已变化，保留恢复记录以供检查"

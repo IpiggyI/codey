@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use fs2::FileExt;
 
 use super::STATE_DIRECTORY;
 
@@ -91,10 +90,10 @@ fn remove_unlocked_file(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         return false;
     };
-    if file.try_lock_exclusive().is_err() {
+    if file.try_lock().is_err() {
         return false;
     }
-    let _ = FileExt::unlock(&file);
+    let _ = file.unlock();
     drop(file);
     fs::remove_file(path).is_ok()
 }
@@ -140,7 +139,7 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
             let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
                 return false;
             };
-            if file.try_lock_exclusive().is_err() {
+            if file.try_lock().is_err() {
                 return false;
             }
             locks.push((path, file));
@@ -152,9 +151,17 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
         return false;
     }
     for (path, file) in locks {
-        let _ = FileExt::unlock(&file);
+        // On Unix, unlink while the old inode is locked so a waiter must
+        // recheck the path after it acquires that inode's lock.
+        #[cfg(unix)]
+        if fs::remove_file(&path).is_err() {
+            return false;
+        }
         drop(file);
-        let _ = fs::remove_file(path);
+        #[cfg(not(unix))]
+        if fs::remove_file(&path).is_err() {
+            return false;
+        }
     }
     fs::remove_dir(dir).is_ok()
 }

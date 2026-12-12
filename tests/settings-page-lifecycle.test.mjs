@@ -7,7 +7,7 @@ const source = await readFile(new URL("../src/SettingsLayout.tsx", import.meta.u
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
-const pages = ["overview", "models", "prompt", "subagents", "mcp", "skills"];
+const pages = ["overview", "models", "prompt", "subagents", "mcp", "skills", "storageCleanup"];
 
 // 与现有组件测试一样，用轻量 hook/组件身份模型验证生命周期，无需 DOM 或新增依赖。
 function layoutHarness() {
@@ -71,7 +71,7 @@ function layoutHarness() {
       return { ...node, props: { ...node.props, children: visit(node.props.children, `${address}.children`) } };
     }
     // 每次父级更新都生成新的内容元素和 render callback，模拟 App 的实际调用。
-    const sections = Object.fromEntries(pages.map(id => [id, ["models", "prompt"].includes(id)
+    const sections = Object.fromEntries(pages.map(id => [id, ["models", "prompt", "storageCleanup"].includes(id)
       ? pageActive => { callbacks.push({ id, active: pageActive }); return jsx(Page, { id, active: pageActive }); }
       : jsx(Page, { id })]));
     tree = visit(jsx(exports.SettingsLayout, { sections, hidden, active, ...extra }), "root");
@@ -165,7 +165,7 @@ test("hiding the whole layout keeps the models page mounted and restores it with
 test("sidebar lists this fork's core pages in order with glossary-safe titles", () => {
   const harness = layoutHarness();
   const groups = harness.find("div").filter(node => node.props.className === "settings-nav-group-title");
-  assert.deepEqual(groups.map(node => node.props.children), ["核心配置", "扩展生态"]);
+  assert.deepEqual(groups.map(node => node.props.children), ["核心配置", "扩展生态", "系统维护"]);
   const labels = harness.find("button").map(node => [node.props.id.replace(/^settings-menu-/, ""), node.props.children[1].props.children]);
   assert.deepEqual(labels, [
     ["overview", "基础功能"],
@@ -174,6 +174,7 @@ test("sidebar lists this fork's core pages in order with glossary-safe titles", 
     ["subagents", "子代理优化"],
     ["mcp", "MCP 管理"],
     ["skills", "Skill 管理"],
+    ["storageCleanup", "存储清理"],
   ]);
   assert.doesNotMatch(source, /线路|Codey 插件/);
 });
@@ -227,8 +228,8 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.ok(harness.page("mcp"));
 
   press(0, "ArrowUp");
-  assert.equal(focused, "settings-menu-skills");
-  assert.equal(isActive("skills"), true);
+  assert.equal(focused, "settings-menu-storageCleanup");
+  assert.equal(isActive("storageCleanup"), true);
 
   press(1, "ArrowRight");
   assert.equal(focused, "settings-menu-prompt");
@@ -239,8 +240,17 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.equal(isActive("overview"), true);
 
   press(0, "End");
-  assert.equal(focused, "settings-menu-skills");
-  assert.equal(isActive("skills"), true);
+  assert.equal(focused, "settings-menu-storageCleanup");
+  assert.equal(isActive("storageCleanup"), true);
+});
+
+test("external navigationRequest activates storageCleanup and mounts it on demand", () => {
+  const harness = layoutHarness();
+  assert.equal(harness.page("storageCleanup"), undefined);
+  harness.render(false, true, { navigationRequest: { page: "storageCleanup", seq: 1 } });
+  harness.render(false, true, { navigationRequest: { page: "storageCleanup", seq: 1 } });
+  assert.ok(harness.page("storageCleanup"));
+  assert.equal(harness.page("storageCleanup").active, true);
 });
 
 test("content footer floats inside the content region and survives page switches", () => {

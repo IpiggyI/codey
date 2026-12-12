@@ -12,9 +12,9 @@ test("directory picker preflight and launch share Store update recovery", async 
     commands.indexOf("pub async fn save_codey_config("),
   );
   assert.match(preflight, /find_configured_codex_app_dir\(&configured_app_path\)/);
-  assert.match(preflight, /if resolved.is_some\(\)\s*\{\s*return Ok\(\(\)\);/);
+  assert.match(preflight, /if let Some\(app_dir\) = resolved \{[\s\S]*?return Ok\(\(\)\);\s*\}/);
   assert.ok(
-    preflight.indexOf("if resolved.is_some()")
+    preflight.indexOf("if let Some(app_dir) = resolved")
       < preflight.indexOf("select_codex_app_directory().await"),
   );
   const launch = launcher.slice(

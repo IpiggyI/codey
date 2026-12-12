@@ -43,6 +43,7 @@ const EXPORT_STYLE_SHEETS = {
   Spinner: ["spinner"],
   Switch: ["switch"],
   Table: ["table"],
+  Tabs: ["tabs"],
   toast: ["toast"],
   ToastProvider: ["toast", "close-button", "button", "spinner"],
   Tooltip: ["tooltip"],

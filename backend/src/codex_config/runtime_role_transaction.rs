@@ -12,6 +12,14 @@ struct RuntimeAgentFileSnapshot {
 }
 
 pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &Path) -> Result<()> {
+    refresh_runtime_subagent_roles_with(config, marker, write_lease)
+}
+
+fn refresh_runtime_subagent_roles_with(
+    config: &CodeyConfig,
+    marker: &Path,
+    persist_lease: impl FnOnce(&Path, &RuntimeConfigLease) -> Result<()>,
+) -> Result<()> {
     anyhow::ensure!(
         config.subagent_optimization,
         "当前 Codey 配置未启用子代理协作优化"
@@ -26,7 +34,6 @@ pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &P
     );
 
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
-    create_private_dir_all(&constraints_dir)?;
     let runtime_roles = runtime_subagent_roles(
         Some(&config.subagent_roles),
         &config.subagent_model,
@@ -39,40 +46,44 @@ pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &P
         &config.subagent_model,
         &config.subagent_reasoning_effort,
     )?;
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
-    let plans = plan_runtime_agent_files(
-        &constraints_dir,
-        &registration_roles,
-        fastctx_instructions.as_deref(),
-    )
-    .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
+    let fastctx_instructions = state
+        .fastctx_command
+        .as_ref()
+        .map(|_| CODEY_FASTCTX_GUIDANCE);
+    let plans =
+        plan_runtime_agent_files(&constraints_dir, &registration_roles, fastctx_instructions)
+            .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
     let expected_hashes = runtime_agent_plan_hashes(&plans);
     let runtime_home = runtime_home_for_lease(&state);
     let mut snapshots = snapshot_runtime_agent_files(&constraints_dir)?;
+    let guidance_path = constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE);
+    if fastctx_instructions.is_some() {
+        snapshots.push(RuntimeAgentFileSnapshot {
+            contents: read_optional(&guidance_path)?,
+            path: guidance_path.clone(),
+        });
+    }
     let (runtime_policy_path, runtime_policy_pending_path) =
         crate::subagent_gate::runtime_subagent_policy_paths(&runtime_home);
     snapshots.push(RuntimeAgentFileSnapshot {
         contents: read_optional(&runtime_policy_path)?,
         path: runtime_policy_path,
     });
-    snapshots.push(RuntimeAgentFileSnapshot {
-        contents: read_optional(&runtime_policy_pending_path)?,
-        path: runtime_policy_pending_path,
-    });
+    let pending_snapshot = read_optional(&runtime_policy_pending_path)?;
 
     let catalog = crate::subagent_policy::catalog_snapshot_for_config(config);
+    crate::subagent_gate::begin_runtime_subagent_policy_update(
+        &runtime_home,
+        &runtime_roles,
+        &expected_hashes,
+        &catalog,
+    )?;
     let update = (|| -> Result<()> {
-        crate::subagent_gate::begin_runtime_subagent_policy_update(
-            &runtime_home,
-            &runtime_roles,
-            &expected_hashes,
-            &catalog,
-        )?;
-        let registrations = prepare_runtime_agent_files(
-            &constraints_dir,
-            &registration_roles,
-            fastctx_instructions.as_deref(),
-        )?;
+        if let Some(guidance) = fastctx_instructions {
+            create_private_dir_all(&constraints_dir)?;
+            rebuild_constraint_file(&guidance_path, guidance)?;
+        }
+        let registrations = write_runtime_agent_files(&constraints_dir, plans)?;
         verify_runtime_agent_files(&registrations, registration_roles.len())?;
         state.subagent_model.clone_from(&config.subagent_model);
         state
@@ -85,7 +96,7 @@ pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &P
         state.runtime_home.clone_from(&runtime_home);
         state.runtime_agent_schema_version = RUNTIME_AGENT_SCHEMA_VERSION;
         state.runtime_agent_hashes.clone_from(&expected_hashes);
-        write_lease(marker, &state)?;
+        persist_lease(marker, &state)?;
         crate::subagent_gate::commit_runtime_subagent_policy(
             &runtime_home,
             &runtime_roles,
@@ -95,9 +106,14 @@ pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &P
     })();
 
     if let Err(error) = update {
-        if let Err(rollback_error) =
-            restore_runtime_agent_files_and_lease(&snapshots, marker, &original_lease)
-        {
+        if let Err(rollback_error) = restore_runtime_agent_files_and_lease(
+            &snapshots,
+            marker,
+            &original_lease,
+        )
+        .and_then(|()| {
+            restore_optional_bytes(&runtime_policy_pending_path, pending_snapshot.as_deref())
+        }) {
             anyhow::bail!(
                 "更新 Codey 子代理运行时文件失败：{error:#}；回滚运行时文件也失败：{rollback_error:#}"
             );
@@ -109,8 +125,13 @@ pub(super) fn refresh_runtime_subagent_roles_at(config: &CodeyConfig, marker: &P
 
 fn snapshot_runtime_agent_files(constraints_dir: &Path) -> Result<Vec<RuntimeAgentFileSnapshot>> {
     crate::config::owned_subagent_role_ids()
-        .map(|role| {
-            let path = runtime_agent_path(constraints_dir, role);
+        .flat_map(|role| {
+            [
+                runtime_agent_path(constraints_dir, role),
+                runtime_agent_source_path(constraints_dir, role),
+            ]
+        })
+        .map(|path| {
             let contents = read_optional(&path)?;
             Ok(RuntimeAgentFileSnapshot { path, contents })
         })
@@ -157,4 +178,50 @@ fn restore_runtime_agent_files_and_lease(
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("；"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_failure_restores_sources_generated_roles_and_policy_before_clearing_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex-home");
+        let marker = dir.path().join("state/lease.json");
+        let config = CodeyConfig {
+            subagent_optimization: true,
+            ..CodeyConfig::default()
+        }
+        .normalize();
+        prepare_subagent_apply_test(&home, &marker, &config).unwrap();
+        let constraints = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
+        let source = runtime_agent_source_path(&constraints, SUBAGENT_ROLE_DEFAULT);
+        fs::write(&source, b"previous source").unwrap();
+        let role = runtime_agent_path(&constraints, SUBAGENT_ROLE_DEFAULT);
+        let (policy, pending) = crate::subagent_gate::runtime_subagent_policy_paths(&home);
+        let previous_role = fs::read(&role).unwrap();
+        let previous_lease = fs::read(&marker).unwrap();
+        let previous_policy = fs::read(&policy).unwrap();
+        let mut changed = config;
+        changed
+            .subagent_roles
+            .get_mut(SUBAGENT_ROLE_DEFAULT)
+            .unwrap()
+            .model = "replacement".into();
+        let error = refresh_runtime_subagent_roles_with(&changed, &marker, |path, lease| {
+            assert!(pending.is_file());
+            assert_ne!(fs::read(&source)?, b"previous source");
+            assert_ne!(fs::read(&role)?, previous_role);
+            write_lease(path, lease)?;
+            anyhow::bail!("injected lease persistence failure");
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("injected lease persistence failure"));
+        assert_eq!(fs::read(&source).unwrap(), b"previous source");
+        assert_eq!(fs::read(&role).unwrap(), previous_role);
+        assert_eq!(fs::read(&marker).unwrap(), previous_lease);
+        assert_eq!(fs::read(&policy).unwrap(), previous_policy);
+        assert!(!pending.exists());
+    }
 }

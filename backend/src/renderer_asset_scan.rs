@@ -12,7 +12,6 @@ use std::time::UNIX_EPOCH;
 
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
-use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -66,14 +65,16 @@ pub(crate) fn patch_items() -> Result<Vec<PatchItem>> {
 
 struct Coverage {
     matcher: AhoCorasick,
+    anchor_count: usize,
+    found: Vec<bool>,
     alternatives: Vec<Vec<Vec<usize>>>,
     items: Vec<ItemCoverage>,
 }
 
 impl Coverage {
-    fn new() -> Result<Self> {
+    fn new(anchors: &[String]) -> Result<Self> {
         let definitions = patch_items()?;
-        let mut literals = Vec::new();
+        let mut literals = anchors.to_vec();
         let alternatives = definitions
             .iter()
             .map(|item| {
@@ -88,7 +89,9 @@ impl Coverage {
             })
             .collect();
         Ok(Self {
+            found: vec![false; literals.len()],
             matcher: AhoCorasick::new(literals)?,
+            anchor_count: anchors.len(),
             alternatives,
             items: definitions
                 .into_iter()
@@ -102,16 +105,18 @@ impl Coverage {
         })
     }
 
-    fn observe(&mut self, bytes: &[u8]) {
-        let mut found = vec![false; self.matcher.patterns_len()];
+    fn observe(&mut self, bytes: &[u8]) -> bool {
+        // 同一遍扫描更新逐项覆盖并筛选拦截候选。重叠搜索保留共享字面量的所有索引。
+        self.found.fill(false);
         for hit in self.matcher.find_overlapping_iter(bytes) {
-            found[hit.pattern().as_usize()] = true;
+            self.found[hit.pattern().as_usize()] = true;
         }
         for (item, alternatives) in self.items.iter_mut().zip(&self.alternatives) {
             item.present |= alternatives
                 .iter()
-                .any(|alt| alt.iter().all(|index| found[*index]));
+                .any(|alt| alt.iter().all(|index| self.found[*index]));
         }
+        self.found[..self.anchor_count].contains(&true)
     }
 }
 
@@ -187,8 +192,9 @@ fn read_cache(cache_file: &Path, identity: &SourceIdentity) -> Option<AssetScan>
     (cached.source == *identity).then_some(cached.scan)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum AssetSource {
-    /// `app.asar`；`unpacked` 指向同名 `.asar.unpacked` 目录。
+    /// `webview.asar` 或 `app.asar`；`unpacked` 指向同名 `.asar.unpacked` 目录。
     Asar { archive: PathBuf, unpacked: PathBuf },
     /// 未打包的 `resources/app` 目录。
     Directory { app: PathBuf },
@@ -205,12 +211,14 @@ impl AssetSource {
             vec![app_dir.join("resources"), app_dir.join("app/resources")]
         };
         for resources in resources {
-            let archive = resources.join("app.asar");
-            if archive.is_file() {
-                return Ok(Self::Asar {
-                    unpacked: resources.join("app.asar.unpacked"),
-                    archive,
-                });
+            for archive_name in ["webview.asar", "app.asar"] {
+                let archive = resources.join(archive_name);
+                if archive.is_file() {
+                    return Ok(Self::Asar {
+                        unpacked: resources.join(format!("{archive_name}.unpacked")),
+                        archive,
+                    });
+                }
             }
             let app = resources.join("app");
             if app.join("webview/assets").is_dir() {
@@ -240,15 +248,9 @@ impl AssetSource {
     }
 
     fn scan(&self, anchors: &[String]) -> Result<AssetScan> {
-        // 字面量数量有限，复用子串查找器可减少大脚本上逐字节多模式匹配的成本。
-        let finders = anchors
-            .iter()
-            .map(|anchor| Finder::new(anchor.as_bytes()))
-            .collect::<Vec<_>>();
-        let matches = |bytes: &[u8]| finders.iter().any(|finder| finder.find(bytes).is_some());
         match self {
-            Self::Asar { archive, unpacked } => scan_asar(archive, unpacked, &matches),
-            Self::Directory { app } => scan_directory(&app.join("webview/assets"), &matches),
+            Self::Asar { archive, unpacked } => scan_asar(archive, unpacked, anchors),
+            Self::Directory { app } => scan_directory(&app.join("webview/assets"), anchors),
         }
     }
 }
@@ -277,11 +279,7 @@ fn is_scannable_asset(relative: &str) -> bool {
         || css_asset_name(relative.strip_prefix("async/").unwrap_or(relative))
 }
 
-fn scan_asar(
-    archive: &Path,
-    unpacked: &Path,
-    matches: &impl Fn(&[u8]) -> bool,
-) -> Result<AssetScan> {
+fn scan_asar(archive: &Path, unpacked: &Path, anchors: &[String]) -> Result<AssetScan> {
     let mut file = File::open(archive)
         .with_context(|| format!("无法打开 Codex 归档：{}", archive.display()))?;
     let archive_len = file.metadata().context("无法读取 Codex 归档大小")?.len();
@@ -311,7 +309,7 @@ fn scan_asar(
 
     let mut entries: Vec<(String, &Value)> = Vec::new();
     asset_entries(assets, "", &mut entries);
-    let mut coverage = Coverage::new()?;
+    let mut coverage = Coverage::new(anchors)?;
     let mut candidates = Vec::new();
     let mut buffer = Vec::new();
     for (relative, node) in &entries {
@@ -344,8 +342,7 @@ fn scan_asar(
             file.read_exact(&mut buffer)
                 .with_context(|| format!("无法读取 ASAR 条目：{relative}"))?;
         }
-        coverage.observe(&buffer);
-        if is_scannable_asset(relative) && matches(&buffer) {
+        if coverage.observe(&buffer) && is_scannable_asset(relative) {
             candidates.push(relative.clone());
         }
     }
@@ -360,7 +357,7 @@ fn scan_asar(
     })
 }
 
-fn scan_directory(assets: &Path, matches: &impl Fn(&[u8]) -> bool) -> Result<AssetScan> {
+fn scan_directory(assets: &Path, anchors: &[String]) -> Result<AssetScan> {
     fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) -> Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -383,16 +380,25 @@ fn scan_directory(assets: &Path, matches: &impl Fn(&[u8]) -> bool) -> Result<Ass
     }
     let mut paths = Vec::new();
     walk(assets, assets, &mut paths)?;
-    let mut coverage = Coverage::new()?;
+    let mut coverage = Coverage::new(anchors)?;
     let mut candidates = Vec::new();
+    let mut buffer = Vec::with_capacity(256 * 1024);
     for relative in &paths {
         let path = assets.join(relative);
         let size = std::fs::metadata(&path)?.len();
         ensure!(size <= MAX_SCANNED_ASSET_BYTES, "资源文件过大：{relative}");
-        let bytes = std::fs::read(&path)
+        buffer.clear();
+        File::open(&path)
+            .and_then(|file| {
+                file.take(MAX_SCANNED_ASSET_BYTES + 1)
+                    .read_to_end(&mut buffer)
+            })
             .with_context(|| format!("无法读取资源文件：{}", path.display()))?;
-        coverage.observe(&bytes);
-        if is_scannable_asset(relative) && matches(&bytes) {
+        ensure!(
+            buffer.len() as u64 <= MAX_SCANNED_ASSET_BYTES,
+            "资源文件过大：{relative}"
+        );
+        if coverage.observe(&buffer) && is_scannable_asset(relative) {
             candidates.push(relative.clone());
         }
     }
@@ -418,18 +424,15 @@ mod tests {
 
     #[test]
     fn renderer_asset_real_package_has_no_offline_failures() {
-        let assets = Path::new("/tmp/codex-26.1029-webview/assets");
-        if !assets.is_dir() {
+        let Some(assets) = std::env::var_os("CODEY_REAL_WEBVIEW_ASSETS") else {
             eprintln!("未提供真实 Codex 包，跳过目录扫描");
             return;
+        };
+        let scan = scan_directory(Path::new(&assets), &anchors()).unwrap();
+        for disable_pet in [false, true] {
+            let missing = scan.missing_items(disable_pet);
+            assert!(missing.is_empty(), "disable_pet={disable_pet}: {missing:?}");
         }
-        let matcher = AhoCorasick::new(anchors()).unwrap();
-        let scan = scan_directory(assets, &|bytes| matcher.is_match(bytes)).unwrap();
-        assert!(
-            scan.missing_items(true).is_empty(),
-            "{:?}",
-            scan.missing_items(true)
-        );
         println!(
             "真实包存在项目：{:?}",
             scan.items
@@ -464,14 +467,17 @@ mod tests {
     }
 
     #[test]
-    fn renderer_asset_avatar_overlay_prewarm_absent_from_numeric_build_is_not_missing() {
-        // Codex 26.1120 起页面不再发送 shouldPrewarmAvatarOverlay，数字构建里缺失不算失配。
+    fn renderer_asset_legacy_avatar_and_pinned_scroll_absence_is_not_missing() {
+        // 数字构建允许省略已由新版 Codex 取代的旧版项。
         let temp = tempfile::tempdir().unwrap();
         let assets = temp.path().join("resources/app/webview/assets");
         std::fs::create_dir_all(&assets).unwrap();
         std::fs::write(assets.parent().unwrap().join("index.html"), "fixture").unwrap();
         for (index, item) in patch_items().unwrap().iter().enumerate() {
-            if item.label != "avatar overlay prewarm" {
+            if !matches!(
+                item.label.as_str(),
+                "avatar overlay prewarm" | "thread resize pinned top"
+            ) {
                 std::fs::write(
                     assets.join(format!("{index}.0123456789.js")),
                     item.alternatives[0].join(";"),
@@ -492,7 +498,7 @@ mod tests {
 
     #[test]
     fn renderer_asset_alternative_requires_literals_in_one_script() {
-        let mut coverage = Coverage::new().unwrap();
+        let mut coverage = Coverage::new(&anchors()).unwrap();
         coverage.observe(b"supportsIndependentSpeedModes");
         coverage.observe(b"ultrafast_mode");
         assert!(
@@ -729,5 +735,108 @@ mod tests {
             scan.candidates,
             ["2.bbbbbbbbbb.js", "async/1.aaaaaaaaaa.js"]
         );
+    }
+    #[test]
+    fn split_webview_asar_supersedes_the_legacy_cache_and_uses_its_own_unpacked_files() {
+        let temp = tempfile::tempdir().unwrap();
+        for layout in ["Codex.app/Contents/Resources", "Codex/app/resources"] {
+            let resources = temp.path().join(layout);
+            let app = resources.parent().unwrap().parent().unwrap();
+            let unpacked = resources.join("webview.asar.unpacked/webview/assets/async");
+            std::fs::create_dir_all(&unpacked).unwrap();
+            let legacy = resources.join("app.asar");
+            write_asar(
+                &legacy,
+                &[(
+                    "webview/assets/1.aaaaaaaaaa.js",
+                    b"serviceTierAccess:isLoading:",
+                )],
+                &[],
+            );
+            let cache = resources.join("scan.json");
+            let original = load_or_scan(app, &cache, &anchors()).unwrap();
+            assert_eq!(original.scan.candidates, ["1.aaaaaaaaaa.js"]);
+            assert!(load_or_scan(app, &cache, &anchors()).unwrap().cached);
+
+            write_asar(&legacy, &[("package.json", b"{}")], &[]);
+            let webview = resources.join("webview.asar");
+            let external = "webview/assets/async/3.cccccccccc.js";
+            std::fs::write(unpacked.join("3.cccccccccc.js"), b"sendMessageFromView").unwrap();
+            write_asar(
+                &webview,
+                &[
+                    (
+                        "webview/assets/2.bbbbbbbbbb.js",
+                        b"serviceTierAccess:isLoading:",
+                    ),
+                    (external, b"sendMessageFromView"),
+                ],
+                &[external],
+            );
+
+            let source = AssetSource::locate(app).unwrap();
+            // 按路径分量比较：Windows 上同一路径可能混用 / 与 \ 分隔符。
+            assert_eq!(Path::new(&source.identity().unwrap().path), webview);
+            let updated = load_or_scan(app, &cache, &anchors()).unwrap();
+            assert!(!updated.cached);
+            assert_eq!(
+                updated.scan.candidates,
+                ["2.bbbbbbbbbb.js", "async/3.cccccccccc.js"]
+            );
+            assert!(load_or_scan(app, &cache, &anchors()).unwrap().cached);
+        }
+    }
+
+    #[test]
+    fn synced_renderer_asset_literals_preserve_per_item_coverage() {
+        let mut coverage = Coverage::new(&anchors()).unwrap();
+        for (label, incomplete, complete) in [
+            (
+                "browser sidebar conversation disposer export",
+                "removeConversationBrowserStateIfEmpty( ownerRoutePathsByConversation.delete(",
+                "browser-sidebar-destroy-webview",
+            ),
+            (
+                "file breadcrumb resize observer guard",
+                "review.fileSource.breadcrumb.ariaLabel currentCSSZoom",
+                r#""--path-width""#,
+            ),
+            (
+                "durable host lsp configured languages skip",
+                r#""lsp-configured-languages" .configuredLanguageIds("#,
+                r#""login-required""#,
+            ),
+            (
+                "in-progress null-phase worked-for guard",
+                "workedCompletedAtMs: finalAssistantStartedAtMs:",
+                r#""worked-for""#,
+            ),
+            (
+                "in-progress null-phase collapse guard",
+                "{isTurnInProgress: .phase==null&&",
+                ".requestUserInputAsync==null",
+            ),
+            (
+                "active conversation mark-read guard",
+                "chatGptConversationQueryById$ isTranscriptVisible:",
+                "?.dismissCurrent()",
+            ),
+            (
+                "composer usage banner controller",
+                "codex.upsellBanner.enterprise.warning.title onDismissImageGenerationLimit: canShowUsageBanners:",
+                "lowerPriorityContent",
+            ),
+        ] {
+            coverage.observe(incomplete.as_bytes());
+            coverage.observe(complete.as_bytes());
+            let index = coverage
+                .items
+                .iter()
+                .position(|item| item.label == label)
+                .unwrap();
+            assert!(!coverage.items[index].present, "{label}");
+            coverage.observe(format!("{incomplete} {complete}").as_bytes());
+            assert!(coverage.items[index].present, "{label}");
+        }
     }
 }
