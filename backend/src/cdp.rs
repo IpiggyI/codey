@@ -813,6 +813,8 @@ fn safe_injection_error_summary(error: &anyhow::Error) -> String {
         "Codey 浮层未就绪".to_string()
     } else if normalized.contains("codex 辅助窗口") {
         "注入目标是 Codex 辅助窗口，已改选主窗口".to_string()
+    } else if normalized.contains("空白文档缺少持久新文档脚本") {
+        "空白文档缺少持久新文档脚本，需重新安装桥接".to_string()
     } else if normalized.contains("尚未完成首次导航") {
         "Codex 页面尚未完成首次导航".to_string()
     } else {
@@ -903,8 +905,11 @@ impl ReadinessProbe {
     }
 }
 
-/// 根据探针结果判定这轮注入：辅助窗口与脚本缺失都需要重装，尚未导航只需等待。
-fn judge_readiness(probe: ReadinessProbe) -> std::result::Result<ReadinessProbe, VerifyFailure> {
+/// 辅助窗口与脚本缺失需要重装。空白页已注册文档脚本时可以等待首次导航。
+fn judge_readiness(
+    probe: ReadinessProbe,
+    persistent_scripts_registered: bool,
+) -> std::result::Result<ReadinessProbe, VerifyFailure> {
     if codey_runtime_core::cdp::is_auxiliary_codex_window_url(&probe.href) {
         return Err(VerifyFailure::reinstall(anyhow::anyhow!(
             "注入目标是 Codex 辅助窗口（{}），需要重新选择主窗口",
@@ -912,12 +917,17 @@ fn judge_readiness(probe: ReadinessProbe) -> std::result::Result<ReadinessProbe,
         )));
     }
     let href = probe.href.trim();
-    if !(probe.bridge && probe.overlay) {
-        if href.is_empty() || href.eq_ignore_ascii_case("about:blank") {
-            return Err(VerifyFailure::retain(anyhow::anyhow!(
-                "Codex 页面尚未完成首次导航"
+    if href.is_empty() || href.eq_ignore_ascii_case("about:blank") {
+        if !persistent_scripts_registered {
+            return Err(VerifyFailure::reinstall(anyhow::anyhow!(
+                "空白文档缺少持久新文档脚本，需重新安装桥接"
             )));
         }
+        return Err(VerifyFailure::retain(anyhow::anyhow!(
+            "Codex 页面尚未完成首次导航"
+        )));
+    }
+    if !(probe.bridge && probe.overlay) {
         let message = if probe.overlay_error.is_empty() {
             "未生成浮层控制器"
         } else {
@@ -926,13 +936,6 @@ fn judge_readiness(probe: ReadinessProbe) -> std::result::Result<ReadinessProbe,
         // 浮层由加载器脚本同步生成，缺失说明注入脚本没在当前文档执行，只能重装。
         return Err(VerifyFailure::reinstall(anyhow::anyhow!(
             "Codey 内嵌配置面板注入失败：{message}"
-        )));
-    }
-    if href.is_empty() || href.eq_ignore_ascii_case("about:blank") {
-        // 脚本已在初始空白文档执行，文档脚本会覆盖随后提交的应用文档；但目标
-        // 是否主窗口要等真实地址出现才能确认。
-        return Err(VerifyFailure::retain(anyhow::anyhow!(
-            "Codex 页面尚未完成首次导航"
         )));
     }
     Ok(probe)
@@ -1085,7 +1088,7 @@ async fn verify_injection(
             .map_err(|error| VerifyFailure::retain(error.context("确认页面注入就绪失败")))?,
     };
     let probe = ReadinessProbe::from_response(&response).map_err(VerifyFailure::retain)?;
-    judge_readiness(probe)
+    judge_readiness(probe, bridge.pump.persistent_scripts_registered())
 }
 
 /// 独立连接上的就绪探针，预算受整轮截止时间约束。超时说明页面忙或仍在
@@ -1780,7 +1783,7 @@ mod tests {
 
     #[test]
     fn readiness_accepts_only_a_ready_main_window() {
-        let ready = judge_readiness(probe("app://-/index.html", true)).unwrap();
+        let ready = judge_readiness(probe("app://-/index.html", true), true).unwrap();
         assert_eq!(
             ready.summary(),
             serde_json::json!({"url": "app://-/index.html", "modelPatch": true})
@@ -1788,10 +1791,10 @@ mod tests {
         // 模型补丁缺失只影响增强，不阻断注入。
         let mut without_patch = probe("app://-/index.html?initialRoute=%2Flocal%2Fx", true);
         without_patch.model_patch = false;
-        assert!(judge_readiness(without_patch).is_ok());
+        assert!(judge_readiness(without_patch, true).is_ok());
 
         let href = "app://-/detached-window.html?initialRoute=%2Fdetached-window";
-        let failure = judge_readiness(probe(href, true)).unwrap_err();
+        let failure = judge_readiness(probe(href, true), true).unwrap_err();
         assert!(failure.reinstall, "{href}");
         assert_eq!(
             safe_injection_error_summary(&failure.error),
@@ -1800,7 +1803,7 @@ mod tests {
 
         // 首次导航尚未提交：保留桥接等待，不重装。
         for (href, ready) in [("about:blank", true), ("", false), ("ABOUT:BLANK", false)] {
-            let failure = judge_readiness(probe(href, ready)).unwrap_err();
+            let failure = judge_readiness(probe(href, ready), true).unwrap_err();
             assert!(!failure.reinstall, "{href}");
             assert_eq!(
                 safe_injection_error_summary(&failure.error),
@@ -1811,13 +1814,26 @@ mod tests {
         let mut missing_overlay = probe("app://-/index.html", true);
         missing_overlay.overlay = false;
         missing_overlay.overlay_error = "TypeError: boom".to_string();
-        let failure = judge_readiness(missing_overlay).unwrap_err();
+        let failure = judge_readiness(missing_overlay, true).unwrap_err();
         assert!(failure.reinstall);
         assert!(failure.error.to_string().contains("TypeError: boom"));
         assert_eq!(
             safe_injection_error_summary(&failure.error),
             "Codey 浮层未就绪"
         );
+    }
+
+    #[test]
+    fn blank_document_without_persistent_scripts_requires_bridge_reinstall() {
+        for (href, ready) in [("about:blank", true), ("", false), (" ABOUT:BLANK ", false)] {
+            let failure = judge_readiness(probe(href, ready), false).unwrap_err();
+            assert!(failure.reinstall, "{href:?}");
+            assert_eq!(
+                safe_injection_error_summary(&failure.error),
+                "空白文档缺少持久新文档脚本，需重新安装桥接"
+            );
+        }
+        assert!(judge_readiness(probe("app://-/index.html", true), false).is_ok());
     }
 
     #[test]
@@ -1892,7 +1908,8 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
         .await
         .unwrap();
         server.await.unwrap();
-        let probe = judge_readiness(ReadinessProbe::from_response(&response).unwrap()).unwrap();
+        let probe =
+            judge_readiness(ReadinessProbe::from_response(&response).unwrap(), true).unwrap();
         assert!(!probe.model_patch);
     }
 
@@ -2000,6 +2017,15 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
 
     #[tokio::test]
     async fn injection_retry_reuses_the_live_bridge_while_overlay_becomes_ready() {
+        check_blank_page_bridge_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn injection_retry_discards_the_blank_page_bridge_after_page_enable_timeout() {
+        check_blank_page_bridge_retry(true).await;
+    }
+
+    async fn check_blank_page_bridge_retry(page_enable_times_out: bool) {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{Value, json};
         use tokio::net::TcpListener;
@@ -2011,19 +2037,33 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
             let (stream, _) = listener.accept().await.unwrap();
             let mut pump = accept_async(stream).await.unwrap();
             for id in 1..=7 {
+                if page_enable_times_out && id == 6 {
+                    continue;
+                }
                 let command = pump.next().await.unwrap().unwrap();
                 let command: Value = serde_json::from_str(command.to_text().unwrap()).unwrap();
                 assert_eq!(command["id"], id);
+                if page_enable_times_out && id == 5 {
+                    assert_eq!(command["method"], "Page.enable");
+                    continue;
+                }
+                let result = if command["method"] == "Page.addScriptToEvaluateOnNewDocument" {
+                    json!({"identifier": "bridge-document-script"})
+                } else {
+                    json!({})
+                };
                 pump.send(Message::Text(
-                    json!({"id": id, "result": {}}).to_string().into(),
+                    json!({"id": id, "result": result}).to_string().into(),
                 ))
                 .await
                 .unwrap();
             }
-            for value in [
-                json!({"href":"about:blank", "bridge":true, "overlay":true}).to_string(),
-                json!({"href":"app://-/index.html", "bridge":true, "overlay":true}).to_string(),
-            ] {
+            let probe_hrefs = ["about:blank", "app://-/index.html"];
+            for href in probe_hrefs
+                .into_iter()
+                .take(if page_enable_times_out { 1 } else { 2 })
+            {
+                let value = json!({"href":href, "bridge":true, "overlay":true}).to_string();
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut probe = accept_async(stream).await.unwrap();
                 let command = probe.next().await.unwrap().unwrap();
@@ -2051,6 +2091,7 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
         )
         .await
         .unwrap();
+        assert_eq!(pump.persistent_scripts_registered(), !page_enable_times_out);
         let retained = EstablishedInjection {
             target_id: "page-1".into(),
             websocket_url: url.into(),
@@ -2076,6 +2117,18 @@ assert.equal(run({ __codeySettingsOverlay: null }, "app://-/index.html").overlay
             deadline,
         )
         .await;
+        if page_enable_times_out {
+            let AttemptOutcome::Retry {
+                retained: None,
+                error,
+            } = first
+            else {
+                panic!("the blank page bridge should be discarded after Page.enable times out");
+            };
+            assert!(error.to_string().contains("空白文档缺少持久新文档脚本"));
+            server.await.unwrap();
+            return;
+        }
         let AttemptOutcome::Retry {
             retained: Some(retained),
             ..

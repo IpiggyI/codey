@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 mod anchors;
 mod cache;
 mod startup;
-use anchors::renderer_patch_anchors_for_mode;
+use anchors::{compile_prefilter, renderer_patch_anchors_for_mode};
 use cache::{CACHE_DIR_NAME, CachedAsset, PatchCache, StoredPatch};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -279,6 +279,8 @@ pub(crate) struct PageStats {
     pub(crate) patched: u64,
     pub(crate) cache_hits: u64,
     pub(crate) skipped: u64,
+    /// 补丁执行期上报的失败门控数，含部分改写成功的资源。
+    pub(crate) failed_gates: u64,
     /// 关闭宠物时拦下的未选中宠物精灵图。
     pub(crate) blocked: u64,
 }
@@ -314,7 +316,7 @@ struct ServiceContext {
     /// 与连接调试端点并行进行的资源扫描，服务开始时取走。
     pending_scan: Mutex<Option<PendingAssetScan>>,
     /// 页面补丁的前置字面量；资源一个都不含时不必送进页面求值。
-    anchors: Vec<String>,
+    prefilter: aho_corasick::AhoCorasick,
     cache: PatchCache,
     /// 按扁平化会话 id 记录已挂上的页面。
     pages: Mutex<HashMap<String, PageEntry>>,
@@ -326,6 +328,8 @@ struct ServiceContext {
 impl ServiceContext {
     fn new(disable_pet: bool, cache_dir: PathBuf) -> Self {
         let install_script: Arc<str> = Arc::from(renderer_asset_patch_document_script(disable_pet));
+        let anchors = renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, disable_pet)
+            .expect("renderer_asset_patch.js 内置前置字面量表无效");
         Self {
             started_at: crate::chrono::Utc::now(),
             main_target: Mutex::new(None),
@@ -339,8 +343,7 @@ impl ServiceContext {
             codex_home: None,
             selected_pet: tokio::sync::Mutex::new(None),
             pending_scan: Mutex::new(None),
-            anchors: renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, disable_pet)
-                .expect("renderer_asset_patch.js 内置前置字面量表无效"),
+            prefilter: compile_prefilter(&anchors).expect("无法编译内置补丁的预筛字面量"),
             pages: Mutex::new(HashMap::new()),
             permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_PATCHES),
             startup_animation: false,
@@ -354,7 +357,9 @@ impl ServiceContext {
             .cache
             .dir
             .join(format!("{}-asset-scan.json", self.cache.tag));
-        let anchors = self.anchors.clone();
+        let anchors =
+            renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, self.disable_pet)
+                .expect("renderer_asset_patch.js 内置前置字面量表无效");
         *self
             .pending_scan
             .get_mut()
@@ -1243,10 +1248,10 @@ async fn on_request_paused(
                 "requestId": request_id,
                 "responseCode": status,
                 "responseHeaders": headers,
+                "body": body_base64,
             });
-            params["body"] = Value::String(body_base64.clone());
             let fulfilled = connection
-                .call("Fetch.fulfillRequest", params, session)
+                .call_ref("Fetch.fulfillRequest", &params, session)
                 .await;
             drop(permit);
             if let Err(error) = fulfilled {
@@ -1258,8 +1263,14 @@ async fn on_request_paused(
             context.update_page(&session_id, |stats| stats.patched += 1);
             let patch = StoredPatch {
                 status,
-                headers,
-                body_base64,
+                headers: match params["responseHeaders"].take() {
+                    Value::Array(headers) => headers,
+                    _ => unreachable!("responseHeaders was built from a Vec"),
+                },
+                body_base64: match params["body"].take() {
+                    Value::String(body) => body,
+                    _ => unreachable!("body was built from a String"),
+                },
             };
             log_service_event(
                 "renderer_asset_patch.rewrite",
@@ -1379,11 +1390,7 @@ async fn patch_response(
         .await?;
     let source = take_response_source(body)?;
     // 数字分包大多与补丁无关。先筛选前置字面量，避免传输无需改写的源码。
-    if !context
-        .anchors
-        .iter()
-        .any(|anchor| source.contains(anchor.as_str()))
-    {
+    if !context.prefilter.is_match(source.as_bytes()) {
         return Ok(None);
     }
     let (object_id, reused) = ensure_patch_object_id(connection, context, session_id, None).await?;
@@ -1429,6 +1436,9 @@ async fn patch_response(
     };
     // 同一页面会抑制重复失配日志；本次启动内始终禁止缓存失配资产。
     if !outcome.logs.is_empty() {
+        context.update_page(session_id, |stats| {
+            stats.failed_gates += outcome.logs.len() as u64
+        });
         context
             .uncacheable_assets
             .lock()

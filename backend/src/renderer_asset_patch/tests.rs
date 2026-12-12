@@ -400,6 +400,7 @@ async fn renderer_asset_mismatches_are_rechecked_on_the_next_launch() {
             let context = service.context.clone();
             service.finish().await;
             assert!(context.cache.load(url).await.is_none());
+            assert_eq!(context.page_stats("main").unwrap().failed_gates, 1);
             // 重复求值不再输出日志时，仍不能把该资产写入缓存。
             context.cache_response(url, None);
             assert!(!context.cache.is_known_unchanged(url));
