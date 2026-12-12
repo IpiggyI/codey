@@ -17,6 +17,7 @@ mod official_accounts;
 mod plugins;
 mod prompt_optimization;
 mod runtime;
+mod storage_cleanup;
 mod webhooks;
 mod wechat_claw;
 
@@ -163,6 +164,8 @@ pub struct AppState {
     #[cfg(test)]
     restart_operation_pending: Notify,
     shutdown_reason: watch::Sender<Option<AppShutdownReason>>,
+    storage_cleanup_scan: Mutex<Option<storage_cleanup::ActiveStorageScan>>,
+    storage_cleanup_snapshot: Mutex<Option<crate::storage_cleanup::ScanSnapshot>>,
 }
 
 struct ScheduledRestart {
@@ -301,6 +304,8 @@ impl AppState {
             #[cfg(test)]
             restart_operation_pending: Notify::new(),
             shutdown_reason,
+            storage_cleanup_scan: Mutex::new(None),
+            storage_cleanup_snapshot: Mutex::new(None),
         }
     }
 
@@ -1162,6 +1167,11 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         "codex_extensions" => extensions::invoke(state, &args).await,
         "repair_codex_config" => config_repair::repair_codex_config(state).await,
         "repair_plugin_marketplace" => repair_plugin_marketplace().await,
+        "scan_storage_cleanup"
+        | "cancel_storage_cleanup_scan"
+        | "get_storage_cleanup_scan_progress"
+        | "execute_storage_cleanup"
+        | "reveal_storage_cleanup_path" => storage_cleanup::invoke(state, command, &args).await,
         _ => Err(format!("未知 Codey API 命令：{command}")),
     };
     result.unwrap_or_else(api_error_message)

@@ -57,6 +57,7 @@ mod session_index_cleanup;
 mod session_metadata;
 mod session_transfer;
 mod sqlite_util;
+mod storage_cleanup;
 mod subagent;
 mod subagent_gate;
 mod subagent_orchestrator;

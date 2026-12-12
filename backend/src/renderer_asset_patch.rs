@@ -477,6 +477,77 @@ fn default_cache_dir() -> PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join(CACHE_DIR_NAME)
 }
 
+pub(crate) const PATCH_CACHE_SUBDIR: &str = CACHE_DIR_NAME;
+pub(crate) const PATCH_CACHE_TEMP_GRACE: Duration = cache::IN_FLIGHT_TEMP_GRACE;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ActivePatchCacheSnapshot {
+    pub active_scan_file: Option<PathBuf>,
+}
+
+pub(crate) fn active_patch_cache_snapshot(cache_dir: &std::path::Path) -> ActivePatchCacheSnapshot {
+    let slot = service_slot().lock().expect("patch service slot poisoned");
+    let Some(service) = slot.as_ref() else {
+        return ActivePatchCacheSnapshot::default();
+    };
+    if !crate::fs_util::same_managed_dir(&service.context.cache.dir, cache_dir) {
+        return ActivePatchCacheSnapshot::default();
+    }
+    let scan_running = service
+        .context
+        .pending_scan
+        .lock()
+        .expect("asset scan slot poisoned")
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished());
+    ActivePatchCacheSnapshot {
+        active_scan_file: scan_running
+            .then(|| cache_dir.join(format!("{}-asset-scan.json", service.context.cache.tag))),
+    }
+}
+
+pub(crate) fn is_recognized_cache_file(file_name: &str) -> Option<String> {
+    cache::recognized_patch_cache_entry_base(file_name)
+}
+
+pub(crate) fn is_recognized_cache_temp_file(file_name: &str) -> bool {
+    cache::is_recognized_patch_cache_temp(file_name)
+}
+
+/// 在与运行期 `PatchCache` 协调互斥下执行文件清理回调，并同步淘汰内存 `unchanged_entries`。
+pub(crate) fn with_coordinated_patch_cache_cleanup<R>(
+    cache_dir: &std::path::Path,
+    run: impl FnOnce(Option<&std::path::Path>) -> (R, Vec<String>),
+) -> Result<R, String> {
+    let context = {
+        let slot = service_slot().lock().expect("patch service slot poisoned");
+        slot.as_ref()
+            .filter(|service| {
+                crate::fs_util::same_managed_dir(&service.context.cache.dir, cache_dir)
+            })
+            .map(|service| Arc::clone(&service.context))
+    };
+    if let Some(context) = context {
+        let Some(_guard) = context.cache.acquire_cleanup_guard() else {
+            return Err("页面补丁缓存正在后台整理，请稍后重试".to_string());
+        };
+        let scan_running = context
+            .pending_scan
+            .lock()
+            .expect("asset scan slot poisoned")
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        let active_scan =
+            scan_running.then(|| cache_dir.join(format!("{}-asset-scan.json", context.cache.tag)));
+        let (result, removed_bases) = run(active_scan.as_deref());
+        context.cache.remove_unchanged_keys(&removed_bases);
+        Ok(result)
+    } else {
+        let (result, _removed_bases) = run(None);
+        Ok(result)
+    }
+}
+
 /// 只在请求阶段拦截名单内的脚本；未命中缓存的请求再要求暂停在响应阶段。
 /// 数字 chunk 有扫描结果时只拦截候选地址，否则按通配地址拦截再在正文上预筛。
 fn fetch_patterns(
