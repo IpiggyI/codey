@@ -424,17 +424,15 @@ mod tests {
 
     #[test]
     fn renderer_asset_real_package_has_no_offline_failures() {
-        let assets = Path::new("/tmp/codex-26.1029-webview/assets");
-        if !assets.is_dir() {
+        let Some(assets) = std::env::var_os("CODEY_REAL_WEBVIEW_ASSETS") else {
             eprintln!("未提供真实 Codex 包，跳过目录扫描");
             return;
+        };
+        let scan = scan_directory(Path::new(&assets), &anchors()).unwrap();
+        for disable_pet in [false, true] {
+            let missing = scan.missing_items(disable_pet);
+            assert!(missing.is_empty(), "disable_pet={disable_pet}: {missing:?}");
         }
-        let scan = scan_directory(assets, &anchors()).unwrap();
-        assert!(
-            scan.missing_items(true).is_empty(),
-            "{:?}",
-            scan.missing_items(true)
-        );
         println!(
             "真实包存在项目：{:?}",
             scan.items

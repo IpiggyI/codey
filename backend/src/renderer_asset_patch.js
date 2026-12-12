@@ -94,6 +94,7 @@
     "bluetooth_signal_ready",
     "isComputerUseGateEnabled:",
     "electron-desktop-features-changed",
+    ".setFeatures({",
     "model/list",
     "operationSource:\"turn_diff_analytics\"",
     "removeConversationBrowserStateIfEmpty(",
@@ -288,15 +289,15 @@
     {"label": "default Chinese locale", "alternatives": [["72216192", "enable_i18n", "locale_source", ".localeOverride"]]},
     {"label": "thread owner discovery coalescing", "alternatives": [["maybe_resume_owner_discovery_failed", "followExistingOwner", ".clientCoordination.findThreadOwner"]], "legacy": "旧版页面内所有者发现入口；26.1029 数字资源中已无这些前置字面量。"},
     {"label": "completed thread reconciliation", "alternatives": [["getHasInProgressLocalConversation(", "inactiveThreadUnsubscriber.clearConversationStreamOwnership", "getConversationStreamRevision("], ["getHasInProgressLocalConversation(", "inactiveThreadUnsubscriber.clearConversationStreamOwnership", "hasLocalHistorySubscription(", "getThreadExecutionState("]]},
-    {"label": "model allowlist", "alternatives": [["\"amazonBedrock\"!==", "availableAccessPrograms?.cyber", "useHiddenModels:"], ["useHiddenModels:", "availableModels:", "includeUltraReasoningEffort", "amazonBedrock"]]},
-    {"label": "model visibility", "alternatives": [["\"amazonBedrock\"!==", "availableAccessPrograms?.cyber", "useHiddenModels:"], ["useHiddenModels:", "includeUltraReasoningEffort", "amazonBedrock"]]},
+    {"label": "model allowlist", "alternatives": [["\"amazonBedrock\"!==", "availableAccessPrograms?.cyber", "useHiddenModels:"], ["useHiddenModels:", "availableModels:", "includeUltraReasoningEffort", "amazonBedrock"]], "legacy": "新版直接采用模型可见性，不再按账号白名单过滤普通模型。"},
+    {"label": "model visibility", "alternatives": [["\"amazonBedrock\"!==", "availableAccessPrograms?.cyber", "useHiddenModels:"], ["useHiddenModels:", "includeUltraReasoningEffort", "amazonBedrock"]], "legacy": "新版直接读取模型的 hidden 字段。"},
     {"label": "third-party Ultra reasoning", "alternatives": [["includeUltraReasoningEffort:", "isCustomModelProvider:", "modelCatalogPath:", "1186680773"], ["includeUltraReasoningEffort:", "isCustomModelProvider:", "teamCatalog:", "1186680773"], ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773", "model_catalog_json"]]},
     {"label": "service tier access", "alternatives": [["supportsIndependentSpeedModes", "ultrafast_mode"]]},
     {"label": "service tier access state", "alternatives": [["serviceTierAccess:", "isLoading:"]]},
     {"label": "service tier request model validation", "alternatives": [["Failed to read service tier for request"]]},
     {"label": "fast model trigger availability", "alternatives": [["composer.intelligenceDropdown.model.title", "modelPickerTriggerConfig:", "selectedServiceTierIconKind:"], ["composer.intelligenceDropdown.tooltip", "modelPickerTriggerConfig:", "selectedServiceTierIconKind:"]]},
     {"label": "fast model trigger fallback", "alternatives": [["composer.intelligenceDropdown.model.title", "modelPickerTriggerConfig:", "selectedServiceTierIconKind:"]], "legacy": "旧版模型入口的 Fast 标识；新版入口原生检查配置。"},
-    {"label": "app state heartbeat snapshot", "alternatives": [["electron-app-state-snapshot-request"]]},
+    {"label": "app state heartbeat snapshot", "alternatives": [["electron-app-state-snapshot-request"], ["collectAppStateSnapshot(", "renderer_workload_snapshot", "collectFeedbackWorkloadSummary"]]},
     {"label": "interaction CPU sampling", "alternatives": [["activeInteractions=new Map", "beginCpuSampling"]]},
     {"label": "interaction heartbeat", "alternatives": [["activeInteractions=new Map", "beginCpuSampling"]]},
     {"label": "syntax highlight worker pool", "alternatives": [["totalASTLRUCacheSize:", "poolSize:", "workerFactory:"]]},
@@ -305,14 +306,14 @@
     {"label": "thread resize pinned top", "alternatives": [["threadScroll.restore", "threadScroll.initialRead", "previousViewportHeightPx:"]], "legacy": "新版 Codex 的缩放回调自带顶部固定分支，仍改写旧版入口。"},
     {"label": "orbit character preload iframe", "alternatives": [["orbit-character-preloaded", "allow-same-origin"]]},
     {"label": "startup secondary route prefetch", "alternatives": [["general-settings", "appearance", "keyboard-shortcuts"]]},
-    {"label": "sentry loaf observer", "alternatives": [["PerformanceObserver.supportedEntryTypes.includes(\"long-animation-frame\")", "auto.ui.browser.metrics"]]},
+    {"label": "sentry loaf observer", "alternatives": [["PerformanceObserver.supportedEntryTypes.includes(\"long-animation-frame\")", "auto.ui.browser.metrics"]], "legacy": "新版已移除 Sentry 的长帧归因观察者。"},
     {"label": "interaction loaf observers", "alternatives": [["ensureObserver(\"long-animation-frame\")", "ensureObserver(\"longtask\")"]]},
     {"label": "codex pages pending observation sampler", "alternatives": [["_pending_observations", "pending_age_ms", "setInterval("]]},
     {"label": "statsig post-login bootstrap timeout", "alternatives": [["Reached the post-login Statsig bootstrap deadline", "Timed out while fetching post-login Statsig bootstrap"]]},
     {"label": "statsig fallback identity non-blocking", "alternatives": [["CodexStatsigProvider.async.identity"]]},
     {"label": "statsig async client init cap", "alternatives": [["useStatsigInternalClientFactoryAsync=function(", ".initializeAsync().catch("]]},
-    {"label": "personal checkout webview prewarm", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"]]},
-    {"label": "personal checkout prewarm element", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"]]},
+    {"label": "personal checkout webview prewarm", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"], [".setCheckoutPresentation(", "isPrewarm:"]]},
+    {"label": "personal checkout prewarm element", "alternatives": [["checkout-webview-presentation-changed", "isPrewarm:"], [".setCheckoutPresentation(", "isPrewarm:"]]},
     {"label": "orbit navigation startup prefetch", "alternatives": [["orbit.navigation", ".prefetch()", "general-settings", "appearance", "keyboard-shortcuts"]]},
     {"label": "frame gap event observer", "alternatives": [["durationThreshold:16", "PerformanceEventTiming", "eventsSupported:"]]},
     {"label": "startup event observer", "alternatives": [["durationThreshold:16", "this.eventObserver=new PerformanceObserver"]]},
@@ -325,8 +326,8 @@
     {"label": "bluetooth dictation clock stopped fallback", "alternatives": [["bluetooth_signal_ready", "hands_free", "Microphone input ended"]]},
     {"label": "windows computer use beta requirement", "alternatives": [["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"]]},
     {"label": "computer use availability gate", "alternatives": [["isComputerUseGateEnabled:", "areRequiredFeaturesEnabled:", "windows_computer_use"]]},
-    {"label": "desktop features sync statsig guard", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
-    {"label": "desktop computer use runtime features", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
+    {"label": "desktop features sync statsig guard", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"], [".setFeatures({", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
+    {"label": "desktop computer use runtime features", "alternatives": [["electron-desktop-features-changed", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"], [".setFeatures({", "browserUseTinysky:", "nodeReplEnforceModelCheck:", "deferCuaTools:"]]},
     {"label": "hosted model list query rewrite", "alternatives": [["model/list", "includeUltraReasoningEffort:", "teamCatalog:", "1186680773"]]},
     {"label": "turn diff analytics start capture", "alternatives": [["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"]]},
     {"label": "turn diff analytics complete capture", "alternatives": [["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"]]},
@@ -337,7 +338,7 @@
     {"label": "user input auto resolution state snoozed", "alternatives": [["request-user-input-auto-resolution-changed", "request-user-input-auto-resolution-snapshot", "owlBrowserCrashCounter"]]},
     {"label": "durable host lsp configured languages skip", "alternatives": [["\"lsp-configured-languages\"", ".configuredLanguageIds(", "\"login-required\""]]},
     {"label": "in-progress null-phase worked-for guard", "alternatives": [["workedCompletedAtMs:", "finalAssistantStartedAtMs:", "\"worked-for\""]]},
-    {"label": "in-progress null-phase collapse guard", "alternatives": [["{isTurnInProgress:", ".phase==null&&", ".requestUserInputAsync==null"]]},
+    {"label": "in-progress null-phase collapse guard", "alternatives": [["{isTurnInProgress:", ".phase==null&&", ".requestUserInputAsync==null"], ["{isTurnInProgress:", ".phase&&\"async\"!==", ".requestUserInputAsync)&&"]]},
     {"label": "active conversation mark-read guard", "alternatives": [["chatGptConversationQueryById$", "isTranscriptVisible:", "?.dismissCurrent()"]]},
     {"label": "composer usage banner state", "alternatives": [["codex.upsellBanner.enterprise.warning.title", "onDismissImageGenerationLimit:", "canShowUsageBanners:", "lowerPriorityContent"]]},
     {"label": "composer usage banner controller", "alternatives": [["codex.upsellBanner.enterprise.warning.title", "onDismissImageGenerationLimit:", "canShowUsageBanners:", "lowerPriorityContent"]]},
@@ -359,6 +360,7 @@
     "supportsIndependentSpeedModes",
     "serviceTierAccess:",
     "electron-app-state-snapshot-request",
+    "renderer_workload_snapshot",
     "activeInteractions=new Map",
     "locale_source",
     "useHiddenModels:",
@@ -376,6 +378,7 @@
     "CodexStatsigProvider.async.identity",
     "useStatsigInternalClientFactoryAsync=function(",
     "checkout-webview-presentation-changed",
+    ".setCheckoutPresentation(",
     "orbit.navigation",
     "durationThreshold:16",
     "EventLoopBlockRenderer",
@@ -387,6 +390,7 @@
     "bluetooth_signal_ready",
     "isComputerUseGateEnabled:",
     "electron-desktop-features-changed",
+    ".setFeatures({",
     "model/list",
     "operationSource:\"turn_diff_analytics\"",
     "removeConversationBrowserStateIfEmpty(",
@@ -593,7 +597,7 @@
       );
     }
     if (
-      source.includes("checkout-webview-presentation-changed")
+      (source.includes("checkout-webview-presentation-changed") || source.includes(".setCheckoutPresentation("))
       && source.includes("isPrewarm:")
       && !source.includes("/*codey-personal-checkout-prewarm*/")
     ) {
@@ -702,7 +706,7 @@
       // 启动阶段会批量预加载数十个设置页与对话框分包，改为打开对应页面时再按需拉取。
       patched = replaceUniqueRendererGate(
         patched,
-        /function ([$A-Z_a-z][$\w]*)\(\)\{[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),function\(\)\{for\(let [$A-Z_a-z][$\w]* of\([^;]{0,800}?\[[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]\]\)\)[\s\S]{0,3200}?\.then\((?:[$A-Z_a-z][$\w]*\.bind\([$A-Z_a-z][$\w]*,[`"][^`"]+[`"]\)|\(\)=>[$A-Z_a-z][$\w]*\([`"][^`"]+[`"]\))\)\.catch\(\(\)=>void 0\)\}\(\)\}/g,
+        /function ([$A-Z_a-z][$\w]*)\(\)\{[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.prefetch\(\),function\(\)\{for\(let [$A-Z_a-z][$\w]* of\([^;]{0,800}?\[(?:\(0,[$\w]+\.[$\w]+\)\(\),)?[`"]general-settings[`"],[`"]appearance[`"],[`"]keyboard-shortcuts[`"]\]\)\)[\s\S]{0,3200}?\.then\((?:[$A-Z_a-z][$\w]*\.bind\([$A-Z_a-z][$\w]*,[`"][^`"]+[`"]\)|\(\)=>[$A-Z_a-z][$\w]*\([`"][^`"]+[`"]\))\)\.catch\(\(\)=>void 0\)\}\(\)\}/g,
         (_match, fnName) => `function ${fnName}(){/*codey-startup-prefetch-skip*/}`,
         "startup secondary route prefetch",
       );
@@ -1017,7 +1021,8 @@
     }
     if (
       source.includes("supportsIndependentSpeedModes") &&
-      source.includes("ultrafast_mode")
+      source.includes("ultrafast_mode") &&
+      !/fast_mode:([$\w]+),ultrafast_mode:\1[,}]/.test(source)
     ) {
       // 空权限允许模型提供的速度档；非空权限仍按原生账号要求判断。
       patched = replaceUniqueRendererGate(
@@ -1067,7 +1072,7 @@
         patched,
         [
           {
-            pattern: /(\b([$A-Z_a-z][$\w]*)\s*=\s*)[$A-Z_a-z][$\w]*\s*&&\s*!\s*([$A-Z_a-z][$\w]*)(?=\s*,[\s\S]{0,8192}?modelPickerTriggerConfig\s*:\s*\2\s*\?)/g,
+            pattern: /(\b([$A-Z_a-z][$\w]*)\s*=\s*)[$A-Z_a-z][$\w]*\s*&&\s*!\s*([$A-Z_a-z][$\w]*)(?=\s*[,;][\s\S]{0,20000}?modelPickerTriggerConfig\s*:\s*\2\s*\?)/g,
             replacement: (
               _match,
               assignment,
@@ -1100,6 +1105,15 @@
             ? "if(modelPickerTriggerConfig!=null)"
             : `${aliasedPrefix}if(${triggerConfigName}!=null)`,
         "fast model trigger fallback",
+      );
+    }
+    if (source.includes("renderer_workload_snapshot") && source.includes("collectFeedbackWorkloadSummary")
+      && !source.includes("/*codey-heartbeat-snapshot-skip*/")) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(if\()(?=null!=[$\w]+&&null!=[$\w]+\)\{let\[[$\w]+,\{collectFeedbackWorkloadSummary:[$\w]+\},[$\w]+\]=await Promise\.all\(\[[$\w]+\.collectAppStateSnapshot\([$\w]+,([$\w]+)\))/g,
+        (_match, prefix, reason) => `${prefix}/*codey-heartbeat-snapshot-skip*/"heartbeat"!==${reason}&&`,
+        "app state heartbeat snapshot",
       );
     }
     if (source.includes("electron-app-state-snapshot-request")
@@ -1317,7 +1331,7 @@
       if (!source.includes("/*codey-composer-usage-banner-skip*/")) {
         patched = replaceUniqueRendererGate(
           patched,
-          /(?<head>function [$A-Z_a-z][$\w]*\((?<props>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\)\{\s*(?:var [$\w,\s]+;\s*)?let\s+[^{;]{0,240}?\{(?=[^}]{0,260}?\bcanShowUsageBanners:(?<canShow>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\bimageGenerationLimit:(?<imgLimit>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\brateLimit:(?<rateLimit>[$A-Z_a-z][$\w]*))[^};]{1,280}\}=\k<props>[^;]{0,320};)(?=[\s\S]{0,1600}?lowerPriorityContent)/g,
+          /(?<head>function [$A-Z_a-z][$\w]*\((?<props>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\)\{\s*(?:var [$\w,\s]+;\s*)?let\s+[^{;]{0,240}?\{(?=[^}]{0,260}?\bcanShowUsageBanners:(?<canShow>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\bimageGenerationLimit:(?<imgLimit>[$A-Z_a-z][$\w]*))(?=[^}]{0,260}?\brateLimit:(?<rateLimit>[$A-Z_a-z][$\w]*))[^};]{1,280}\}=\k<props>[^;]{0,320};)(?=[\s\S]{0,3600}?lowerPriorityContent)/g,
           (...args) => {
             const { head, canShow, imgLimit, rateLimit } = args.at(-1);
             return `${head}/*codey-composer-usage-banner-skip*/${canShow}=!1,${imgLimit}=null,${rateLimit}=null;`;
@@ -1335,14 +1349,21 @@
       // durable 宿主未连接时跳过 LSP 语言探测且不订阅 disconnectCount$，既阻断未登录/离线重连风暴，又保留已连接云端宿主的语言列表（#65144）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(let (?<lspVar>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.appServices\?\.lsp,(?<connVar>[$A-Z_a-z][$\w]*)=(?<getFn>[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,(?<host>[$A-Z_a-z][$\w]*)\)),(?=(?<stateKey>[$A-Z_a-z][$\w]*)="connected"!==\k<getFn>\(\k<connVar>\.state\$\)&&\((?<isDurable>\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\))\(\k<host>\)\|\|\k<getFn>\(\k<connVar>\.error\$\)\?\.code!=="login-required"\)\?\{offline:\k<getFn>\(\k<connVar>\.disconnectCount\$\)\}:\{connected:\k<getFn>\(\k<connVar>\.revision\$\)\};return\{queryKey:\["lsp-configured-languages",\k<host>,\k<stateKey>\],queryFn:null==\k<lspVar>\?(?<skipToken>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):\(\)=>\k<lspVar>\.configuredLanguageIds\(\k<host>\),)/g,
-        (...args) => {
-          const [, prefix] = args;
-          const { lspVar, connVar, getFn, host, isDurable, skipToken } = args.at(-1);
-          return `${prefix};/*codey-lsp-durable-host-skip*/if("connected"!==${getFn}(${connVar}.state$)&&${isDurable}(${host}))return{queryKey:["lsp-configured-languages",${host},"offline"],queryFn:null==${lspVar}?${skipToken}:()=>[],staleTime:1/0};let `;
-        },
+        [
+          { pattern: /(let (?<lspVar>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\.appServices\?\.lsp,(?<connVar>[$A-Z_a-z][$\w]*)=(?<getFn>[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*,(?<host>[$A-Z_a-z][$\w]*)\)),(?=(?<stateKey>[$A-Z_a-z][$\w]*)="connected"!==\k<getFn>\(\k<connVar>\.state\$\)&&\((?<isDurable>\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\))\(\k<host>\)\|\|\k<getFn>\(\k<connVar>\.error\$\)\?\.code!=="login-required"\)\?\{offline:\k<getFn>\(\k<connVar>\.disconnectCount\$\)\}:\{connected:\k<getFn>\(\k<connVar>\.revision\$\)\};return\{queryKey:\["lsp-configured-languages",\k<host>,\k<stateKey>\],queryFn:null==\k<lspVar>\?(?<skipToken>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*):\(\)=>\k<lspVar>\.configuredLanguageIds\(\k<host>\),)/g, replacement: replaceOfflineQuery },
+          {
+            pattern: /("connected"===[$\w]+\([$\w]+\.state\$\)\|\|!(?<isDurable>\(0,[$\w]+\.[$\w]+\))\([$\w]+\)&&[^;]{0,140}\}\),[^;]{0,120}let (?<lspVar>[$\w]+)=[$\w]+\.appServices\?\.lsp,(?<connVar>[$\w]+)=(?<getFn>[$\w]+)\([$\w]+\.[$\w]+,(?<host>[$\w]+)\)),(?=[$\w]+=\k<getFn>\([$\w]+,\k<host>\)\?\{connected:([^}]+)\}:\{offline:\k<getFn>\(\k<connVar>\.disconnectCount\$\)\};return\{queryKey:\["lsp-configured-languages",\k<host>,[$\w]+\],queryFn:null==\k<lspVar>\?(?<skipToken>[$\w]+\.[$\w]+):)/g,
+            replacement: replaceOfflineQuery,
+          },
+        ],
+        undefined,
         "durable host lsp configured languages skip",
       );
+      function replaceOfflineQuery(...args) {
+        const [, prefix] = args;
+        const { lspVar, connVar, getFn, host, isDurable, skipToken } = args.at(-1);
+        return `${prefix};/*codey-lsp-durable-host-skip*/if("connected"!==${getFn}(${connVar}.state$)&&${isDurable}(${host}))return{queryKey:["lsp-configured-languages",${host},"offline"],queryFn:null==${lspVar}?${skipToken}:()=>[],staleTime:1/0};let `;
+      }
     }
     if (
       !source.includes("/*codey-inprogress-null-phase-worked-guard*/")
@@ -1361,13 +1382,13 @@
     if (
       !source.includes("/*codey-inprogress-null-phase-collapse-guard*/")
       && source.includes("{isTurnInProgress:")
-      && source.includes(".phase==null&&")
-      && source.includes(".requestUserInputAsync==null")
+      && ((source.includes(".phase==null&&") && source.includes(".requestUserInputAsync==null"))
+        || (source.includes('.phase&&"async"!==') && source.includes(".requestUserInputAsync)&&")))
     ) {
       // 回合进行中禁止将缺少 phase 标记的流式消息提前判定为最终回答完成折叠，回合结束后照常折叠（#65908）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\{isTurnInProgress:(?<isInProgress>[$A-Z_a-z][$\w]*),assistantItem:(?<lastMsg>[$A-Z_a-z][$\w]*),[\s\S]{0,360}?\),[$A-Z_a-z][$\w]*=\([$A-Z_a-z][$\w]*\|\|)(?<nullBranch>[$A-Z_a-z][$\w]*&&\k<lastMsg>\?\.phase==null&&\k<lastMsg>\?\.delivery!=="async"&&\k<lastMsg>\?\.requestUserInputAsync==null)(?=\)&&)/g,
+        /(\{isTurnInProgress:(?<isInProgress>[$A-Z_a-z][$\w]*),assistantItem:(?<lastMsg>[$A-Z_a-z][$\w]*),[\s\S]{0,360}?\),[$A-Z_a-z][$\w]*=\([$A-Z_a-z][$\w]*\|\|)(?<nullBranch>[$A-Z_a-z][$\w]*&&(?:\k<lastMsg>\?\.phase==null&&\k<lastMsg>\?\.delivery!=="async"&&\k<lastMsg>\?\.requestUserInputAsync==null|null==\k<lastMsg>\.phase&&"async"!==\k<lastMsg>\.delivery&&null==\k<lastMsg>\.requestUserInputAsync))(?=\)&&)/g,
         (...args) => {
           const [, prefix] = args;
           const { nullBranch, isInProgress } = args.at(-1);
@@ -1507,7 +1528,7 @@
     }
     if (
       !source.includes("/*codey-desktop-features-sync*/") &&
-      source.includes("electron-desktop-features-changed") &&
+      (source.includes("electron-desktop-features-changed") || source.includes(".setFeatures({")) &&
       source.includes("browserUseTinysky:") &&
       source.includes("nodeReplEnforceModelCheck:") &&
       source.includes("deferCuaTools:")
@@ -1516,14 +1537,14 @@
       // 启用 unified-computer-use（cua_repl）直出工具并关闭 node_repl 官方模型名限制。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>\.isLoading\|\|)(?:![$A-Z_a-z][$\w]*&&"statsig-disabled"===[$A-Z_a-z][$\w]*\.reason\|\|)(?=[\s\S]{0,300}?\.dispatchMessage\("electron-desktop-features-changed",\{)/g,
+        /(?<head>\.isLoading\|\|)(?:![$A-Z_a-z][$\w]*&&"statsig-disabled"===[$A-Z_a-z][$\w]*\.reason\|\|)(?=[\s\S]{0,300}?(?:\.dispatchMessage\("electron-desktop-features-changed",|\.setFeatures\()\{)/g,
         (...args) => `${args.at(-1).head}/*codey-desktop-features-sync*/`,
         "desktop features sync statsig guard",
       );
     }
     if (
       !source.includes("/*codey-cua-features*/") &&
-      source.includes("electron-desktop-features-changed") &&
+      (source.includes("electron-desktop-features-changed") || source.includes(".setFeatures({")) &&
       source.includes("browserUseTinysky:") &&
       source.includes("nodeReplEnforceModelCheck:") &&
       source.includes("deferCuaTools:")
@@ -1532,7 +1553,7 @@
       // 启用 unified-computer-use（cua_repl）直出工具并关闭 node_repl 官方模型名限制。
       patched = replaceUniqueRendererGate(
         patched,
-        /(?<head>\.dispatchMessage\("electron-desktop-features-changed",\{[\s\S]{0,600}?\bdeferCuaTools:)[$A-Z_a-z][$\w]*(?<mid1>,[\s\S]{0,600}?\bbrowserUseTinysky:)[$A-Z_a-z][$\w]*(?<mid2>,[\s\S]{0,600}?\bcomputerUse:[$A-Z_a-z][$\w]*\.available,[\s\S]{0,240}?\bnodeReplEnforceModelCheck:)[$A-Z_a-z][$\w]*(?=,)/g,
+        /(?<head>(?:\.dispatchMessage\("electron-desktop-features-changed",|\.setFeatures\()\{[\s\S]{0,600}?\bdeferCuaTools:)[$A-Z_a-z][$\w]*(?<mid1>,[\s\S]{0,600}?\bbrowserUseTinysky:)[$A-Z_a-z][$\w]*(?<mid2>,[\s\S]{0,600}?\bcomputerUse:[$A-Z_a-z][$\w]*\.available,[\s\S]{0,240}?\bnodeReplEnforceModelCheck:)[$A-Z_a-z][$\w]*(?=,)/g,
         (...args) => {
           const { head, mid1, mid2 } = args.at(-1);
           return `${head}/*codey-cua-features*/!1${mid1}!0${mid2}!1`;
