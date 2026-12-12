@@ -33,12 +33,23 @@
     "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
   ].join(", ");
   const subagentHeaderSelector = ".h-12.shrink-0.border-b";
-  // Codex 把左侧图标栏收进 nav[data-app-navigation-rail]，图标栏底部的贴底
-  // 堆栈里放着帮助与个人资料按钮，Codey 入口跟随它们落在这里。
+  // Codex 把左侧图标栏收进 nav[data-app-navigation-rail]，新版单侧边栏则把
+  // 账号与右侧额度按钮放进 [data-sidebar-navigation-root] 底部尾槽。
   const navigationRailSelector = "[data-app-navigation-rail]";
-  const railHelpLabelPattern = /帮助|help/i;
-  const railProfileLabelPattern = /个人资料|账户|账号|profile|account/i;
-  const bootstrapProbeSelector = `${navigationRailSelector}, ${sidebarSelector}`;
+  const sidebarNavigationRootSelector = "[data-sidebar-navigation-root]";
+  const railHelpLabelPattern = /帮助|說明|help/i;
+  const railProfileLabelPattern = /个人资料|個人檔案|账户|帳戶|账号|帳號|profile|account/i;
+  const railProfileReactIds = new Set([
+    "codex.profileFooter.openProfileMenu",
+    "codex.profileFooter.openSettings",
+    "codex.profileFooter.settingsFallback",
+    "codex.profileFooter.workspaceFallback",
+    "codex.profileDropdown.profile",
+  ]);
+  const sidebarUsageLabelPattern = /^(?:用量|使用量|额度|額度|usage|using credits|out of usage)$/i;
+  const sidebarUsageDescriptionPattern = /(?:5\s*[- ]?\s*hour|weekly|luna reserve|credit(?:s)?\s+left|5\s*小时|每周|周额度|剩余)/i;
+  const ambientUsageReactIdPattern = /^(?:codex\.)?ambientUsage\./;
+  const bootstrapProbeSelector = `${navigationRailSelector}, ${sidebarNavigationRootSelector}, ${sidebarSelector}`;
   const settingsIcon = `
     <img class="codey-settings-icon" src="__CODEY_APP_ICON_DATA_URL__" alt="" aria-hidden="true" draggable="false">
   `;
@@ -57,6 +68,7 @@
   let openStateObserver = null;
   let ensureOpenStateObserver = null;
   let headerMountDirty = true;
+  let mountedButtonHost = null;
   let accountUsageTimer = 0;
   let accountUsageCheckInFlight = false;
   let accountUsagePollingEnabled = true;
@@ -130,6 +142,10 @@
       #${buttonId}[data-codey-rail-slot="true"] .codey-settings-icon { width: 20px; height: 20px; }
       #${buttonId}[data-codey-rail-slot="true"]:hover { color: CanvasText; }
       #${buttonId}[data-codey-rail-slot="true"]::after { top: 4px; right: 4px; }
+      #${buttonId}[data-codey-sidebar-slot="true"] { --codey-icon-size: var(--control-icon-size-lg, 20px); box-sizing: border-box; flex: 0 0 auto; width: var(--control-size-lg, 36px); height: var(--control-size-lg, 36px); margin: 0; border-radius: var(--control-radius-md, 8px); color: var(--color-text-tertiary, color-mix(in srgb, CanvasText 52%, transparent)); }
+      #${buttonId}[data-codey-sidebar-slot="true"] .codey-settings-icon { width: var(--codey-icon-size); height: var(--codey-icon-size); }
+      #${buttonId}[data-codey-sidebar-slot="true"]:hover { background: var(--color-background-secondary-ghost-hover, rgba(127, 127, 127, .14)); color: var(--color-text-emphasis, CanvasText); opacity: 1; }
+      #${buttonId}[data-codey-sidebar-slot="true"]::after { top: 4px; right: 4px; }
       #${buttonId}:hover { background: rgba(127, 127, 127, .14); opacity: 1; }
       #${buttonId}:active { transform: translateY(1px); }
       #${buttonId}:focus-visible { outline: 2px solid rgba(139, 151, 255, .72); outline-offset: 2px; }
@@ -186,6 +202,7 @@
       #${accountUsageId} .codey-usage-details-heading { position: relative; z-index: 1; display: flex; flex-wrap: wrap; min-width: 0; align-items: center; justify-content: space-between; gap: 2px 8px; padding-bottom: 11px; }
       #${accountUsageId} .codey-usage-details-title { font-size: 12px; font-weight: 650; letter-spacing: -.01em; }
       #${accountUsageId} .codey-usage-details-updated { margin-inline-start: auto; color: var(--codey-usage-muted); font-size: 9.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      #${accountUsageId} .codey-usage-details-notice { position: relative; z-index: 1; margin-bottom: 11px; border-radius: 8px; padding: 6px 8.5px; background: var(--codey-usage-accent-bg); color: var(--codey-usage-accent); font-size: 10.5px; font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
       #${accountUsageId} .codey-usage-details-list { position: relative; z-index: 1; display: grid; min-width: 0; gap: 12px; }
       #${accountUsageId} .codey-usage-detail-row { position: relative; padding-block-start: 11px; border-block-start: 1px solid var(--codey-usage-line); }
       #${accountUsageId} .codey-usage-detail-main, #${accountUsageId} .codey-usage-detail-meta { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; justify-content: space-between; gap: 2px 8px; }
@@ -431,52 +448,410 @@
       ? null
       : mountableRect(element);
 
-  // 图标栏底部的贴底堆栈：nav 的最后一个可见子容器 → 它的 flex 列容器，
-  // 里面依次是帮助菜单与个人资料菜单。Codey 入口插在帮助菜单之前。
+  const isDecorativeRailDivider = (element) =>
+    element.getAttribute?.("aria-hidden") === "true"
+    && (element.children?.length ?? 0) === 0
+    && element.tagName !== "BUTTON";
+
+  const isScrollableNavigationContainer = (element) => {
+    if (!(element instanceof HTMLElement)) return false;
+    if (
+      element.classList?.contains?.("overflow-y-auto")
+      || element.classList?.contains?.("overflow-y-scroll")
+      || element.classList?.contains?.("vertical-scroll-fade-mask")
+    ) {
+      return true;
+    }
+    const style = window.getComputedStyle?.(element);
+    if (style?.overflowY === "auto" || style?.overflowY === "scroll") {
+      return true;
+    }
+    return Boolean(element.querySelector?.("[data-sidebar-destination]"));
+  };
+
+  const elementClassText = (element) => {
+    if (!element) return "";
+    if (typeof element.className === "string" && element.className) {
+      return element.className;
+    }
+    return typeof element.getAttribute === "function"
+      ? String(element.getAttribute("class") || "")
+      : "";
+  };
+
+  const elementHasClass = (element, token) => {
+    if (!element) return false;
+    if (typeof element.classList?.contains === "function") {
+      return element.classList.contains(token);
+    }
+    const raw = elementClassText(element);
+    if (!raw || !raw.includes(token)) return false;
+    return raw.trim().split(/\s+/).includes(token);
+  };
+
+  const isConnectedToDocument = (element) => {
+    if (!element || element.isConnected === false) return false;
+    let cursor = element;
+    while (cursor.parentElement) {
+      cursor = cursor.parentElement;
+      if (cursor === document.documentElement || cursor === document.body) {
+        return true;
+      }
+      if (cursor.isConnected === false) return false;
+    }
+    return cursor === document.documentElement || cursor === document.body;
+  };
+
+  const hasAncestorClass = (element, token, stopAt = null) => {
+    let cursor = element?.parentElement || null;
+    while (cursor instanceof HTMLElement) {
+      if (elementHasClass(cursor, token)) return true;
+      if (cursor === stopAt) break;
+      cursor = cursor.parentElement;
+    }
+    return false;
+  };
+
+  const findLowestCommonAncestor = (first, second, stopAt = null) => {
+    const ancestors = new Set();
+    let cursor = first;
+    while (cursor instanceof HTMLElement) {
+      ancestors.add(cursor);
+      if (cursor === stopAt) break;
+      cursor = cursor.parentElement;
+    }
+    cursor = second;
+    while (cursor instanceof HTMLElement) {
+      if (ancestors.has(cursor)) return cursor;
+      if (cursor === stopAt) break;
+      cursor = cursor.parentElement;
+    }
+    return null;
+  };
+
+  const isHorizontalActionGroup = (element) => {
+    if (!(element instanceof HTMLElement) || element.tagName !== "DIV" || element.hasAttribute?.("role")) {
+      return false;
+    }
+    if (elementHasClass(element, "flex-col")) return false;
+    const style = window.getComputedStyle?.(element);
+    if (style?.flexDirection === "column") return false;
+    return elementHasClass(element, "flex")
+      || elementHasClass(element, "inline-flex")
+      || elementHasClass(element, "items-center")
+      || elementHasClass(element, "empty:hidden")
+      || style?.display === "flex"
+      || style?.display === "inline-flex";
+  };
+
+  const isRailProfileReactControl = (candidate) =>
+    window.__codeySharedRuntime?.reactInternalGraphIncludes?.(
+      candidate,
+      (value) => typeof value === "string" && railProfileReactIds.has(value),
+      { ancestorDepth: 4 },
+    ) === true;
+
+  const isSidebarUsageControl = (candidate) => {
+    if (
+      !(candidate instanceof HTMLElement)
+      || candidate.id === buttonId
+      || candidate.closest?.(`#${accountUsageId}`)
+    ) {
+      return false;
+    }
+    if (
+      window.__codeySharedRuntime?.reactInternalGraphIncludes?.(
+        candidate,
+        (value) => typeof value === "string" && ambientUsageReactIdPattern.test(value),
+        { ancestorDepth: 5 },
+      ) === true
+    ) {
+      return true;
+    }
+    const label = (candidate.getAttribute?.("aria-label") || "").trim();
+    if (label && sidebarUsageLabelPattern.test(label)) return true;
+    const description = (candidate.getAttribute?.("aria-description") || "").trim();
+    if (description && sidebarUsageDescriptionPattern.test(description)) return true;
+    if (candidate.querySelector?.("[data-transition-phase], [data-credit-phase]")) {
+      return true;
+    }
+    return Array.from(candidate.querySelectorAll?.("svg") || []).some((svg) => {
+      const viewBox = svg.getAttribute?.("viewBox");
+      return viewBox === "2.5 2.5 27 27" || viewBox === "0 0 28 28";
+    });
+  };
+
+  const isSidebarProfileControl = (candidate, footerHost) => {
+    if (
+      !(candidate instanceof HTMLElement)
+      || candidate.id === buttonId
+      || candidate.closest?.(`#${accountUsageId}`)
+    ) {
+      return false;
+    }
+    if (isRailProfileReactControl(candidate)) return true;
+    const label = (candidate.getAttribute?.("aria-label") || "").trim();
+    if (label && railProfileLabelPattern.test(label)) return true;
+    return hasAncestorClass(candidate, "sidebar-item", footerHost);
+  };
+
+  const visibleSidebarFooterHost = (element) => {
+    if (
+      !(element instanceof HTMLElement)
+      || element.id === accountUsageId
+      || element.id === buttonId
+      || element.closest?.("[hidden]")
+    ) {
+      return false;
+    }
+    const style = window.getComputedStyle?.(element);
+    if (!style || style.display === "none" || style.visibility === "hidden") return false;
+    return (element.getBoundingClientRect?.()?.width || 0) > 0;
+  };
+
+  const collectSidebarFooterHosts = () => {
+    const hosts = [];
+    const seenHosts = new Set();
+    const seenNavigations = new Set();
+    const addHost = (candidate) => {
+      if (
+        !(candidate instanceof HTMLElement)
+        || seenHosts.has(candidate)
+        || !visibleSidebarFooterHost(candidate)
+      ) {
+        return;
+      }
+      seenHosts.add(candidate);
+      hosts.push(candidate);
+    };
+    const collectTrailingFromNavigation = (navigation) => {
+      if (
+        !(navigation instanceof HTMLElement)
+        || seenNavigations.has(navigation)
+        || navigation.hasAttribute?.("data-app-navigation-rail")
+      ) {
+        return;
+      }
+      seenNavigations.add(navigation);
+      if (!railMountRect(navigation)) return;
+      let sidebarRoot = navigation.parentElement;
+      while (
+        sidebarRoot instanceof HTMLElement
+        && (sidebarRoot.children?.length || 0) <= 1
+        && sidebarRoot.parentElement instanceof HTMLElement
+        && !sidebarRoot.hasAttribute?.("data-sidebar-navigation-root")
+      ) {
+        sidebarRoot = sidebarRoot.parentElement;
+      }
+      if (!(sidebarRoot instanceof HTMLElement)) return;
+      const siblings = Array.from(sidebarRoot.children || []);
+      const navigationIndex = siblings.findIndex(
+        (child) => child === navigation || child.contains?.(navigation),
+      );
+      if (navigationIndex < 0) return;
+      for (const candidate of siblings.slice(navigationIndex + 1)) {
+        addHost(candidate);
+      }
+    };
+
+    for (const anchor of queryWithin(document, sidebarSelector)) {
+      const navigation = anchor.matches?.("nav") ? anchor : anchor.closest?.("nav");
+      collectTrailingFromNavigation(navigation);
+    }
+    for (const navRoot of queryWithin(document, sidebarNavigationRootSelector)) {
+      if (!(navRoot instanceof HTMLElement) || !railMountRect(navRoot)) continue;
+      for (const navigation of Array.from(navRoot.querySelectorAll?.("nav") || [])) {
+        collectTrailingFromNavigation(navigation);
+      }
+    }
+    return hosts;
+  };
+
+  // 新版单侧边栏把账号与右侧环形额度按钮放到侧边栏底部尾槽：
+  // 优先挂在右侧 trailing 动作组内、原生额度图标左侧；额度按钮尚未加载或
+  // API-key 线路隐藏额度时仍先占右侧槽，待额度按钮出现后自然位于其左侧。
+  const findSidebarFooterButtonMount = () => {
+    for (const footerHost of collectSidebarFooterHosts()) {
+      const visibleButtons = Array.from(footerHost.querySelectorAll?.("button") || []).filter(
+        (candidate) =>
+          candidate instanceof HTMLElement
+          && candidate.id !== buttonId
+          && !candidate.closest?.(`#${accountUsageId}`)
+          && Boolean(railMountRect(candidate)),
+      );
+      if (visibleButtons.length === 0) continue;
+
+      const quotaControl = visibleButtons.find((candidate) => isSidebarUsageControl(candidate)) || null;
+      const profileControl = visibleButtons.find(
+        (candidate) => candidate !== quotaControl && isSidebarProfileControl(candidate, footerHost),
+      ) || null;
+
+      if (quotaControl) {
+        if (profileControl) {
+          const row = findLowestCommonAncestor(profileControl, quotaControl, footerHost);
+          if (row instanceof HTMLElement) {
+            const quotaBranch = Array.from(row.children || []).find(
+              (child) => child instanceof HTMLElement && child.id !== buttonId && child.contains?.(quotaControl),
+            );
+            if (quotaBranch instanceof HTMLElement) {
+              if (quotaBranch !== quotaControl && isHorizontalActionGroup(quotaBranch)) {
+                const before = Array.from(quotaBranch.children || []).find(
+                  (child) => child instanceof HTMLElement && child.id !== buttonId && child.contains?.(quotaControl),
+                );
+                if (before instanceof HTMLElement) {
+                  return { target: quotaBranch, before, slot: "sidebar-footer" };
+                }
+              }
+              return { target: row, before: quotaBranch, slot: "sidebar-footer" };
+            }
+          }
+        }
+        let slotNode = quotaControl;
+        let container = quotaControl.parentElement;
+        while (
+          container instanceof HTMLElement
+          && container !== footerHost
+          && !isHorizontalActionGroup(container)
+          && container.parentElement instanceof HTMLElement
+          && footerHost.contains?.(container.parentElement)
+        ) {
+          slotNode = container;
+          container = container.parentElement;
+        }
+        if (container instanceof HTMLElement && footerHost.contains?.(container)) {
+          return { target: container, before: slotNode, slot: "sidebar-footer" };
+        }
+      }
+
+      if (profileControl) {
+        let cursor = profileControl;
+        while (cursor instanceof HTMLElement && cursor !== footerHost) {
+          const parent = cursor.parentElement;
+          if (!(parent instanceof HTMLElement)) break;
+          const siblings = Array.from(parent.children || []);
+          const cursorIndex = siblings.indexOf(cursor);
+          if (cursorIndex >= 0) {
+            const trailingSiblings = siblings
+              .slice(cursorIndex + 1)
+              .filter(
+                (sibling) =>
+                  sibling instanceof HTMLElement
+                  && sibling.id !== buttonId
+                  && sibling.id !== accountUsageId
+                  && !isDecorativeRailDivider(sibling),
+              );
+            const trailingGroup = trailingSiblings.find(
+              (sibling) => isHorizontalActionGroup(sibling) && !sibling.contains?.(profileControl),
+            );
+            if (trailingGroup) {
+              const nativeChildren = Array.from(trailingGroup.children || []).filter(
+                (child) => child instanceof HTMLElement && child.id !== buttonId,
+              );
+              const before = nativeChildren.find(
+                (child) =>
+                  (child.tagName === "BUTTON" && child.hasAttribute?.("data-uniform"))
+                  || Boolean(child.querySelector?.("button[data-uniform]")),
+              ) || nativeChildren.find((child) => {
+                const btn = child.tagName === "BUTTON" ? child : child.querySelector?.("button");
+                return Boolean(btn && !elementHasClass(btn, "bg-accent-solid"));
+              }) || nativeChildren[0] || null;
+              return { target: trailingGroup, before, slot: "sidebar-footer" };
+            }
+            const rightSlot = trailingSiblings.find(
+              (sibling) =>
+                (sibling.tagName === "BUTTON" && Boolean(railMountRect(sibling)))
+                || Array.from(sibling.querySelectorAll?.("button") || []).some(
+                  (candidate) => candidate.id !== buttonId && Boolean(railMountRect(candidate)),
+                ),
+            );
+            if (rightSlot) {
+              return { target: parent, before: rightSlot, slot: "sidebar-footer" };
+            }
+          }
+          cursor = parent;
+        }
+      }
+    }
+    return null;
+  };
+
+  // 图标栏底部的贴底入口：可能是 nav 末尾的 footer 容器（cluster -> stack ->
+  // 帮助/个人资料按钮），或在未登录/不支持的认证回退态下直接作为 nav 最后一个
+  // 可见子元素的独立设置按钮。滚动导航目的地列表绝不作为底部挂载点。
   const findRailFooterMount = () => {
     const rail = document.querySelector(navigationRailSelector);
     if (!(rail instanceof HTMLElement)) return null;
     if (!railMountRect(rail)) return null;
-    const cluster = [...rail.children]
-      .filter((child) => railMountRect(child))
-      .at(-1);
-    const stack = cluster?.firstElementChild;
-    if (!(stack instanceof HTMLElement)) return null;
+    const railChildren = [...rail.children].filter(
+      (child) =>
+        child instanceof HTMLElement
+        && child.id !== buttonId
+        && !isDecorativeRailDivider(child)
+        && railMountRect(child),
+    );
+    const cluster = railChildren.at(-1);
+    if (!(cluster instanceof HTMLElement) || isScrollableNavigationContainer(cluster)) {
+      return null;
+    }
+    if (cluster.tagName === "BUTTON") {
+      if (cluster.hasAttribute?.("data-sidebar-destination")) return null;
+      return { target: rail, before: cluster, slot: "rail" };
+    }
+    const stack = cluster.firstElementChild;
+    if (!(stack instanceof HTMLElement) || isScrollableNavigationContainer(stack)) {
+      return null;
+    }
     const controls = [...stack.querySelectorAll("button")]
       .filter((candidate) => candidate.id !== buttonId && railMountRect(candidate));
+    if (controls.length === 0) return null;
     const anchor = controls.find((candidate) => railHelpLabelPattern.test(candidate.getAttribute("aria-label") || ""))
-      || controls.find((candidate) => railProfileLabelPattern.test(candidate.getAttribute("aria-label") || ""));
+      || controls.find((candidate) => isRailProfileReactControl(candidate))
+      || [...controls].reverse().find((candidate) => candidate.getAttribute("aria-haspopup") === "menu")
+      || controls.find((candidate) => railProfileLabelPattern.test(candidate.getAttribute("aria-label") || ""))
+      || (railChildren.length >= 2 && controls.length <= 4 ? controls.at(-1) : null);
     if (!(anchor instanceof HTMLElement)) return null;
     // 菜单按钮外面可能还包着 radix 的触发层，只取 stack 的直接子容器作锚点。
     const before = [...stack.children]
       .find((child) => child instanceof HTMLElement && child.contains(anchor));
     if (!(before instanceof HTMLElement)) return null;
-    return { target: stack, before };
+    return { target: stack, before, slot: "rail" };
   };
 
   const mountedButtonIsUsable = (button) => {
-    if (headerMountDirty || !(button instanceof HTMLElement) || button.isConnected !== true) {
+    if (headerMountDirty || !(button instanceof HTMLElement) || !isConnectedToDocument(button)) {
       return false;
     }
     const parent = button.parentElement;
-    if (!(parent instanceof HTMLElement) || button.dataset.codeyRailSlot !== "true") {
+    if (!(parent instanceof HTMLElement)) {
       return false;
     }
     // 模态对话框给背景补的 aria-hidden 不算真实隐藏，与 railMountRect 一致。
-    if (button.closest("[hidden]")) return false;
-    const rail = button.closest?.(navigationRailSelector);
-    return !!rail
-      && rail.isConnected !== false
-      && parent === button.__codeyRailStack
-      && button.nextElementSibling === button.__codeyRailAnchor;
+    if (button.closest("[hidden]") || button.__codeyRailAnchor?.closest?.("[hidden]")) {
+      return false;
+    }
+    const anchorMatches = parent === button.__codeyRailStack
+      && button.nextElementSibling === button.__codeyRailAnchor
+      && (button.__codeyRailAnchor !== null || button.previousElementSibling == null);
+    if (!anchorMatches) {
+      return false;
+    }
+    if (button.dataset.codeyRailSlot === "true") {
+      const rail = button.closest?.(navigationRailSelector);
+      return !!rail && isConnectedToDocument(rail);
+    }
+    if (button.dataset.codeySidebarSlot === "true") {
+      return isConnectedToDocument(parent);
+    }
+    return false;
   };
 
   const mountButton = () => {
     addStyle();
     const existingButton = document.getElementById(buttonId);
     if (mountedButtonIsUsable(existingButton)) return;
-    const mount = findRailFooterMount();
+    const mount = findRailFooterMount() || findSidebarFooterButtonMount();
     if (!mount) {
+      mountedButtonHost = null;
       existingButton?.remove?.();
       return;
     }
@@ -498,11 +873,24 @@
       button.addEventListener("pointerdown", preloadSettingsOverlay, { passive: true });
       button.addEventListener("focus", preloadSettingsOverlay);
     }
-    button.dataset.codeyRailSlot = "true";
+    if (mount.slot === "sidebar-footer") {
+      button.dataset.codeySidebarSlot = "true";
+      delete button.dataset.codeyRailSlot;
+      button.removeAttribute?.("data-codey-rail-slot");
+    } else {
+      button.dataset.codeyRailSlot = "true";
+      delete button.dataset.codeySidebarSlot;
+      button.removeAttribute?.("data-codey-sidebar-slot");
+    }
+    mountedButtonHost = mount.target;
     button.__codeyRailStack = mount.target;
     button.__codeyRailAnchor = mount.before;
     if (button.parentElement !== mount.target || button.nextElementSibling !== mount.before) {
-      mount.target.insertBefore(button, mount.before);
+      if (mount.before) {
+        mount.target.insertBefore(button, mount.before);
+      } else {
+        mount.target.appendChild(button);
+      }
     }
     applyRuntimeBadge(button);
     headerMountDirty = false;
@@ -910,8 +1298,8 @@
     return label ? `${label} 重置` : "";
   };
 
-  // Codex 把侧边栏底部内容收进贴底的绝对定位 footer 容器后，容器内容由 Codex
-  // 自己渲染，可能暂时为空，所以不能再要求它一定含控件。
+  // Codex 把侧边栏底部内容收进贴底的绝对定位 footer 容器或文档流 shrink-0 尾槽后，
+  // 容器内容由 Codex 自己渲染，可能暂时为空，所以不能再要求它一定含控件。
   const visibleMountRect = (element) => {
     if (!(element instanceof HTMLElement)) return null;
     const style = window.getComputedStyle(element);
@@ -923,9 +1311,12 @@
   const sidebarFooterSlot = (element) => {
     const style = window.getComputedStyle(element);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
-    return style.position === "absolute"
-      && style.bottom === "0px"
-      && element.getBoundingClientRect().width > 0;
+    if (!(element.getBoundingClientRect()?.width > 0)) return false;
+    return (style.position === "absolute" && style.bottom === "0px")
+      || (
+        (style.flexShrink === "0" || element.classList?.contains?.("shrink-0"))
+        && Boolean(element.closest?.("[data-sidebar-navigation-root]"))
+      );
   };
 
   const findAccountUsageMount = () => {
@@ -935,15 +1326,26 @@
       if (!(navigation instanceof HTMLElement) || seenNavigations.has(navigation)) continue;
       seenNavigations.add(navigation);
       if (!visibleMountRect(navigation)) continue;
-      const sidebarRoot = navigation.parentElement;
+      let sidebarRoot = navigation.parentElement;
+      while (
+        sidebarRoot instanceof HTMLElement
+        && (sidebarRoot.children?.length || 0) <= 1
+        && sidebarRoot.parentElement instanceof HTMLElement
+        && !sidebarRoot.hasAttribute?.("data-sidebar-navigation-root")
+      ) {
+        sidebarRoot = sidebarRoot.parentElement;
+      }
       if (!(sidebarRoot instanceof HTMLElement)) continue;
       const siblings = Array.from(sidebarRoot.children || []);
-      const navigationIndex = siblings.indexOf(navigation);
+      const navigationIndex = siblings.findIndex(
+        (child) => child === navigation || child.contains?.(navigation),
+      );
+      if (navigationIndex < 0) continue;
       const trailing = siblings
         .slice(navigationIndex + 1)
         .filter((target) => target instanceof HTMLElement && target.id !== accountUsageId);
-      // 老布局的 footer 自带账号控件，新布局只剩 Codex 的贴底容器；两者都接受，
-      // 一律插到容器内最后一个子元素之前，让 Codex 的测量继续覆盖额度块。
+      // 老布局的 footer 自带账号控件，新布局只剩 Codex 的贴底容器或文档流尾槽；
+      // 两者都接受，一律插到容器内最后一个子元素之前，让 Codex 的测量继续覆盖额度块。
       const target = trailing.find((candidate) => (candidate.querySelectorAll?.("button, [role=button], a[href]")?.length || 0) > 0)
         || trailing.find(sidebarFooterSlot);
       if (!target) continue;
@@ -960,7 +1362,8 @@
     const host = usage.parentElement;
     return host instanceof HTMLElement
       && host.getAttribute("data-codey-usage-host") === "true"
-      && usage.nextElementSibling === usage.__codeyUsageAnchor;
+      && usage.nextElementSibling === usage.__codeyUsageAnchor
+      && (usage.__codeyUsageAnchor !== null || usage.previousElementSibling == null);
   };
 
   const accountUsageTone = (remaining) => remaining <= 20
@@ -1109,6 +1512,27 @@
     `;
   };
 
+  const defaultAccountUsageStaleMessage = "官方账号额度暂时无法更新，当前显示上次获取结果";
+  const credentialRejectedAccountUsageStaleMessage = "官方账号凭据可能已失效，当前显示上次获取结果";
+
+  const isAccountUsageCredentialRejected = (reason) => (
+    reason === "credential_rejected"
+    || reason === "official_account_credential_rejected"
+    || reason === "official_account_invalid"
+  );
+
+  const accountUsageStaleMessage = (result) => {
+    if (!result?.stale) return "";
+    const raw = String(result?.message || "").trim();
+    if (isAccountUsageCredentialRejected(result?.reason)) {
+      if (!raw) return credentialRejectedAccountUsageStaleMessage;
+      return /凭据|登录|失效|授权/.test(raw)
+        ? raw
+        : `官方账号凭据可能已失效；${raw}`;
+    }
+    return raw || defaultAccountUsageStaleMessage;
+  };
+
   const accountUsageFetchedLabel = (fetchedAt) => {
     const timestamp = Number(fetchedAt);
     if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
@@ -1130,13 +1554,16 @@
     ].filter(Boolean);
     const groups = accountUsageLimitGroupsDetail(result?.additionalLimits);
     const fetched = accountUsageFetchedLabel(result?.fetchedAt);
-    if (!rows.length && !groups && !fetched) return "";
+    const staleNotice = accountUsageStaleMessage(result);
+    if (!rows.length && !groups && !fetched && !staleNotice) return "";
+    const staleTone = isAccountUsageCredentialRejected(result?.reason) ? "critical" : "warning";
     return `
       <div id="codey-account-usage-details" class="codey-usage-details" role="tooltip">
         <div class="codey-usage-details-heading">
           <span class="codey-usage-details-title">额度详情</span>
           ${fetched ? `<span class="codey-usage-details-updated">${escapeAccountUsageText(fetched)}</span>` : ""}
         </div>
+        ${staleNotice ? `<div class="codey-usage-details-notice" data-tone="${staleTone}">${escapeAccountUsageText(staleNotice)}</div>` : ""}
         <div class="codey-usage-details-list">${rows.join("")}${groups}</div>
       </div>
     `;
@@ -1239,23 +1666,37 @@
     }
     accountUsagePollingEnabled = true;
     if (result.status === "error") {
-      const usage = accountUsageMount();
-      if (!usage) return;
       if (accountUsageLastResult?.status === "ok") {
-        usage.dataset.codeyState = "stale";
-        usage.title = "官方账号额度暂时无法更新，当前显示上次获取结果";
+        const { reason: _previousReason, ...previousSnapshot } = accountUsageLastResult;
+        const rawMessage = String(result.message || "").trim();
+        result = {
+          ...previousSnapshot,
+          stale: true,
+          message: rawMessage || (
+            isAccountUsageCredentialRejected(result.reason)
+              ? credentialRejectedAccountUsageStaleMessage
+              : defaultAccountUsageStaleMessage
+          ),
+          ...(result.reason ? { reason: result.reason } : {}),
+        };
+      } else {
+        const usage = accountUsageMount();
+        if (!usage) return;
+        usage.dataset.codeyState = "error";
+        delete usage.dataset.creditExpiring;
+        usage.setAttribute("aria-label", "官方账号额度暂不可用");
+        usage.removeAttribute?.("aria-describedby");
+        const errorTitle = String(result.message || "官方账号额度暂不可用");
+        usage.title = errorTitle;
+        usage.setAttribute?.("title", errorTitle);
+        usage.__codeyLastUsageHtml = "";
+        usage.textContent = "额度暂不可用";
         return;
       }
-      usage.dataset.codeyState = "error";
-      delete usage.dataset.creditExpiring;
-      usage.setAttribute("aria-label", "官方账号额度暂不可用");
-      usage.title = String(result.message || "官方账号额度暂不可用");
-      usage.__codeyLastUsageHtml = "";
-      usage.textContent = "额度暂不可用";
-      return;
     }
     if (result.status !== "ok") return;
 
+    const isStale = Boolean(result.stale);
     const creditExpiring = accountUsageResetExpiring(result?.resetCredits);
     const segments = accountUsageSegments(result, creditExpiring);
     accountUsageLastResult = result;
@@ -1265,16 +1706,29 @@
     }
     const usage = accountUsageMount();
     if (!usage) return;
+    const staleAriaSuffix = isStale
+      ? (isAccountUsageCredentialRejected(result.reason)
+        ? "；账号凭据可能已失效，显示上次结果"
+        : "；刷新失败，显示上次结果")
+      : "";
     const aria = segments.map((segment) => segment.aria).join("；")
-      + (creditExpiring ? "；重置次数即将过期" : "");
-    usage.dataset.codeyState = "ready";
+      + (creditExpiring ? "；重置次数即将过期" : "")
+      + staleAriaSuffix;
+    usage.dataset.codeyState = isStale ? "stale" : "ready";
     usage.dataset.windowCount = String(segments.length);
     if (creditExpiring) usage.dataset.creditExpiring = "true";
     else delete usage.dataset.creditExpiring;
     delete usage.dataset.plan;
     usage.setAttribute("aria-label", aria);
     usage.setAttribute("aria-describedby", "codey-account-usage-details");
-    usage.removeAttribute?.("title");
+    if (isStale) {
+      const staleTitle = accountUsageStaleMessage(result);
+      usage.title = staleTitle;
+      usage.setAttribute?.("title", staleTitle);
+    } else {
+      usage.title = "";
+      usage.removeAttribute?.("title");
+    }
     const nextHtml = `
       <div class="codey-usage-list">
         ${segments.map((segment) => segment.html).join("")}
@@ -1342,7 +1796,9 @@
     } catch (error) {
       renderAccountUsage({
         status: "error",
-        message: error instanceof Error ? error.message : String(error),
+        message: typeof error?.message === "string" && error.message
+          ? error.message
+          : String(error),
       });
       return null;
     } finally {
@@ -1446,29 +1902,25 @@
     return false;
   };
 
+  const isSidebarFooterMutationTarget = (target) => {
+    if (!(target instanceof HTMLElement)) return false;
+    if (mountedButtonHost && (target === mountedButtonHost || mountedButtonHost.contains?.(target))) {
+      return true;
+    }
+    if (
+      target.getAttribute?.("data-codey-usage-host") === "true"
+      || target.closest?.("[data-codey-usage-host]")
+    ) {
+      return true;
+    }
+    return Boolean(target.closest?.(sidebarNavigationRootSelector)) && !target.closest?.("nav");
+  };
+
   const codeyTimed = (name, count, run) => (
     typeof window.__codeySharedRuntime?.codeyTimed === "function"
       ? window.__codeySharedRuntime.codeyTimed(name, count, run)
       : run()
   );
-  const elementClassText = (element) => {
-    if (!element) return "";
-    if (typeof element.className === "string" && element.className) {
-      return element.className;
-    }
-    return typeof element.getAttribute === "function"
-      ? String(element.getAttribute("class") || "")
-      : "";
-  };
-  const elementHasClass = (element, token) => {
-    if (!element) return false;
-    if (typeof element.classList?.contains === "function") {
-      return element.classList.contains(token);
-    }
-    const raw = elementClassText(element);
-    if (!raw || !raw.includes(token)) return false;
-    return raw.trim().split(/\s+/).includes(token);
-  };
   const tokenMatchesOpenWithinDirectClass = (token) =>
     Boolean(
       token && (
@@ -1917,8 +2369,24 @@
       if (
         target?.id === accountUsageId
         || target?.closest?.(`#${accountUsageId}`)
+        || target?.id === buttonId
+        || target?.closest?.(`#${buttonId}`)
       ) {
         continue;
+      }
+      if (
+        !bootstrapObserver
+        && (
+          ((mutation.removedNodes?.length ?? 0) > 0
+            && mountedButtonHost
+            && !isConnectedToDocument(mountedButtonHost))
+          || (
+            isSidebarFooterMutationTarget(target)
+            && (headerNodesChanged(mutation.addedNodes) || headerNodesChanged(mutation.removedNodes))
+          )
+        )
+      ) {
+        invalidateHeaderMount(target || document);
       }
       if ((mutation.addedNodes?.length ?? 0) > 0) {
         collectAddedOpenStateElements(mutation.addedNodes);
@@ -1991,9 +2459,15 @@
       if (
         target?.id === accountUsageId
         || target?.closest?.(`#${accountUsageId}`)
+        || target?.id === buttonId
+        || target?.closest?.(`#${buttonId}`)
       ) {
         continue;
       }
+      const nativeChildrenChanged = mutation.type === "childList" && (
+        headerNodesChanged(mutation.addedNodes)
+        || headerNodesChanged(mutation.removedNodes)
+      );
       const usageTreeChanged = accountUsageLastResult?.status === "ok"
         && [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])].some((node) => {
           const element = node instanceof HTMLElement ? node : null;
@@ -2004,16 +2478,33 @@
         accountUsageLastResult?.status === "ok"
         && (
           usageTreeChanged
-          || target?.getAttribute?.("data-codey-usage-host") === "true"
-          || target?.closest?.("[data-codey-usage-host]")
+          || (
+            nativeChildrenChanged
+            && (
+              target?.getAttribute?.("data-codey-usage-host") === "true"
+              || target?.closest?.("[data-codey-usage-host]")
+            )
+          )
         )
       ) {
+        if (nativeChildrenChanged) headerMountDirty = true;
         scheduleScan(target || document);
         return;
       }
       if (mutation.type === "attributes") {
-        if (target?.matches?.(navigationRailSelector) || target?.matches?.(sidebarSelector)) {
-          if (target.matches?.(navigationRailSelector)) headerMountDirty = true;
+        if (
+          target?.matches?.(navigationRailSelector)
+          || target?.matches?.(sidebarNavigationRootSelector)
+          || target?.matches?.(sidebarSelector)
+          || (mutation.attributeName === "hidden" && isSidebarFooterMutationTarget(target))
+        ) {
+          if (
+            target.matches?.(navigationRailSelector)
+            || target.matches?.(sidebarNavigationRootSelector)
+            || mutation.attributeName === "hidden"
+          ) {
+            headerMountDirty = true;
+          }
           scheduleScan(target);
           return;
         }
@@ -2022,13 +2513,20 @@
       const targetRail = target?.matches?.(navigationRailSelector)
         ? target
         : target?.closest?.(navigationRailSelector);
-      const railChildrenChanged = targetRail && (
-        headerNodesChanged(mutation.addedNodes)
-        || headerNodesChanged(mutation.removedNodes)
-      );
+      const railChildrenChanged = targetRail && nativeChildrenChanged;
       if (railChildrenChanged) {
         headerMountDirty = true;
         scheduleScan(targetRail);
+        return;
+      }
+      if (
+        ((mutation.removedNodes?.length ?? 0) > 0
+          && mountedButtonHost
+          && !isConnectedToDocument(mountedButtonHost))
+        || (isSidebarFooterMutationTarget(target) && nativeChildrenChanged)
+      ) {
+        headerMountDirty = true;
+        scheduleScan(target || document);
         return;
       }
       for (const node of mutation.addedNodes || []) {
@@ -2040,7 +2538,14 @@
           ? element
           : element.querySelector?.(bootstrapProbeSelector);
         if (!matched) continue;
-        if (element.matches?.(navigationRailSelector) || element.querySelector?.(navigationRailSelector)) {
+        if (
+          element.matches?.(navigationRailSelector)
+          || element.querySelector?.(navigationRailSelector)
+          || element.matches?.(sidebarNavigationRootSelector)
+          || element.querySelector?.(sidebarNavigationRootSelector)
+          || !mountedButtonHost
+          || !isConnectedToDocument(mountedButtonHost)
+        ) {
           headerMountDirty = true;
         }
         scheduleScan(element);
@@ -2052,6 +2557,7 @@
     attributes: true,
     attributeFilter: [
       "data-app-navigation-rail",
+      "data-sidebar-navigation-root",
       "data-app-action-sidebar-scroll",
       "data-app-action-sidebar-section",
       "data-app-action-sidebar-thread-id",

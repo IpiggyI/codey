@@ -25,7 +25,7 @@
   const modelCatalogPath = "/codex-model-catalog";
   const fastServiceTierId = "priority";
   const fastSpeedTierId = "fast";
-  const interactionEvents = ["pointerdown", "click", "focusin", "keydown"];
+  const interactionEvents = ["pointerdown", "pointerup", "pointercancel", "click", "focusin", "keydown"];
   const routeSelectionEvents = new Set(["pointerdown", "click"]);
   const groupedMenuStyleId = "codey-model-route-menu-style";
   const groupedMenuSelector = "[role='menu'], [role='listbox']";
@@ -119,7 +119,7 @@
   const pendingThreadRequests = new Map();
   const maxTrackedThreadProviders = 2048;
   const maxPendingThreadRequests = 256;
-  const pendingRouteIntentMaxAgeMs = 5 * 60 * 1000;
+  const pendingRouteIntentMaxAgeMs = 15 * 1000;
   let pendingRouteIntent = null;
   const supersededModelMenuLabels = new Map();
   const maxSupersededModelMenuLabels = 512;
@@ -3267,6 +3267,20 @@
   };
   const handleInteraction = (event) => {
     applyGptPrefixGate();
+    if (event?.type === "keydown" && event?.key === "Escape") {
+      pendingRouteIntent = null;
+      return;
+    }
+    if (event?.type === "pointercancel") {
+      pendingRouteIntent = null;
+      return;
+    }
+    if (event?.type === "pointerup") {
+      if (!event?.target?.closest?.(groupedMenuItemSelector)) {
+        pendingRouteIntent = null;
+      }
+      return;
+    }
     const pickerInteraction = Boolean(
       event?.target?.closest?.(`${groupedMenuSelector}, ${groupedMenuItemSelector}, [aria-haspopup]`),
     );

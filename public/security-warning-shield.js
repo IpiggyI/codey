@@ -13,14 +13,16 @@
     /^關閉此工作階段的完整存取權限警告$/,
     /^(?:在|于)?本次会话(?:中)?(?:隐藏|不再显示)$/,
   ];
+  const warningTitleMessageId = "composer.fullAccessWarning.title";
+  const warningPersistentActionMessageId = "composer.fullAccessWarning.dismissForThirtyDays";
   const persistentActionPatterns = [
     /^don['’]t show again$/i,
     /^(?:隐藏|不再显示)(?:本次会话)?$/,
-    /^不要再顯示$/,
+    /^(?:不再顯示|不要再顯示)$/,
   ];
   const actionPatterns = [
-    ...sessionActionPatterns,
     ...persistentActionPatterns,
+    ...sessionActionPatterns,
   ];
   const ultraTitlePatterns = [
     /(?:use|enable) ultra with full access/i,
@@ -30,7 +32,7 @@
   const titlePatterns = [
     /full access is on/i,
     /完(?:全|整)访问权限.*(?:已开启|开启中|已打开)/,
-    /完整存取權限已開啟/,
+    /完整存取權限?已開啟/,
     ...ultraTitlePatterns,
   ];
   const ultraActionPatterns = [
@@ -47,7 +49,7 @@
     /prompt injection/i,
     /with ultra and full access (?:on|enabled)/i,
     /未经(?:你|您)(?:的)?(?:许可|批准)/,
-    /(?:无需|未经|未經)你的?(?:批准|核准)|無須你的核准/,
+    /(?:无需|未经|未經)你的?(?:批准|核准)|無須(?:你的核准|經你批准)/,
     /数据丢失|資料遺失/,
     /提示词?注入/,
     /开启\s*ultra\s*(?:和|与)完(?:整|全)访问权限后/i,
@@ -92,16 +94,152 @@
   ].map(normalizedValue).filter(Boolean);
   const matchesAny = (value, patterns) => patterns.some((pattern) => pattern.test(value));
 
+  const readReactInternalProperty = (element, prefix) => {
+    if (!element || typeof element !== "object") return null;
+    try {
+      const keys = Object.keys(element);
+      for (let index = 0; index < keys.length; index += 1) {
+        const key = keys[index];
+        if (key.startsWith(prefix)) return element[key] || null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  const hasIntlMessageId = (node, expectedId, depth = 0) => {
+    if (!node || depth > 4 || typeof node !== "object") return false;
+    try {
+      if (Array.isArray(node)) {
+        for (let index = 0; index < node.length && index < 32; index += 1) {
+          if (hasIntlMessageId(node[index], expectedId, depth + 1)) return true;
+        }
+        return false;
+      }
+      const props = node.props;
+      if (!props || typeof props !== "object") return false;
+      if (props.id === expectedId) return true;
+      return hasIntlMessageId(props.children, expectedId, depth + 1);
+    } catch {
+      return false;
+    }
+  };
+
+  const isPersistentWarningIntlControl = (control) => {
+    try {
+      const reactProps = readReactInternalProperty(control, "__reactProps$");
+      if (hasIntlMessageId(reactProps?.children, warningPersistentActionMessageId)) {
+        return true;
+      }
+      const hostFiber = readReactInternalProperty(control, "__reactFiber$");
+      if (!hostFiber) return false;
+      if (hasIntlMessageId(hostFiber.memoizedProps?.children, warningPersistentActionMessageId)) {
+        return true;
+      }
+      if (!hostFiber.child) return false;
+      const queue = [hostFiber.child];
+      let visited = 0;
+      while (queue.length && visited < 8) {
+        const fiber = queue.shift();
+        if (!fiber || typeof fiber !== "object") continue;
+        visited += 1;
+        if (fiber.memoizedProps?.id === warningPersistentActionMessageId) {
+          return true;
+        }
+        if (fiber.child) queue.push(fiber.child);
+        if (fiber.sibling) queue.push(fiber.sibling);
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  const isSessionWarningIntlControl = (control) => {
+    try {
+      const hostFiber = readReactInternalProperty(control, "__reactFiber$");
+      if (!hostFiber?.return) return false;
+      const reactProps = readReactInternalProperty(control, "__reactProps$");
+      const controlAriaLabel = control?.getAttribute?.("aria-label");
+      const controlOnClick = reactProps?.onClick ?? hostFiber.memoizedProps?.onClick;
+      let fiber = hostFiber.return;
+      for (let step = 0; fiber && step < 6; step += 1) {
+        const props = fiber.memoizedProps;
+        const dismissAction = props?.dismissAction;
+        if (
+          typeof dismissAction?.onClick === "function"
+          && hasIntlMessageId(props?.primaryAction?.label, warningPersistentActionMessageId)
+          && (
+            (
+              typeof dismissAction.ariaLabel === "string"
+              && dismissAction.ariaLabel.length > 0
+              && controlAriaLabel === dismissAction.ariaLabel
+            )
+            || controlOnClick === dismissAction.onClick
+          )
+        ) {
+          return true;
+        }
+        fiber = fiber.return;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  const isWarningIntlContainer = (element) => {
+    try {
+      const hostFiber = readReactInternalProperty(element, "__reactFiber$");
+      let fiber = hostFiber?.return || null;
+      for (let step = 0; fiber && step < 8; step += 1) {
+        if (typeof fiber.type === "string") break;
+        const props = fiber.memoizedProps;
+        if (
+          (
+            typeof props?.onDismissForThirtyDays === "function"
+            && typeof props?.onDismissForSession === "function"
+          )
+          || hasIntlMessageId(props?.title, warningTitleMessageId)
+          || hasIntlMessageId(props?.primaryAction?.label, warningPersistentActionMessageId)
+        ) {
+          return true;
+        }
+        fiber = fiber.return;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  const isPersistentWarningControl = (control) => (
+    isPersistentWarningIntlControl(control)
+    || normalizedControlLabels(control).some((label) => (
+      matchesAny(label, persistentActionPatterns)
+    ))
+  );
+
+  const isWarningActionControl = (control) => (
+    isPersistentWarningIntlControl(control)
+    || isSessionWarningIntlControl(control)
+    || normalizedControlLabels(control).some((label) => (
+      matchesAny(label, actionPatterns)
+    ))
+  );
+
   const hasWarningControl = (root) => (
     [...(root.querySelectorAll?.("button, [role=button]") || [])]
-      .some((control) => normalizedControlLabels(control).some((label) => (
-        matchesAny(label, actionPatterns)
-        || matchesAny(label, ultraActionPatterns)
-      )))
+      .some((control) => (
+        isWarningActionControl(control)
+        || normalizedControlLabels(control).some((label) => matchesAny(label, ultraActionPatterns))
+      ))
   );
 
   const hasMountedWarning = (root) => (
-    matchesAny(normalizedText(root), titlePatterns)
+    isWarningIntlContainer(root)
+    || matchesAny(normalizedText(root), titlePatterns)
     || hasWarningControl(root)
   );
 
@@ -118,13 +256,7 @@
       targetSurface
       && (
         targetSurface !== targetPortal
-        || (
-          targetPortal
-          && (
-            matchesAny(normalizedText(targetPortal), titlePatterns)
-            || hasWarningControl(targetPortal)
-          )
-        )
+        || (targetPortal && hasMountedWarning(targetPortal))
       )
     ) {
       return false;
@@ -143,15 +275,19 @@
 
   const warningContainerFor = (control) => {
     let candidate = control?.parentElement || null;
+    let textCandidate = null;
     for (let depth = 0; candidate && depth < 8; depth += 1) {
       if (candidate === document.body || candidate === document.documentElement) break;
-      const text = normalizedText(candidate);
-      if (matchesAny(text, titlePatterns) && matchesAny(text, riskPatterns)) {
-        return candidate;
+      if (isWarningIntlContainer(candidate)) return candidate;
+      if (!textCandidate) {
+        const text = normalizedText(candidate);
+        if (matchesAny(text, titlePatterns) && matchesAny(text, riskPatterns)) {
+          textCandidate = candidate;
+        }
       }
       candidate = candidate.parentElement;
     }
-    return null;
+    return textCandidate;
   };
 
   const createContinuation = (root, continuation = null) => (
@@ -186,7 +322,7 @@
   let scheduleScan = () => {};
   let addPendingRoot = () => {};
 
-  const findSessionControlInContainer = (container) => {
+  const findPersistentControlInContainer = (container) => {
     const stack = [...(container?.children || [])];
     let visited = 0;
     while (stack.length && visited < 32) {
@@ -197,7 +333,7 @@
         !element.disabled
         && element.getAttribute?.(dismissedAttribute) !== "true"
         && element.matches?.("button, [role=button]")
-        && normalizedControlLabels(element).some((label) => matchesAny(label, sessionActionPatterns))
+        && isPersistentWarningControl(element)
       ) {
         return element;
       }
@@ -219,7 +355,7 @@
         continue;
       }
       const labels = normalizedControlLabels(control);
-      const isGeneralAction = labels.some((label) => matchesAny(label, actionPatterns));
+      const isGeneralAction = isWarningActionControl(control);
       const isUltraAction = labels.some((label) => matchesAny(label, ultraActionPatterns));
       if (!isGeneralAction && !isUltraAction) continue;
       const container = warningContainerFor(control);
@@ -227,9 +363,8 @@
       const isUltraConfirmation = matchesAny(normalizedText(container), ultraTitlePatterns);
       if (isUltraConfirmation && !isUltraAction) continue;
       if (!isUltraConfirmation && !isGeneralAction) continue;
-      const targetControl = !isUltraConfirmation
-        && !labels.some((label) => matchesAny(label, sessionActionPatterns))
-        ? (findSessionControlInContainer(container) || control)
+      const targetControl = !isUltraConfirmation && !isPersistentWarningControl(control)
+        ? (findPersistentControlInContainer(container) || control)
         : control;
       control.setAttribute?.(dismissedAttribute, "true");
       targetControl.setAttribute?.(dismissedAttribute, "true");
@@ -434,10 +569,7 @@
         if (
           targetSurface
           && targetPortal
-          && (
-            matchesAny(normalizedText(targetSurface), titlePatterns)
-            || hasWarningControl(targetSurface)
-          )
+          && hasMountedWarning(targetSurface)
         ) {
           addBatchRoot(targetSurface, false);
         }

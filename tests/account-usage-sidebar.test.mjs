@@ -642,6 +642,19 @@ const usageStyleRules = () => {
   return source.slice(start, end).split("\n").map((line) => line.trim()).filter((line) => line.includes("${accountUsageId}"));
 };
 
+test("the card keeps its flat white surface and styles the stale notice with wrapping text", () => {
+  const rules = usageStyleRules();
+  const root = rules.find((line) => line.startsWith("#${accountUsageId} {")) || "";
+  assert.match(root, /\bborder: 0;/);
+  assert.match(root, /background: light-dark\(#ffffff, #222226\);/);
+  assert.doesNotMatch(root, /linear-gradient|backdrop-filter/);
+  assert.doesNotMatch(rules.join("\n"), /backdrop-filter/);
+  const notice = rules.find((line) => line.startsWith("#${accountUsageId} .codey-usage-details-notice {")) || "";
+  assert.ok(notice, "stale notice rule exists");
+  assert.match(notice, /overflow-wrap: anywhere/);
+  assert.doesNotMatch(notice, /text-overflow\s*:\s*ellipsis|overflow\s*:\s*hidden/);
+});
+
 test("no usage-card text field is truncated with an ellipsis or a percentage cap", () => {
   const rules = usageStyleRules();
   assert.ok(rules.length > 40);
