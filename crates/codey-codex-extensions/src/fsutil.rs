@@ -413,9 +413,10 @@ mod tests {
                 UNIX_EPOCH - Duration::from_micros(123_456),
                 "1969-12-31T23:59:59.876544+00:00",
             ),
+            // Windows 的 SystemTime 精度是 100 纳秒；取整百纳秒仍走九位小数分支。
             (
-                UNIX_EPOCH + Duration::from_nanos(123_456_789),
-                "1970-01-01T00:00:00.123456789+00:00",
+                UNIX_EPOCH + Duration::from_nanos(123_456_700),
+                "1970-01-01T00:00:00.123456700+00:00",
             ),
         ] {
             assert_eq!(format_rfc3339_utc(time), expected);
