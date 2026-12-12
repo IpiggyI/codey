@@ -839,9 +839,9 @@ async fn cached_fulfillment_errors_release_the_shared_slot() {
 
 #[test]
 fn renderer_asset_component_only_counts_current_launch_records() {
-    let start = chrono::DateTime::parse_from_rfc3339("2026-11-05T00:00:00.500Z")
+    let start = crate::chrono::DateTime::parse_from_rfc3339("2026-11-05T00:00:00.500Z")
         .unwrap()
-        .with_timezone(&chrono::Utc);
+        .with_timezone(&crate::chrono::Utc);
     let record = |time: &str| {
         json!({
             "timestamp": time, "platform": "test", "event": "patch_failed",

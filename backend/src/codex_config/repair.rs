@@ -130,7 +130,7 @@ fn backup_original(marker: &Path, original: Option<&[u8]>) -> RepairResult<Optio
     };
     let directory = marker
         .with_file_name("config-repair-backups")
-        .join(uuid::Uuid::new_v4().to_string());
+        .join(crate::uuid::Uuid::new_v4().to_string());
     let path = directory.join("config.toml");
     create_private_dir_all(&directory)
         .and_then(|_| restrict_backup_directory(&directory))

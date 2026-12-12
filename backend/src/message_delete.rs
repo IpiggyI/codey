@@ -6,13 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result};
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
-use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 // Rollout JSONL lives under date-sharded folders; archived threads move to the
 // sibling folder but keep the same rollout-<timestamp>-<thread-id>.jsonl name.
@@ -320,7 +319,7 @@ fn lock_message_deletes(home: &Path) -> Result<MessageDeleteLock> {
     let file = options
         .open(&path)
         .with_context(|| format!("打开消息删除墓碑锁失败：{}", path.display()))?;
-    file.lock_exclusive()
+    file.lock()
         .with_context(|| format!("获取消息删除墓碑锁失败：{}", path.display()))?;
     Ok(MessageDeleteLock {
         _file: file,

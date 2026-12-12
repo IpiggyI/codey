@@ -1,6 +1,6 @@
-use chrono::Local;
+use crate::chrono::Local;
+use crate::uuid::Uuid;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::formatting::DISPLAY_TIMESTAMP_FORMAT;
 
@@ -66,6 +66,34 @@ impl NotificationEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_event_timestamps_keep_their_display_value() {
+        for timestamp in [
+            "2026-07-21 20:30:00",
+            "2026-07-21 20:30:00 +08:00",
+            "2026-07-21T20:30:00.123+08:00",
+        ] {
+            let raw = serde_json::json!({
+                "event_id": "event",
+                "event": "session.completed",
+                "timestamp": timestamp,
+                "session_id": "s1",
+                "session_name": "session",
+                "profile_id": "p1",
+                "model": "Codex",
+                "reasoning_effort": "default",
+                "duration_ms": 10,
+                "error": null
+            });
+            let event: NotificationEvent = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(
+                crate::notifications::formatting::format_timestamp(&event.timestamp),
+                "2026-07-21 20:30:00"
+            );
+            assert_eq!(serde_json::to_value(&event).unwrap(), raw);
+        }
+    }
 
     #[test]
     fn events_have_unique_ids_and_do_not_include_prompt_fields() {

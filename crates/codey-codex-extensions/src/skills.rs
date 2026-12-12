@@ -410,3 +410,65 @@ pub fn source_digest(files: &BTreeMap<PathBuf, SourceFile>) -> String {
         .collect();
     fsutil::digest(&serde_json::to_vec(&pairs).expect("路径摘要可序列化"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_preserves_flow_metadata_and_folded_paragraphs() {
+        let content = b"---
+name: demo
+metadata: {version: '1.2.3'}
+description: >
+  First paragraph
+
+  Second paragraph
+---
+# Skill
+";
+        let (_, description, version) = metadata_with_version(content).unwrap();
+        assert_eq!(version.as_deref(), Some("1.2.3"));
+        assert_eq!(description, "First paragraph\nSecond paragraph\n");
+    }
+
+    #[test]
+    fn frontmatter_keeps_the_metadata_values_read_by_the_skill_inventory() {
+        for (yaml, name, description, version) in [
+            (
+                "name: demo\ndescription: A test skill",
+                "demo",
+                "A test skill",
+                None,
+            ),
+            (
+                "name: created\ndescription: Created test\nmetadata:\n  version: '1.2.3'",
+                "created",
+                "Created test",
+                Some("1.2.3"),
+            ),
+            (
+                "name: demo\ndescription: >-\n  First line\n  second line\nversion: 7 # build",
+                "demo",
+                "First line second line",
+                Some("7"),
+            ),
+            (
+                "name: demo\ndescription: 'it''s a skill # example'\nversion: \"4.5.6\"",
+                "demo",
+                "it's a skill # example",
+                Some("4.5.6"),
+            ),
+        ] {
+            let content = format!("---\n{yaml}\n---\n# Skill\n");
+            assert_eq!(
+                metadata_with_version(content.as_bytes()).unwrap(),
+                (
+                    name.to_owned(),
+                    description.to_owned(),
+                    version.map(str::to_owned)
+                )
+            );
+        }
+    }
+}

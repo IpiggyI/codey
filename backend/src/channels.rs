@@ -1,9 +1,9 @@
 use std::path::Path;
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, bail};
 use codey_runtime_core::config_manager::ConfigManager;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Item};
 
 use crate::config::CodeyConfig;

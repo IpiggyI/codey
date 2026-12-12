@@ -5,8 +5,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::chrono::{DateTime, SecondsFormat};
+use crate::sha2::{Digest, Sha256};
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 
 pub(crate) fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
@@ -16,11 +17,9 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `try_lock_*` 失败是否表示锁被其他进程占用（Windows 的 LockFileEx 以
-/// ERROR_LOCK_VIOLATION 报告，fs2 已按平台封装）。
-pub(crate) fn file_lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+/// `try_lock` 失败是否表示锁被其他进程占用。
+pub(crate) fn file_lock_is_contended(error: &std::fs::TryLockError) -> bool {
+    matches!(error, std::fs::TryLockError::WouldBlock)
 }
 
 /// 在超时范围内重试独占锁，最后一次等待不超过剩余时间。
@@ -34,16 +33,18 @@ pub(crate) fn acquire_exclusive_lock_with_timeout(
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     loop {
-        match fs2::FileExt::try_lock_exclusive(file) {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(error) if file_lock_is_contended(&error) => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 let elapsed = started.elapsed();
                 if elapsed >= timeout {
                     anyhow::bail!(timeout_msg());
                 }
                 std::thread::sleep(retry.min(timeout.saturating_sub(elapsed)));
             }
-            Err(error) => return Err(error).with_context(&lock_err_msg),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(&lock_err_msg);
+            }
         }
     }
 }
@@ -126,6 +127,26 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// 保留已写入磁盘的 RFC 3339 秒精度：根据纳秒值使用 0、3、6 或 9 位小数。
+pub(crate) fn format_rfc3339<Tz>(time: DateTime<Tz>) -> String {
+    let nanos = time.timestamp_subsec_nanos();
+    let precision = if nanos == 0 {
+        SecondsFormat::Secs
+    } else if nanos.is_multiple_of(1_000_000) {
+        SecondsFormat::Millis
+    } else if nanos.is_multiple_of(1_000) {
+        return format!(
+            "{}.{:06}{}",
+            time.format("%Y-%m-%dT%H:%M:%S"),
+            nanos / 1_000,
+            time.format("%:z")
+        );
+    } else {
+        SecondsFormat::Nanos
+    };
+    time.to_rfc3339_opts(precision, false)
+}
+
 /// 与目标同目录的一次性临时文件名。随机 UUID 保证同一进程、同一毫秒内的
 /// 并发写者也不会覆盖对方的临时文件。
 pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
@@ -134,7 +155,10 @@ pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codey".to_string());
-    parent.join(format!(".{file_name}.codey-{}.tmp", uuid::Uuid::new_v4()))
+    parent.join(format!(
+        ".{file_name}.codey-{}.tmp",
+        crate::uuid::Uuid::new_v4()
+    ))
 }
 
 /// 把写好的同目录临时文件替换到目标位置。Windows 文件占用导致替换失败时，
@@ -310,6 +334,31 @@ pub(crate) fn restrict_directory_to_current_user(path: &Path) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_fingerprints_match_standard_vectors_in_lowercase_hex() {
+        for (input, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmn\
+                  hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ] {
+            assert_eq!(sha256_hex(input), expected);
+        }
+        assert_eq!(
+            sha256_hex_str("https://api.example.com/v1"),
+            "53aee2ca762b9729196afeefd22bd5abdcbdf87a0f29cc0dd2f6902a22e73e4f"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

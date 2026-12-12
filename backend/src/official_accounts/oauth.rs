@@ -1,8 +1,9 @@
 use super::Account;
+use crate::chrono::{SecondsFormat, Utc};
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -129,7 +130,7 @@ pub(crate) async fn refresh(client: &dyn TokenExchange, account: &mut Account) -
         tokens.insert("expires_at".into(), json!(expiry));
     }
     account.auth.as_object_mut().unwrap().remove("expires_at");
-    account.auth["last_refresh"] = json!(chrono::Utc::now().to_rfc3339());
+    account.auth["last_refresh"] = json!(crate::fs_util::format_rfc3339(Utc::now()));
     account.invalid = false;
     Ok(())
 }
@@ -294,7 +295,7 @@ struct PkcePair {
 fn pkce_pair() -> PkcePair {
     let mut seed = Vec::with_capacity(48);
     for _ in 0..3 {
-        seed.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        seed.extend_from_slice(crate::uuid::Uuid::new_v4().as_bytes());
     }
     let verifier = URL_SAFE_NO_PAD.encode(&seed);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -348,7 +349,7 @@ pub(crate) fn start_login_with_listener(
 ) -> LoginSession {
     let callback_error = listener.as_ref().err().map(ToString::to_string);
     let pkce = pkce_pair();
-    let state = uuid::Uuid::new_v4().simple().to_string();
+    let state = crate::uuid::Uuid::new_v4().simple().to_string();
     let auth_url = build_authorize_url(&state, &pkce.challenge);
     let callback = Arc::new(LoginCallback {
         phase: Mutex::new(LoginPhase::Waiting),
@@ -524,7 +525,7 @@ async fn exchange_code(client: &dyn TokenExchange, code: &str, verifier: &str) -
 
 fn account_from_response(payload: Value) -> Result<Account> {
     let mut auth = json!({"auth_mode":"chatgpt", "OPENAI_API_KEY":null, "tokens":payload,
-        "last_refresh":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
+        "last_refresh":Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)});
     complete_identity(&mut auth);
     Account::from_auth(auth)
 }
@@ -640,6 +641,23 @@ async fn import_with(client: &dyn TokenExchange, input: &str) -> Result<Account>
 mod tests {
     use super::*;
     struct FakeExchange;
+
+    #[test]
+    fn refresh_timestamp_preserves_the_saved_utc_format() {
+        for example in [
+            "2026-10-28T10:00:00+00:00",
+            "2026-10-28T10:00:00.123+00:00",
+            "2026-10-28T10:00:00.123456+00:00",
+            "2026-10-28T10:00:00.123456789+00:00",
+        ] {
+            let time = crate::chrono::DateTime::parse_from_rfc3339(example).unwrap();
+            assert_eq!(
+                crate::fs_util::format_rfc3339(time.with_timezone(&Utc)),
+                example
+            );
+        }
+    }
+
     #[test]
     fn official_account_only_credential_rejections_invalidate() {
         for status in [400, 401, 429, 500, 503] {

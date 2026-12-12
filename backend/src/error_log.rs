@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+use crate::chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use anyhow::Context;
-use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use codey_runtime_core::app_paths::{codex_app_version, resolve_codex_app_dir_with_saved};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -221,10 +221,11 @@ fn take_context_version(context: &mut Value, key: &str) -> Option<String> {
 
 fn normalize_record(record: &mut ErrorRecord) {
     record.timestamp = if record.operation.starts_with("renderer_patch:") {
-        DateTime::parse_from_rfc3339(&record.timestamp)
-            .unwrap_or_else(|_| beijing_now())
-            .with_timezone(&beijing_offset())
-            .to_rfc3339_opts(SecondsFormat::AutoSi, false)
+        crate::fs_util::format_rfc3339(
+            DateTime::parse_from_rfc3339(&record.timestamp)
+                .unwrap_or_else(|_| beijing_now())
+                .with_timezone(&beijing_offset()),
+        )
     } else {
         normalize_beijing_timestamp(&record.timestamp)
     };
@@ -619,9 +620,9 @@ fn with_log_file_lock<T>(
     #[cfg(unix)]
     options.mode(0o600);
     let lock_file = options.open(lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock_file)?;
+    lock_file.lock()?;
     let result = action();
-    let unlock_result = fs2::FileExt::unlock(&lock_file);
+    let unlock_result = lock_file.unlock();
     match (result, unlock_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
@@ -990,6 +991,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persisted_error_timestamps_keep_beijing_date_and_precision() {
+        let timestamp = "2026-08-01T16:00:00.123456Z";
+        assert_eq!(
+            normalize_beijing_timestamp(timestamp),
+            "2026-08-02T00:00:00+08:00"
+        );
+        let mut record = serde_json::from_value::<ErrorRecord>(serde_json::json!({
+            "timestamp": timestamp,
+            "platform": "windows",
+            "event": "patch_failed",
+            "operation": "renderer_patch:test",
+            "error": "fixture"
+        }))
+        .unwrap();
+        normalize_record(&mut record);
+        assert_eq!(record.timestamp, "2026-08-02T00:00:00.123456+08:00");
+        let logged = DateTime::parse_from_rfc3339(&record.timestamp).unwrap();
+        assert_eq!(
+            logged.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 8, 2).unwrap()
+        );
+    }
+
+    #[test]
     fn redacts_every_legacy_sensitive_key() {
         for key in [
             "Authorization",
@@ -1184,7 +1209,7 @@ mod tests {
         // 单元测试进程已被隔离到临时状态目录，不会写入用户的真实日志。
         assert!(
             !error_log_path().starts_with(
-                directories::BaseDirs::new()
+                crate::directories::BaseDirs::new()
                     .unwrap()
                     .home_dir()
                     .join(".codex-session-delete")

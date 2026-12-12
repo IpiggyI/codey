@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, TimeZone};
+use crate::chrono::{DateTime, Local, TimeZone};
 
 pub(crate) const DISPLAY_TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
@@ -75,6 +75,54 @@ pub(crate) fn markdown_text_value(value: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn local_offset_matches_windows_wall_clock() {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemTime(utc: *mut SystemTime);
+            fn SystemTimeToTzSpecificLocalTime(
+                zone: *const std::ffi::c_void,
+                utc: *const SystemTime,
+                local: *mut SystemTime,
+            ) -> i32;
+        }
+
+        let as_utc_seconds = |time: &SystemTime| {
+            DateTime::parse_from_rfc3339(&format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                time.year, time.month, time.day, time.hour, time.minute, time.second,
+            ))
+            .unwrap()
+            .timestamp()
+        };
+        let (mut utc, mut local) = (SystemTime::default(), SystemTime::default());
+        // 两个输出参数都指向可写的 SYSTEMTIME。空时区指针使用 Windows 当前时区。
+        unsafe {
+            GetSystemTime(&mut utc);
+            assert_ne!(
+                SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local),
+                0
+            );
+        }
+        let utc_seconds = as_utc_seconds(&utc);
+        let os_offset = as_utc_seconds(&local) - utc_seconds;
+        assert_eq!(i64::from(Local.offset_for_utc_secs(utc_seconds)), os_offset);
+    }
 
     #[test]
     fn timestamp_is_normalized_for_display() {

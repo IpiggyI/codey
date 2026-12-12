@@ -425,7 +425,7 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             command.env(crate::subagent_gate::RUNTIME_ACTIVE_ENV, "1");
             command.env(
                 crate::subagent_gate::RUNTIME_ID_ENV,
-                uuid::Uuid::new_v4().to_string(),
+                crate::uuid::Uuid::new_v4().to_string(),
             );
         }
         if let Some(parent) = target.parent() {
@@ -648,7 +648,7 @@ fn run_windows_package_resume_helper_if_requested() -> Result<bool> {
 struct WindowsPackageResumeTarget {
     process_id: u32,
     thread_id: u32,
-    launch_id: uuid::Uuid,
+    launch_id: crate::uuid::Uuid,
     feedback_path: std::path::PathBuf,
 }
 
@@ -674,7 +674,7 @@ fn windows_package_resume_target(
         if name.eq_ignore_ascii_case("--launch-id") {
             anyhow::ensure!(launch_id.is_none(), "Windows Store 启动标识重复");
             let value = pair[1].to_str().context("Windows Store 启动标识无效")?;
-            let id = uuid::Uuid::parse_str(value).context("Windows Store 启动标识无效")?;
+            let id = crate::uuid::Uuid::parse_str(value).context("Windows Store 启动标识无效")?;
             anyhow::ensure!(!id.is_nil(), "Windows Store 启动标识为空");
             launch_id = Some(id);
             continue;
@@ -1642,7 +1642,7 @@ mod tests {
                 Some(WindowsPackageResumeTarget {
                     process_id: 42,
                     thread_id: 73,
-                    launch_id: uuid::Uuid::parse_str(launch_id).unwrap(),
+                    launch_id: crate::uuid::Uuid::parse_str(launch_id).unwrap(),
                     feedback_path: feedback_path.clone()
                 })
             );

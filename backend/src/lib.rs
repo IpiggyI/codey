@@ -1,3 +1,6 @@
+#[allow(unused_imports, reason = "std_ext re-exports match upstream")]
+pub(crate) use codey_runtime_core::std_ext::{arc_swap, chrono, directories, semver, sha2, uuid};
+
 mod account_partition_patch;
 mod account_usage;
 mod cdp;

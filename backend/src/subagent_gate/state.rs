@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -38,7 +37,7 @@ impl HookStateLock {
                 .write(true)
                 .open(&path)?;
             loop {
-                match file.try_lock_exclusive() {
+                match file.try_lock() {
                     Ok(()) => break,
                     Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
                         anyhow::ensure!(
@@ -65,7 +64,7 @@ impl HookStateLock {
 
 impl Drop for HookStateLock {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 

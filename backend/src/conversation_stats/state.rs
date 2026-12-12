@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
+use crate::sha2::{Digest, Sha256};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::rollout_last_request::{
     LastModelRequest, LastTokenUsage, RequestWindow, ResponseWindow, is_input_event, timestamp,

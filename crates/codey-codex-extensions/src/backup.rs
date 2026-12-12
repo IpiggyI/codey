@@ -14,7 +14,7 @@ pub(crate) fn snapshot(
 ) -> Result<PathBuf> {
     let backups = data.join("backups");
     private_directory(&backups)?;
-    let directory = backups.join(uuid::Uuid::new_v4().to_string());
+    let directory = backups.join(crate::transaction::uuid_v4());
     private_directory(&directory)?;
     let mut targets = BTreeSet::new();
     for change in changes {

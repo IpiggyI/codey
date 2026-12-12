@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::codey_router_session_migrate::ROUTER_PROVIDER_ID;
 pub use crate::notifications::WebhookConfig;
@@ -2321,7 +2321,7 @@ fn default_subagent_reasoning_effort() -> String {
 
 #[cfg(not(test))]
 pub fn default_config_path() -> PathBuf {
-    directories::ProjectDirs::from("com", "Codey", "Codey")
+    crate::directories::ProjectDirs::from("com", "Codey", "Codey")
         .map(|dirs| dirs.config_dir().join("config.json"))
         .unwrap_or_else(|| PathBuf::from(".codey").join("config.json"))
 }

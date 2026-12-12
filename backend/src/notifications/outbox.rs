@@ -543,10 +543,8 @@ fn open_blocking(path: PathBuf, limits: Limits) -> Result<Outbox, String> {
     let mut lock_name = filename.to_os_string();
     lock_name.push(".lock");
     let process_lock = private_file(&parent.join(lock_name))?;
-    fs2::FileExt::try_lock_exclusive(&process_lock).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-        {
+    process_lock.try_lock().map_err(|error| {
+        if crate::fs_util::file_lock_is_contended(&error) {
             "通知队列正在被另一个进程使用".to_string()
         } else {
             format!("无法锁定通知队列：{error}")
@@ -1135,7 +1133,7 @@ mod tests {
         let lock_path = directory.path().join("notifications.db.lock");
         let lock = tokio::task::spawn_blocking(move || {
             let lock = private_file(&lock_path).unwrap();
-            fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+            lock.try_lock().unwrap();
             lock
         })
         .await

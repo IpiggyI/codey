@@ -202,11 +202,6 @@ struct RuntimeConfigLock {
     file: fs::File,
 }
 
-fn runtime_config_lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-}
-
 impl RuntimeConfigLock {
     fn acquire(marker: &Path) -> Result<Self> {
         Self::acquire_with_timeout(marker, RUNTIME_CONFIG_LOCK_TIMEOUT)
@@ -227,9 +222,9 @@ impl RuntimeConfigLock {
         })?;
         let started = Instant::now();
         loop {
-            match fs2::FileExt::try_lock_exclusive(&file) {
+            match file.try_lock() {
                 Ok(()) => return Ok(Self { file }),
-                Err(error) if runtime_config_lock_is_contended(&error) => {
+                Err(std::fs::TryLockError::WouldBlock) => {
                     let elapsed = started.elapsed();
                     if elapsed >= timeout {
                         bail!(
@@ -240,7 +235,7 @@ impl RuntimeConfigLock {
                     }
                     thread::sleep(RUNTIME_CONFIG_LOCK_RETRY.min(timeout.saturating_sub(elapsed)));
                 }
-                Err(error) => {
+                Err(std::fs::TryLockError::Error(error)) => {
                     return Err(error).with_context(|| {
                         format!("获取 Codey Codex 运行时配置锁失败：{}", lock_path.display())
                     });
@@ -252,7 +247,7 @@ impl RuntimeConfigLock {
 
 impl Drop for RuntimeConfigLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -573,7 +568,7 @@ fn apply_isolated_runtime_router_config(
     let runtime_agent_hashes = runtime_agent_hashes(&runtime_agents);
 
     let state = RuntimeConfigLease {
-        launch_id: uuid::Uuid::new_v4().to_string(),
+        launch_id: crate::uuid::Uuid::new_v4().to_string(),
         backup_dir: backup_dir.clone(),
         local_router_applied: false,
         fastctx_command: fastctx_command.map(Path::to_path_buf),

@@ -145,7 +145,7 @@ async fn start_login(state: &Arc<AppState>) -> Result<Value, String> {
     let auth_url = session.auth_url.clone();
     let callback_listening = session.callback_listening;
     let callback_error = session.callback_error.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
+    let login_id = crate::uuid::Uuid::new_v4().to_string();
     logins.insert(login_id.clone(), session);
     drop(logins);
     let url = auth_url.clone();

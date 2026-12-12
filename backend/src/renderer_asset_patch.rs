@@ -113,14 +113,20 @@ pub(crate) struct CodexPaths {
 /// Codex 启动前调用：替换旧服务，从端点一出现就开始挂载页面。
 pub(crate) fn start_service(debug_port: u16, disable_pet: bool, paths: Option<CodexPaths>) {
     error_log::begin_renderer_patch_launch();
-    start_service_at(debug_port, disable_pet, paths, chrono::Utc::now(), true);
+    start_service_at(
+        debug_port,
+        disable_pet,
+        paths,
+        crate::chrono::Utc::now(),
+        true,
+    );
 }
 
 fn start_service_at(
     debug_port: u16,
     disable_pet: bool,
     paths: Option<CodexPaths>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: crate::chrono::DateTime<crate::chrono::Utc>,
     cold_start: bool,
 ) {
     let mut context = ServiceContext::new(disable_pet, default_cache_dir());
@@ -161,7 +167,7 @@ pub(crate) fn ensure_service(debug_port: u16, disable_pet: bool) {
             service.and_then(|service| service.paths.clone()),
             service
                 .map(|service| service.context.started_at)
-                .unwrap_or_else(chrono::Utc::now),
+                .unwrap_or_else(crate::chrono::Utc::now),
         )
     };
     if !running {
@@ -292,7 +298,7 @@ struct CachedSelectedPet {
 }
 
 struct ServiceContext {
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: crate::chrono::DateTime<crate::chrono::Utc>,
     main_target: Mutex<Option<String>>,
     scan: Mutex<Option<crate::renderer_asset_scan::AssetScan>>,
     failures: Mutex<std::collections::BTreeSet<String>>,
@@ -321,7 +327,7 @@ impl ServiceContext {
     fn new(disable_pet: bool, cache_dir: PathBuf) -> Self {
         let install_script: Arc<str> = Arc::from(renderer_asset_patch_document_script(disable_pet));
         Self {
-            started_at: chrono::Utc::now(),
+            started_at: crate::chrono::Utc::now(),
             main_target: Mutex::new(None),
             scan: Mutex::new(None),
             failures: Mutex::new(std::collections::BTreeSet::new()),
