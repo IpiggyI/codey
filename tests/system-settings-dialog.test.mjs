@@ -624,7 +624,7 @@ test("App 在页头提供入口，并把对话框接到只读状态刷新", () =
   assert.match(appSource, /container=\{portalContainer\}/);
   assert.match(appSource, /appVersion=\{status\.appVersion\}/);
   assert.match(appSource, /codexAppVersion=\{status\.codexAppVersion\}/);
-  assert.match(appSource, /codexAppPath=\{config\.codexAppPath \|\| status\.codexAppPath\}/);
+  assert.match(appSource, /codexAppPath=\{status\.codexAppPath \|\| config\.codexAppPath\}/);
   assert.match(appSource, /onRefreshStatus=\{refreshStatus\}/);
   assert.doesNotMatch(appSource, /get_device_machine_no/);
 });

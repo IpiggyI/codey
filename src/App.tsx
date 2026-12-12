@@ -39,8 +39,9 @@ import {
 import { modelIdsEqual, uniqueModelIds } from "./modelIds";
 import { globalDefaultForProvider } from "./modelRoutes";
 import { CodeyBrandMark, SettingsModalShell } from "./SettingsModalShell";
-import { SettingsLayout } from "./SettingsLayout";
+import { SettingsLayout, type SettingsPageId } from "./SettingsLayout";
 import { CodexExtensionsPage, type ExtensionTransport } from "./features/codex-extensions";
+import { StorageCleanupPage } from "./features/storage-cleanup";
 import { useModelSelection } from "./useModelSelection";
 import { useRuntimeStatus } from "./useRuntimeStatus";
 import {
@@ -232,6 +233,11 @@ export function App({
     null,
   );
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
+  const [navRequest, setNavRequest] = useState<{ page: SettingsPageId; seq: number } | null>(null);
+  const handleOpenStorageCleanup = useCallback(() => {
+    setSystemSettingsOpen(false);
+    setNavRequest((prev) => ({ page: "storageCleanup", seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
   const [configRepairNotice, setConfigRepairNotice] = useState<{ tone: "info" | "success" | "error"; text: string } | null>(null);
   const popupContainer = modalContainer ?? null;
   const noticeController = useAppNoticeController();
@@ -1419,6 +1425,7 @@ export function App({
         brand={brand}
         contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
+        navigationRequest={navRequest}
         sections={{
           overview: (active) => (
             <>
@@ -1525,6 +1532,9 @@ export function App({
           skills: (active) => (
             <CodexExtensionsPage kind="skill" active={active} request={extensionRequest} container={popupContainer} />
           ),
+          storageCleanup: (active) => (
+            <StorageCleanupPage active={active} container={popupContainer} />
+          ),
         }}
       />
 
@@ -1581,12 +1591,13 @@ export function App({
         container={portalContainer}
         appVersion={status.appVersion}
         codexAppVersion={status.codexAppVersion}
-        codexAppPath={config.codexAppPath || status.codexAppPath}
+        codexAppPath={status.codexAppPath || config.codexAppPath}
         onRefreshStatus={refreshStatus}
         isBusy={isBusy}
         busy={busy}
         onRepairCodexConfig={askRepairCodexConfig}
         configRepairNotice={configRepairNotice}
+        onOpenStorageCleanup={handleOpenStorageCleanup}
       />
     </main>
   );

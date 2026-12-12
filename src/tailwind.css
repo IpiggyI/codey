@@ -20,6 +20,7 @@
 
 /* 导航 */
 @import "@heroui/styles/components/disclosure.css" layer(components);
+@import "@heroui/styles/components/tabs.css" layer(components);
 
 /* 按钮 */
 @import "@heroui/styles/components/button.css" layer(components);
@@ -86,6 +87,7 @@
 @source "../node_modules/@heroui/react/dist/components/spinner";
 @source "../node_modules/@heroui/react/dist/components/switch";
 @source "../node_modules/@heroui/react/dist/components/table";
+@source "../node_modules/@heroui/react/dist/components/tabs";
 @source "../node_modules/@heroui/react/dist/components/toast";
 @source "../node_modules/@heroui/react/dist/components/tooltip";
 
