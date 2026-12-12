@@ -462,7 +462,7 @@ function FeaturePolicyCardComponent({
                     >
                       <IconX size={12} aria-hidden="true" />
                     </button>
-                  ) : undefined
+                  ) : null
                 }
                 onChange={(event) =>
                   onConfigChange({ ...config, codexLaunchProxy: event.target.value })

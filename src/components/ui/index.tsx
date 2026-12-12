@@ -171,7 +171,9 @@ export function Input({ className, leftSection, rightSection, error, disabled, v
     value: value == null ? undefined : String(value),
     defaultValue: defaultValue == null ? undefined : String(defaultValue),
   };
-  if (!leftSection && !rightSection) {
+  // 只按是否传入区段决定结构：区段内容在 null 与元素之间切换时仍保留 InputGroup，
+  // 否则 React 会重建 <input>，焦点丢失后被对话框焦点范围移到第一个可聚焦元素。
+  if (leftSection === undefined && rightSection === undefined) {
     return <HeroInput fullWidth {...inputProps} className={cn("min-w-0", className)} />;
   }
   return (
