@@ -546,8 +546,18 @@ pub fn delete_messages(
         .map_err(|error| error.source)
 }
 
+pub(crate) fn is_valid_message_delete_id(value: &str) -> bool {
+    let normalized = normalize_message_id(value);
+    !normalized.is_empty()
+        && normalized != "conversation-turn"
+        && (tail_alias_suffix(&normalized).is_none() || tail_message_index(&normalized).is_some())
+}
+
 fn normalize_message_id(value: &str) -> String {
     let value = value.trim();
+    if tail_alias_suffix(value).is_some() {
+        return value.to_string();
+    }
     value
         .rsplit_once(":turn:")
         .map(|(_, turn_id)| turn_id.trim())
@@ -555,13 +565,26 @@ fn normalize_message_id(value: &str) -> String {
         .to_string()
 }
 
+fn tail_alias_suffix(value: &str) -> Option<&str> {
+    let suffix = value.strip_prefix("history-content:tail")?;
+    if suffix.is_empty() {
+        return Some(suffix);
+    }
+    suffix.strip_prefix(':')
+}
+
 fn tail_message_index(value: &str) -> Option<usize> {
-    value
-        .strip_prefix("history-content:tail:")?
-        .split(':')
-        .next()?
-        .parse()
-        .ok()
+    let mut fields = tail_alias_suffix(value)?.splitn(3, ':');
+    let index = fields.next()?;
+    let host = fields.next()?;
+    let page_id = fields.next()?;
+    if !index.bytes().all(|byte| byte.is_ascii_digit())
+        || host.trim().is_empty()
+        || page_id.trim().is_empty()
+    {
+        return None;
+    }
+    index.parse().ok()
 }
 
 fn resolve_persistent_message_ids(
@@ -1777,6 +1800,7 @@ mod tests {
         drop(connection);
 
         let tail_key = "history-content:tail:0:local:temporary-id";
+        assert!(is_valid_message_delete_id(tail_key));
         record_delete_tombstones_unlocked(
             home.path(),
             "s1",

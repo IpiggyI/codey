@@ -1330,6 +1330,20 @@ pub fn packaged_app_full_name(app_dir: &Path) -> Option<String> {
         .flatten()
 }
 
+/// 提取已保存路径（应用目录或包内主程序文件）对应的 Windows Store 包全名。
+pub fn packaged_selection_full_name(path: &Path) -> Option<String> {
+    if let Some(name) = packaged_app_full_name(path) {
+        return Some(name);
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let (parent, file_name) = trimmed.rsplit_once('/')?;
+    if !parent.is_empty() && is_supported_app_executable_name(file_name) {
+        return packaged_app_full_name(Path::new(parent));
+    }
+    None
+}
+
 fn packaged_app_full_name_with_context(
     app_dir: &Path,
     _context: &AppValidationContext,

@@ -856,3 +856,46 @@ fn manual_model_selection_rejects_official_models_in_the_other_model_input() {
 
     assert!(error.contains("已在官方模型列表中"));
 }
+
+#[tokio::test]
+async fn message_delete_rejects_malformed_ids_without_deleting_valid_members() {
+    let home = message_delete_test_home();
+    let too_long = "x".repeat(MAX_BRIDGE_ID_BYTES + 1);
+    for payload in [
+        json!({"sessionId":"s1", "messageIds":["m1", ""], "restartCodex":true}),
+        json!({"sessionId":"s1", "messageIds":["m1", " \t\n"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "conversation-turn"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "s1:turn: "]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail::local:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0::temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:0:local:"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:+0:local:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:invalid:local:turn:temporary-id"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", "history-content:tail:invalid"]}),
+        json!({"sessionId":"s1", "messageIds":["m1", 7], "restartCodex":true}),
+        json!({"sessionId":"s1", "messageIds":["m1", too_long]}),
+        json!({"sessionId":"s1", "messageIds":"m1"}),
+        json!({"sessionId":7, "messageIds":["m1"]}),
+        json!({"sessionId":too_long, "messageIds":["m1"]}),
+    ] {
+        let result = delete_selected_messages(home.path().to_path_buf(), payload, || {
+            std::future::ready(Err("invalid requests must not restart Codex".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["code"], "invalid_argument", "{result}");
+    }
+    let connection = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+    let count: u64 = connection
+        .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(
+        !home
+            .path()
+            .join(".codey-message-delete-tombstones-v1")
+            .exists()
+    );
+}

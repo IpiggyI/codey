@@ -471,24 +471,20 @@ pub(super) fn registered_windows_packages(package_full_name: &str) -> Result<Vec
 
 #[cfg(windows)]
 pub(super) fn refresh_windows_packaged_app_dir(app_dir: &Path) -> Result<std::path::PathBuf> {
+    refresh_packaged_app_dir_with(
+        app_dir,
+        registered_windows_packages,
+        windows_package_install_location,
+    )
+}
+
+#[cfg(windows)]
+fn windows_package_install_location(current: &str) -> Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
     use windows::core::{PCWSTR, PWSTR};
 
-    let Some(previous) = windows_package_full_name(app_dir) else {
-        return Ok(app_dir.to_path_buf());
-    };
-    let packages = registered_windows_packages(&previous)?;
-    anyhow::ensure!(
-        packages.len() == 1,
-        "无法唯一确定当前用户的 Windows Store Codex 注册包"
-    );
-    let current = &packages[0];
-    // 保留同一注册包内明确选中的启动程序。
-    if previous == *current && app_dir.try_exists()? {
-        return Ok(app_dir.to_path_buf());
-    }
     let name = current.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut length = 0;
     let status =
@@ -509,12 +505,40 @@ pub(super) fn refresh_windows_packaged_app_dir(app_dir: &Path) -> Result<std::pa
     }
     .ok()
     .context("读取 Windows Store Codex 安装路径失败")?;
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
         &buffer[..length as usize - 1],
-    ));
-    let path = codey_runtime_core::app_paths::normalize_codex_app_path_checked(&path)
-        .context("无法确定当前 Windows Store Codex 包的启动程序")?;
-    if previous != *current {
+    )))
+}
+
+#[cfg(any(windows, test))]
+fn refresh_packaged_app_dir_with(
+    app_dir: &Path,
+    registered_packages: impl FnOnce(&str) -> Result<Vec<String>>,
+    install_location: impl FnOnce(&str) -> Result<std::path::PathBuf>,
+) -> Result<std::path::PathBuf> {
+    let Some(previous) = codey_runtime_core::app_paths::packaged_selection_full_name(app_dir)
+    else {
+        return Ok(app_dir.to_path_buf());
+    };
+    let packages = registered_packages(&previous)?;
+    anyhow::ensure!(
+        !packages.is_empty(),
+        "未找到当前用户已注册的 Windows Store 版 Codex，应用可能已卸载"
+    );
+    anyhow::ensure!(
+        packages.len() == 1,
+        "无法唯一确定当前用户的 Windows Store Codex 注册包"
+    );
+    let current = &packages[0];
+    // 保留同一注册包内明确选中的启动程序。
+    if previous.eq_ignore_ascii_case(current) && app_dir.is_absolute() && app_dir.try_exists()? {
+        return Ok(app_dir.to_path_buf());
+    }
+    let path = codey_runtime_core::app_paths::normalize_codex_app_path_checked(&install_location(
+        current,
+    )?)
+    .context("无法确定当前 Windows Store Codex 包的启动程序")?;
+    if !previous.eq_ignore_ascii_case(current) {
         let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
             "launcher.windows_package_refreshed",
             serde_json::json!({ "previousPackage": previous, "package": current }),
@@ -924,10 +948,11 @@ pub(super) fn owned_unix_codex_process_ids(
     launch_marker: Option<&str>,
 ) -> HashSet<u32> {
     let current_process_id = std::process::id();
+    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
     let roots = processes.iter().filter_map(|process| {
         let matches_root = Some(process.process_id) == process_id
             || Some(process.process_group_id) == process_group_id
-            || crate::process_tree::command_uses_path(&process.command, app_dir)
+            || path_matcher.matches_command(&process.command)
             || launch_marker.is_some_and(|marker| {
                 crate::process_tree::command_has_argument(&process.command, marker)
             });
@@ -945,12 +970,13 @@ fn owned_unix_process_group(
     launch_marker: Option<&str>,
 ) -> Option<u32> {
     let process_group_id = process_group_id?;
+    let path_matcher = crate::process_tree::CanonicalPathMatcher::new(app_dir);
     processes
         .iter()
         .any(|process| {
             process.process_group_id == process_group_id
                 && (Some(process.process_id) == process_id
-                    || crate::process_tree::command_uses_path(&process.command, app_dir)
+                    || path_matcher.matches_command(&process.command)
                     || launch_marker.is_some_and(|marker| {
                         crate::process_tree::command_has_argument(&process.command, marker)
                     }))
@@ -1064,9 +1090,10 @@ pub(super) fn macos_main_executable_is_running(
     processes: &[crate::process_tree::UnixProcessInfo],
     executable: &std::path::Path,
 ) -> bool {
+    let matcher = crate::process_tree::CanonicalPathMatcher::new(executable);
     processes
         .iter()
-        .any(|process| crate::process_tree::command_uses_path(&process.command, executable))
+        .any(|process| matcher.matches_command(&process.command))
 }
 
 #[cfg(target_os = "macos")]
@@ -2788,4 +2815,49 @@ mod compatibility_tests {
         assert!(error.is::<windows::core::Error>());
         assert!(error.is::<recovery::IntegrationFailure>());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn packaged_refresh_resolves_a_removed_store_selection_before_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let previous = "OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0";
+    let current = "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0";
+    let old_app = directory.path().join(previous).join("app");
+    let current_root = directory.path().join(current);
+    let current_app = current_root.join("app");
+    let metadata = current_app.join("resources/app");
+    std::fs::create_dir_all(&metadata).unwrap();
+    std::fs::write(current_app.join("ChatGPT.exe"), []).unwrap();
+    std::fs::write(
+        metadata.join("package.json"),
+        br#"{"name":"openai-codex-electron","version":"26.1201.5006"}"#,
+    )
+    .unwrap();
+    for old_selection in [&old_app, &old_app.join("ChatGPT.exe")] {
+        assert!(!old_selection.exists());
+        let resolved = refresh_packaged_app_dir_with(
+            old_selection,
+            |package| {
+                assert_eq!(package, previous);
+                Ok(vec![current.into()])
+            },
+            |package| {
+                assert_eq!(package, current);
+                Ok(current_root.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, current_app);
+    }
+    let existing = current_app.join("ChatGPT.exe");
+    assert_eq!(
+        refresh_packaged_app_dir_with(
+            &existing,
+            |_| Ok(vec![current.to_ascii_lowercase()]),
+            |_| { panic!("当前包内的有效可执行文件无须重新定位") }
+        )
+        .unwrap(),
+        existing
+    );
 }

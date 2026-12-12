@@ -338,18 +338,41 @@ fn bridge_u64(payload: &Value, name: &str) -> Option<u64> {
     payload.get(name).and_then(Value::as_u64)
 }
 
-fn bridge_string_array(payload: &Value, name: &str, limit: usize) -> Vec<String> {
-    payload
-        .get(name)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .take(limit)
-        .map(ToString::to_string)
-        .collect()
+const MAX_BRIDGE_ID_BYTES: usize = 256;
+
+fn bridge_id(payload: &Value, name: &str) -> Result<String, String> {
+    match payload.get(name) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) if value.len() <= MAX_BRIDGE_ID_BYTES => Ok(value.clone()),
+        Some(Value::String(_)) => Err(format!("{name} 超过 {MAX_BRIDGE_ID_BYTES} 字节")),
+        Some(_) => Err(format!("{name} 必须是字符串")),
+    }
+}
+
+fn bridge_string_array(payload: &Value, name: &str, limit: usize) -> Result<Vec<String>, String> {
+    let items = match payload.get(name) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(format!("{name} 必须是字符串数组")),
+    };
+    let mut values = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let value = item
+            .as_str()
+            .ok_or_else(|| format!("{name}[{index}] 必须是字符串"))?;
+        if value.len() > MAX_BRIDGE_ID_BYTES {
+            return Err(format!("{name}[{index}] 超过 {MAX_BRIDGE_ID_BYTES} 字节"));
+        }
+        let value = value.trim();
+        if values.len() < limit && !value.is_empty() {
+            values.push(value.to_owned());
+        }
+    }
+    Ok(values)
+}
+
+fn invalid_bridge_argument(message: impl AsRef<str>) -> Value {
+    json!({"status":"failed", "code":"invalid_argument", "message":message.as_ref()})
 }
 
 impl AppState {
@@ -431,13 +454,17 @@ impl AppState {
                 json!({"status":"ok"})
             }
             "/session/completion-state" => {
-                let session_id = bridge_string(&payload, "sessionId").trim().to_string();
-                let turn_id = bridge_string(&payload, "turnId").trim().to_string();
+                let (session_id, turn_id) = match (
+                    bridge_id(&payload, "sessionId"),
+                    bridge_id(&payload, "turnId"),
+                ) {
+                    (Ok(session_id), Ok(turn_id)) => {
+                        (session_id.trim().to_owned(), turn_id.trim().to_owned())
+                    }
+                    (Err(error), _) | (_, Err(error)) => return invalid_bridge_argument(error),
+                };
                 if session_id.is_empty() || turn_id.is_empty() {
                     return api_error_message("缺少会话或轮次 ID");
-                }
-                if session_id.len() > 256 || turn_id.len() > 256 {
-                    return api_error_message("会话或轮次 ID 过长");
                 }
                 match with_completion_probe_cache(self, session_id, turn_id).await {
                     Ok(result) => result,
@@ -448,8 +475,14 @@ impl AppState {
             "/session/stats" => conversation_stats(self, &payload).await,
             "/session/titles" => cache_session_titles(self, &payload).await,
             "/session/timestamps" => {
-                let session_ids =
-                    bridge_string_array(&payload, "sessionIds", MAX_VISIBLE_SESSION_TIMESTAMPS);
+                let session_ids = match bridge_string_array(
+                    &payload,
+                    "sessionIds",
+                    MAX_VISIBLE_SESSION_TIMESTAMPS,
+                ) {
+                    Ok(ids) => ids,
+                    Err(error) => return invalid_bridge_argument(error),
+                };
                 let home = codex_home();
                 match with_session_metadata_cache(
                     self,
@@ -1366,13 +1399,63 @@ fn validate_codex_app_path(path: &str) -> Result<PathBuf, String> {
     Ok(app_dir)
 }
 
+#[cfg(any(windows, test))]
+fn refreshed_store_codex_app_path_to_persist(
+    configured_app_path: &str,
+    resolved_app_dir: &Path,
+) -> Option<String> {
+    let configured = configured_app_path.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let configured_package =
+        codey_runtime_core::app_paths::packaged_selection_full_name(Path::new(configured))?;
+    let resolved_package = codey_runtime_core::app_paths::packaged_app_full_name(resolved_app_dir)?;
+    if configured_package.eq_ignore_ascii_case(&resolved_package)
+        && Path::new(configured).try_exists().unwrap_or(false)
+    {
+        return None;
+    }
+    let updated = resolved_app_dir.to_string_lossy().to_string();
+    (updated != configured).then_some(updated)
+}
+
+#[cfg(any(windows, test))]
+async fn persist_refreshed_windows_codex_app_path(
+    state: &AppState,
+    expected_configured_path: &str,
+    updated_app_path: String,
+) {
+    let _config_write_guard = state.config_write_lock.lock().await;
+    let previous = state.config.read().await.clone();
+    if previous.codex_app_path.trim() != expected_configured_path {
+        return;
+    }
+    let mut next = previous;
+    next.codex_app_path = updated_app_path;
+    next.settings_revision = next.settings_revision.saturating_add(1);
+    match save_config_to_store(state, &next).await {
+        Ok(()) => {
+            *state.config.write().await = next;
+        }
+        Err(error) => {
+            eprintln!("保存刷新后的 Windows Store Codex 应用路径失败，继续本次启动：{error}");
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), String> {
     let configured_app_path = state.config.read().await.codex_app_path.trim().to_string();
     let resolved = crate::launcher::find_configured_codex_app_dir(&configured_app_path)
         .await
         .map_err(|error| format!("检测 Codex 桌面应用目录失败：{error:#}"))?;
-    if resolved.is_some() {
+    if let Some(app_dir) = resolved {
+        if let Some(updated) =
+            refreshed_store_codex_app_path_to_persist(&configured_app_path, &app_dir)
+        {
+            persist_refreshed_windows_codex_app_path(state, &configured_app_path, updated).await;
+        }
         return Ok(());
     }
 
@@ -2146,12 +2229,12 @@ mod restart_tests;
 /// the thread's rollout, so a page refresh or a turn sent from another window
 /// still lands on the right time.
 async fn last_model_request(state: &Arc<AppState>, payload: &Value) -> Value {
-    let session_id = bridge_string(payload, "sessionId").trim().to_string();
+    let session_id = match bridge_id(payload, "sessionId") {
+        Ok(id) => id.trim().to_owned(),
+        Err(error) => return invalid_bridge_argument(error),
+    };
     if session_id.is_empty() {
         return api_error_message("缺少会话 ID");
-    }
-    if session_id.len() > 256 {
-        return api_error_message("会话 ID 过长");
     }
     let home = codex_home();
     let rollout = match with_session_metadata_cache(state, "查找会话记录", move |cache| {
@@ -2178,11 +2261,15 @@ async fn last_model_request(state: &Arc<AppState>, payload: &Value) -> Value {
 }
 
 async fn conversation_stats(state: &Arc<AppState>, payload: &Value) -> Value {
-    let session_id =
-        crate::session_metadata::normalize_session_id(&bridge_string(payload, "sessionId"))
-            .to_owned();
-    if session_id.is_empty() || session_id.len() > 256 {
-        return api_error_message("会话 ID 缺失或过长");
+    if payload.get("sessionId").is_none() && payload.get("threadId").is_some() {
+        return invalid_bridge_argument("/session/stats 需要 sessionId，收到 threadId");
+    }
+    let session_id = match bridge_id(payload, "sessionId") {
+        Ok(id) => crate::session_metadata::normalize_session_id(&id).to_owned(),
+        Err(error) => return invalid_bridge_argument(error),
+    };
+    if session_id.is_empty() {
+        return api_error_message("会话 ID 缺失");
     }
     #[cfg(not(test))]
     let home = codex_home().to_path_buf();
@@ -2246,8 +2333,29 @@ async fn delete_selected_messages<F>(
 where
     F: std::future::Future<Output = Result<Value, String>>,
 {
-    let session_id = bridge_string(&payload, "sessionId");
-    let message_ids = bridge_string_array(&payload, "messageIds", usize::MAX);
+    let (session_id, message_ids) = match (
+        bridge_id(&payload, "sessionId"),
+        bridge_string_array(&payload, "messageIds", usize::MAX),
+    ) {
+        (Ok(session_id), Ok(message_ids)) => (session_id, message_ids),
+        (Err(error), _) | (_, Err(error)) => return Ok(invalid_bridge_argument(error)),
+    };
+    if crate::session_metadata::normalize_session_id(&session_id).is_empty()
+        || message_ids.is_empty()
+    {
+        return Ok(invalid_bridge_argument("sessionId 和 messageIds 不能为空"));
+    }
+    // 时间戳查询允许跳过空白项。删除请求必须保留并校验每一项。
+    if payload["messageIds"].as_array().map(Vec::len) != Some(message_ids.len())
+        || message_ids
+            .iter()
+            .any(|id| !crate::message_delete::is_valid_message_delete_id(id))
+    {
+        return Ok(invalid_bridge_argument(
+            "messageIds 包含无效的消息或轮次 ID",
+        ));
+    }
+    let restart_codex = payload.get("restartCodex").and_then(Value::as_bool) == Some(true);
     let requested_count = message_ids.len();
     let result = tokio::task::spawn_blocking(move || {
         delete_messages_persistently(&home, &session_id, &message_ids)
@@ -2255,7 +2363,7 @@ where
     .await
     .map_err(|error| format!("消息删除任务异常退出：{error}"))?
     .map_err(|error| error.to_string())?;
-    if payload.get("restartCodex").and_then(Value::as_bool) == Some(true)
+    if restart_codex
         && requested_count > 0
         && result.deleted == requested_count
         && result.unsupported_databases.is_empty()

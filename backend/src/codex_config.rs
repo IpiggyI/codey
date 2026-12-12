@@ -738,7 +738,16 @@ fn prepare_runtime_agent_files(
     roles: &BTreeMap<String, SubagentRoleConfig>,
     fastctx_instructions: Option<&str>,
 ) -> Result<Vec<RuntimeAgentRegistration>> {
-    for role in roles.keys() {
+    let plans = plan_runtime_agent_files(constraints_dir, roles, fastctx_instructions)?;
+    write_runtime_agent_files(constraints_dir, plans)
+}
+
+fn write_runtime_agent_files(
+    constraints_dir: &Path,
+    plans: Vec<RuntimeAgentPlan>,
+) -> Result<Vec<RuntimeAgentRegistration>> {
+    for plan in &plans {
+        let role = &plan.registration.role;
         let source_path = runtime_agent_source_path(constraints_dir, role);
         let default_source = subagent_source_config(role)
             .with_context(|| format!("缺少 Codey 子代理约束模板：{role}"))?;
@@ -747,7 +756,6 @@ fn prepare_runtime_agent_files(
         }
         rebuild_constraint_file(&source_path, default_source)?;
     }
-    let plans = plan_runtime_agent_files(constraints_dir, roles, fastctx_instructions)?;
     let mut registrations = Vec::with_capacity(plans.len());
     for plan in plans {
         if let Some(parent) = plan.registration.config_file.parent() {
@@ -1132,13 +1140,13 @@ fn reconcile_runtime_subagent_roles_at(
         &config.subagent_reasoning_effort,
     )?;
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
-    let plans = plan_runtime_agent_files(
-        &constraints_dir,
-        &registration_roles,
-        fastctx_instructions.as_deref(),
-    )
-    .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
+    let fastctx_instructions = state
+        .fastctx_command
+        .as_ref()
+        .map(|_| CODEY_FASTCTX_GUIDANCE);
+    let plans =
+        plan_runtime_agent_files(&constraints_dir, &registration_roles, fastctx_instructions)
+            .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
     let expected_hashes = runtime_agent_plan_hashes(&plans);
     let runtime_home = runtime_home_for_lease(&state);
     let lease_matches = state.subagent_model == config.subagent_model
@@ -1147,7 +1155,13 @@ fn reconcile_runtime_subagent_roles_at(
         && !state.runtime_home.as_os_str().is_empty()
         && state.runtime_agent_schema_version == RUNTIME_AGENT_SCHEMA_VERSION
         && state.runtime_agent_hashes == expected_hashes;
-    let generated_files_match = runtime_agent_files_match(&plans)?;
+    let guidance_matches = if let Some(guidance) = fastctx_instructions {
+        read_optional(&constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE))?.as_deref()
+            == Some(guidance.as_bytes())
+    } else {
+        true
+    };
+    let generated_files_match = guidance_matches && runtime_agent_files_match(&plans)?;
     let catalog = crate::subagent_policy::catalog_snapshot_for_config(config);
     let runtime_policy_matches = crate::subagent_gate::runtime_subagent_policy_matches(
         &runtime_home,
@@ -1238,21 +1252,6 @@ fn runtime_agent_plan_hashes(plans: &[RuntimeAgentPlan]) -> BTreeMap<String, Str
             )
         })
         .collect()
-}
-
-fn runtime_fastctx_instructions(
-    constraints_dir: &Path,
-    state: &RuntimeConfigLease,
-) -> Result<Option<String>> {
-    if state.fastctx_command.is_some() {
-        rebuild_constraint_file(
-            &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-            CODEY_FASTCTX_GUIDANCE,
-        )?;
-        Ok(Some(CODEY_FASTCTX_GUIDANCE.to_string()))
-    } else {
-        Ok(None)
-    }
 }
 
 fn runtime_home_for_lease(state: &RuntimeConfigLease) -> PathBuf {

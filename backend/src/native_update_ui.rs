@@ -43,7 +43,10 @@ mod platform {
     use dispatch2::MainThreadBound;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    };
+    use objc2_foundation::NSPoint;
 
     use super::NativeUpdateUi;
 
@@ -67,7 +70,21 @@ mod platform {
 
         pub fn shutdown(&self) {
             self.state.get_on_main(|state| {
-                state.borrow().app.stop(None);
+                let state = state.borrow();
+                state.app.stop(None);
+                if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                    NSEventType::ApplicationDefined,
+                    NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags::empty(),
+                    0.0,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                ) {
+                    state.app.postEvent_atStart(&event, true);
+                }
             });
         }
     }

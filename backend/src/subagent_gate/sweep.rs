@@ -151,9 +151,17 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
         return false;
     }
     for (path, file) in locks {
-        let _ = file.unlock();
+        // On Unix, unlink while the old inode is locked so a waiter must
+        // recheck the path after it acquires that inode's lock.
+        #[cfg(unix)]
+        if fs::remove_file(&path).is_err() {
+            return false;
+        }
         drop(file);
-        let _ = fs::remove_file(path);
+        #[cfg(not(unix))]
+        if fs::remove_file(&path).is_err() {
+            return false;
+        }
     }
     fs::remove_dir(dir).is_ok()
 }

@@ -298,7 +298,7 @@ fn bridge_field_helpers_preserve_existing_payload_semantics() {
         "offset": 42,
         "wrongText": 7,
         "wrongOffset": "42",
-        "items": [" first ", 7, "", "second", "third"],
+        "items": [" first ", "", "second", "third"],
     });
 
     assert_eq!(bridge_string(&payload, "text"), "  value  ");
@@ -308,10 +308,14 @@ fn bridge_field_helpers_preserve_existing_payload_semantics() {
     assert_eq!(bridge_u64(&payload, "missing"), None);
     assert_eq!(bridge_u64(&payload, "wrongOffset"), None);
     assert_eq!(
-        bridge_string_array(&payload, "items", 2),
+        bridge_string_array(&payload, "items", 2).unwrap(),
         vec!["first".to_string(), "second".to_string()]
     );
-    assert!(bridge_string_array(&payload, "missing", 2).is_empty());
+    assert!(
+        bridge_string_array(&payload, "missing", 2)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1351,4 +1355,95 @@ async fn shutdown_signal_wakes_every_waiter_without_losing_the_reason() {
             AppShutdownReason::CodexExited
         );
     }
+}
+
+#[test]
+fn refreshed_store_codex_app_path_only_persists_migrated_store_packages() {
+    let current = Path::new(
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app",
+    );
+    assert_eq!(refreshed_store_codex_app_path_to_persist("", current), None);
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(
+            r"D:\OpenAI Codex",
+            Path::new(r"D:\OpenAI Codex\versions\current"),
+        ),
+        None
+    );
+
+    let old_dir =
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app";
+    let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_dir, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_exe, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let live_dir = temp
+        .path()
+        .join("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0")
+        .join("app");
+    let live_exe = live_dir.join("ChatGPT.exe");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(&live_exe, []).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_dir.to_string_lossy(), &live_dir),
+        None
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir),
+        None
+    );
+
+    // Same version whose saved executable path disappeared still updates to the resolved app dir.
+    std::fs::remove_file(&live_exe).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir)
+            .as_deref(),
+        Some(live_dir.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn session_queries_reject_invalid_bridge_ids_before_lookup() {
+    let state = Arc::new(AppState::default());
+    let too_long = "会".repeat(MAX_BRIDGE_ID_BYTES / 3 + 1);
+    for (route, payload) in [
+        ("/session/stats", json!({"threadId":"wrong-field"})),
+        ("/session/stats", json!({"sessionId":7})),
+        ("/session/stats", json!({"sessionId":too_long})),
+        ("/session/last-model-request", json!({"sessionId":false})),
+        (
+            "/session/completion-state",
+            json!({"sessionId":"valid", "turnId":[]}),
+        ),
+        ("/session/timestamps", json!({"sessionIds":["valid", 7]})),
+        ("/session/timestamps", json!({"sessionIds":[too_long]})),
+    ] {
+        let result = state.bridge_request(route.into(), payload).await;
+        assert_eq!(result["status"], "failed", "{route}: {result}");
+        assert_eq!(result["code"], "invalid_argument", "{route}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn refreshed_windows_store_path_updates_codey_config_without_overwriting_a_new_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = AppState::with_store(ConfigStore::new(directory.path().join("config.json")));
+    let mut config = state.config.read().await.clone();
+    config.codex_app_path = "old".into();
+    config.settings_revision = 7;
+    state.store.save(&config).unwrap();
+    *state.config.write().await = config;
+    persist_refreshed_windows_codex_app_path(&state, "old", "refreshed".into()).await;
+    persist_refreshed_windows_codex_app_path(&state, "old", "stale update".into()).await;
+    let saved = state.store.load().unwrap();
+    assert_eq!(saved.codex_app_path, "refreshed");
+    assert_eq!(saved.settings_revision, 8);
+    assert_eq!(*state.config.read().await, saved);
 }

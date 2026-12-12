@@ -4,7 +4,7 @@ use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -178,13 +178,24 @@ impl LoginSession {
         self.created_at.elapsed() > LOGIN_TIMEOUT
     }
 
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         if let Some(task) = &self.task {
             task.abort();
         }
     }
 
-    pub async fn submit_callback(&self, input: &str) -> Result<Account> {
+    async fn cancel_and_wait(&mut self) {
+        self.cancel();
+        if let Some(task) = self.task.as_mut() {
+            let _ = task.await;
+        }
+        self.task = None;
+    }
+
+    pub async fn claim_manual_callback(
+        &mut self,
+        input: &str,
+    ) -> Result<impl Future<Output = Result<Account>> + use<>> {
         ensure!(!self.expired(), "登录已过期或已取消，请重新添加账号");
         let input = input.trim();
         let params = if input.starts_with("http://") || input.starts_with("https://") {
@@ -194,8 +205,10 @@ impl LoginSession {
             query_params(input.trim_start_matches('?'))
         };
         let code = self.callback.claim(&params)?;
-        self.cancel();
-        self.callback.exchange(&code).await
+        self.cancel_and_wait().await;
+        let callback = Arc::clone(&self.callback);
+        // The manual command owns the result. Polling must wait until it commits.
+        Ok(async move { callback.exchange(&code, false).await })
     }
 }
 
@@ -232,15 +245,17 @@ impl LoginCallback {
         Ok(code)
     }
 
-    async fn exchange(&self, code: &str) -> Result<Account> {
+    async fn exchange(&self, code: &str, complete_for_poll: bool) -> Result<Account> {
         let result = exchange_code(self.client.as_ref(), code, &self.verifier).await;
+        let next = match &result {
+            Ok(account) if complete_for_poll => LoginPhase::Completed(Box::new(account.clone())),
+            Ok(_) => return result,
+            Err(error) => LoginPhase::Failed(error.to_string()),
+        };
         *self
             .phase
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = match &result {
-            Ok(account) => LoginPhase::Completed(Box::new(account.clone())),
-            Err(error) => LoginPhase::Failed(error.to_string()),
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
         result
     }
 }
@@ -248,6 +263,7 @@ impl LoginCallback {
 #[derive(Default)]
 pub struct LoginSessions {
     sessions: HashMap<String, LoginSession>,
+    committed_ids: HashSet<String>,
 }
 
 impl LoginSessions {
@@ -256,23 +272,41 @@ impl LoginSessions {
     }
 
     pub fn get(&self, id: &str) -> Option<&LoginSession> {
-        self.sessions.get(id)
+        self.sessions.get(id).filter(|_| !self.was_committed(id))
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<LoginSession> {
-        self.sessions.remove(id)
+    pub async fn mark_committed(&mut self, id: &str) {
+        // Retain the outcome without retaining any tokens.
+        self.committed_ids.insert(id.to_owned());
+        self.cancel(id).await;
     }
 
-    pub async fn cancel_all(&mut self) {
-        for (_, mut session) in self.sessions.drain() {
-            session.cancel();
-            if let Some(task) = session.task.take() {
-                let _ = task.await;
-            }
+    pub fn was_committed(&self, id: &str) -> bool {
+        self.committed_ids.contains(id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut LoginSession> {
+        if self.was_committed(id) {
+            return None;
+        }
+        self.sessions.get_mut(id)
+    }
+
+    pub async fn cancel(&mut self, id: &str) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.cancel_and_wait().await;
+            self.sessions.remove(id);
         }
     }
 
-    pub fn remove_expired(&mut self) {
+    pub async fn cancel_all(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.cancel_and_wait().await;
+        }
+        self.sessions.clear();
+    }
+
+    pub async fn remove_expired(&mut self) {
         let expired = self
             .sessions
             .iter()
@@ -280,9 +314,7 @@ impl LoginSessions {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
-            if let Some(session) = self.sessions.remove(&id) {
-                session.cancel();
-            }
+            self.cancel(&id).await;
         }
     }
 }
@@ -420,7 +452,7 @@ async fn run_callback_server(listener: TcpListener, callback: Arc<LoginCallback>
                 continue;
             }
         };
-        let exchanged = callback.exchange(&code).await;
+        let exchanged = callback.exchange(&code, true).await;
         match exchanged {
             Ok(_) => {
                 let _ = write_response(
@@ -734,7 +766,7 @@ mod tests {
         session.created_at = Instant::now() - LOGIN_TIMEOUT - Duration::from_secs(1);
         assert!(
             session
-                .submit_callback("code=fake&state=wrong")
+                .claim_manual_callback("code=fake&state=wrong")
                 .await
                 .err()
                 .unwrap()
@@ -747,21 +779,19 @@ mod tests {
     async fn official_account_oauth_paste_stops_listener_and_rejects_second_claim() {
         let listener = bind_callback_listener(0).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let session = start_login_with_listener(Arc::new(FakeExchange), Ok(listener));
+        let mut session = start_login_with_listener(Arc::new(FakeExchange), Ok(listener));
         assert!(session.callback_listening);
         assert!(session.callback_error.is_none());
         let query = format!("code=fake&state={}", session.callback.state);
-        session.submit_callback(&query).await.unwrap();
-        assert!(session.submit_callback(&query).await.is_err());
+        session
+            .claim_manual_callback(&query)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(session.claim_manual_callback(&query).await.is_err());
         assert!(session.callback.claim(&query_params(&query)).is_err());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !session.task.as_ref().unwrap().is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
-        assert!(matches!(session.phase(), LoginPhase::Completed(_)));
+        assert!(matches!(session.phase(), LoginPhase::Exchanging));
     }
 }

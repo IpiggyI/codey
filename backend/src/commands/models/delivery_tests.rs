@@ -500,3 +500,184 @@ async fn rollback_follows_renderer_replacement() {
         crate::launcher::RuntimeModelConfig::from_config(&initial)
     );
 }
+
+#[tokio::test]
+async fn apply_model_delivery_uses_its_captured_config() {
+    let mut renderer = Renderer::start().await;
+    let initial = config_with_models(&["old"]);
+    let snapshot = config_with_models(&["captured"]);
+    let state = state_with_runtime(&initial, &renderer).await;
+    *state.config.write().await = config_with_models(&["saved-later"]);
+    let delivery = hot_reload_runtime_models_locked(&state, Some(&snapshot));
+    tokio::pin!(delivery);
+    let attempt = tokio::select! {
+        _ = &mut delivery => panic!("未投递已取出的配置快照"),
+        attempt = renderer.next() => attempt,
+    };
+    assert_models(&attempt.catalog, &["captured"]);
+    attempt.reply.send(json!({"ok":true})).unwrap();
+    assert!(delivery.await.reloaded);
+}
+
+#[tokio::test]
+async fn reverting_an_in_flight_apply_reconciles_roles_and_publishes_the_latest_revision() {
+    use crate::commands::{config_apply, slow_apply_tests::TestHooks};
+    let mut renderer = Renderer::start().await;
+    let mut initial = config_with_models(&["old"]);
+    initial.subagent_optimization = true;
+    let mut changed = initial.clone();
+    changed
+        .subagent_roles
+        .get_mut("codey_explorer")
+        .unwrap()
+        .reasoning_effort = "high".into();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let role_on_disk = Arc::new(std::sync::Mutex::new(String::new()));
+    let written_role = role_on_disk.clone();
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(changed),
+        runtime: tokio::sync::Mutex::new(Some(Arc::new(CodeyRuntime::for_model_delivery_test(
+            initial.clone(),
+            &renderer.url,
+        )))),
+        slow_apply_test: TestHooks {
+            subagents: Some(Arc::new(move |config| {
+                *written_role.lock().unwrap() = config.subagent_roles["codey_explorer"]
+                    .reasoning_effort
+                    .clone();
+                if let Some(entered) = entered_tx.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                }
+                Ok(Default::default())
+            })),
+        },
+        ..AppState::default()
+    });
+    let older = config_apply::enqueue(&state, false);
+    renderer
+        .next()
+        .await
+        .reply
+        .send(json!({"ok":true}))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let latest = {
+        let _commit = state.config_write_lock.lock().await;
+        *state.config.write().await = initial.clone();
+        config_apply::enqueue(&state, false)
+    };
+    assert_ne!(older["revision"], latest["revision"]);
+    release_tx.send(()).unwrap();
+    let final_delivery = renderer.next().await;
+    assert_eq!(config_apply::status(&state), latest);
+    final_delivery.reply.send(json!({"ok":true})).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while config_apply::status(&state)["state"] == "pending" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        config_apply::status(&state),
+        json!({"state":"applied","revision":latest["revision"]})
+    );
+    assert_eq!(
+        *role_on_disk.lock().unwrap(),
+        initial.subagent_roles["codey_explorer"].reasoning_effort
+    );
+}
+
+#[tokio::test]
+async fn config_apply_confirmation_cannot_overtake_a_channel_switch() {
+    use crate::commands::{channels::change_channel_at, config_apply};
+    let (home, _) = crate::channels::tests::fixture();
+    let mut renderer = Renderer::start().await;
+    let mut initial = config_with_models(&["old"]);
+    initial.attach_current_provider_snapshot(
+        crate::codex_provider::current_provider_snapshot_for_config(home.path(), &initial).unwrap(),
+    );
+    let mut pending = config_with_models(&["new"]);
+    pending
+        .current_provider_snapshot
+        .clone_from(&initial.current_provider_snapshot);
+    let state = Arc::new(AppState {
+        store: crate::config::ConfigStore::new(home.path().join("codey/config.json")),
+        config: tokio::sync::RwLock::new(pending),
+        runtime: tokio::sync::Mutex::new(Some(Arc::new(CodeyRuntime::for_model_delivery_test(
+            initial,
+            &renderer.url,
+        )))),
+        ..AppState::default()
+    });
+    let previous = config_apply::enqueue(&state, false);
+    let confirmation = renderer.next().await;
+    let switched = change_channel_at(
+        &state,
+        &json!({"channelId":"provider:b.dot","expectedRevision":0}),
+        false,
+        home.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched["restartRequired"], true);
+    confirmation.reply.send(json!({"ok":true})).unwrap();
+    let status = settle_config_apply_with_renderer(&state, &mut renderer).await;
+    assert_eq!(status["state"], "restart_required", "{status}");
+    assert!(status["revision"].as_u64().unwrap() > previous["revision"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn config_apply_rechecks_configuration_saved_outside_its_queue() {
+    use crate::commands::config_apply;
+    let directory = tempfile::tempdir().unwrap();
+    let mut renderer = Renderer::start().await;
+    let initial = config_with_models(&["old"]);
+    let state = Arc::new(AppState {
+        store: crate::config::ConfigStore::new(directory.path().join("config.json")),
+        config: tokio::sync::RwLock::new(config_with_models(&["new"])),
+        runtime: tokio::sync::Mutex::new(Some(Arc::new(CodeyRuntime::for_model_delivery_test(
+            initial,
+            &renderer.url,
+        )))),
+        ..AppState::default()
+    });
+    let previous = config_apply::enqueue(&state, false);
+    let confirmation = renderer.next().await;
+    {
+        let _commit = state.config_write_lock.lock().await;
+        let mut config = state.config.write().await;
+        config.user_scripts.push("// requires restart".into());
+        config.settings_revision += 1;
+        state.store.save(&config).unwrap();
+    }
+    confirmation.reply.send(json!({"ok":true})).unwrap();
+    let status = settle_config_apply_with_renderer(&state, &mut renderer).await;
+    assert_eq!(status["state"], "restart_required", "{status}");
+    assert!(status["revision"].as_u64().unwrap() > previous["revision"].as_u64().unwrap());
+}
+
+async fn settle_config_apply_with_renderer(state: &AppState, renderer: &mut Renderer) -> Value {
+    use crate::commands::config_apply;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = config_apply::status(state);
+            if status["state"] != "pending" {
+                break status;
+            }
+            tokio::select! {
+                attempt = renderer.next() => attempt.reply.send(json!({"ok":true})).unwrap(),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+}

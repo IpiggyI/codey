@@ -21,7 +21,7 @@ pub(super) async fn change_channel(
     change_channel_at(state, args, set_default, codex_home()).await
 }
 
-async fn change_channel_at(
+pub(super) async fn change_channel_at(
     state: &Arc<AppState>,
     args: &Value,
     set_default: bool,
@@ -88,7 +88,11 @@ async fn change_channel_at(
         finish()
     }
     .map_err(|e| format!("{e:#}"))?;
-    *state.config.write().await = config.clone();
+    {
+        let mut current = state.config.write().await;
+        *current = config.clone();
+        super::config_apply::supersede_running(state);
+    }
     drop(_guard);
     let restart_required = switched || runtime_config_requires_restart(state, &config).await;
     Ok(json!({
