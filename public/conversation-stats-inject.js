@@ -231,7 +231,7 @@
     const activeThread = visibleSessionElement(activeThreadSelector)
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return normalizeSessionId(activeThread);
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     const params = new URLSearchParams(location.search);
     return normalizeSessionId(params.get("conversation_id") || params.get("session_id"));
@@ -274,7 +274,7 @@
     style.id = styleId;
     const reducedMotion = `${styleScope} .codey-cs-details { animation: none; }`;
     style.textContent = `
-      [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
+      [data-codex-composer-root] > [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
       ${styleScope} { --cs-text: var(--text-primary, CanvasText); --cs-muted: color-mix(in srgb, var(--cs-text) 60%, transparent); --cs-line: color-mix(in srgb, var(--cs-text) 11%, transparent); --cs-surface: color-mix(in srgb, var(--bg-primary, Canvas) 97%, var(--cs-text)); -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; box-sizing: border-box; width: 100%; min-width: 0; padding: 5px 4px 0; color: var(--cs-text); font: 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; font-variant-numeric: tabular-nums; }
       #${barId} { position: fixed; left: 0; bottom: 10px; z-index: 20; pointer-events: none !important; }
       ${styleScope} *, ${styleScope} *::before { box-sizing: border-box; }

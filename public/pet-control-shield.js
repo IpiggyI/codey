@@ -26,6 +26,8 @@
     "codex.commandDescription.notchVoice",
     "codex.commandMenu.miniPetSearchAlias",
     "codex.localConversation.remoteHostedPip.sendToPet",
+    "notchVoice",
+    "openAvatarOverlay",
     "settings.appearance.pets",
     "settings.personalization.pets",
     "settings.pets",
@@ -99,6 +101,9 @@
     "重新整理自訂 Mini", "建立自己的 Mini", "開啟自訂 Mini 資料夾",
     "迷你介面", "喚醒迷你介面", "顯示迷你介面", "收起迷你介面", "隱藏迷你介面", "關閉迷你介面",
     "迷你介面與寵物", "迷你介面與智能拍檔",
+    "智慧精靈", "建立智慧精靈", "建立你的專屬智慧精靈", "自訂智慧精靈",
+    "選擇工作模式的智慧精靈", "領養這隻智慧精靈",
+    "voice in mini", "在 mini 中使用语音", "mini 中的聲音", "迷你介面中的語音",
   ];
   const fallbackLabelPattern = new RegExp(
     `^(?:${petControlLabels.join("|")})$`,
@@ -124,10 +129,33 @@
     return internals.map((internal) => internal?.memoizedProps ?? internal);
   };
 
+  // 命令面板的 role=option 行会在标题后附带快捷键或副标题，取第一段文字当标题。
+  const optionPrimaryLabel = (control) => {
+    if (control.getAttribute?.("role") !== "option") return "";
+    const stack = [...(control.children || [])].reverse();
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node) continue;
+      const children = node.children;
+      if (children && children.length > 0) {
+        for (let index = children.length - 1; index >= 0; index -= 1) {
+          stack.push(children[index]);
+        }
+        continue;
+      }
+      const text = String(node.textContent || "").replace(/\s+/g, " ").trim();
+      if (text) return text;
+    }
+    return "";
+  };
+
   const isPetControl = (control) => {
     if (!(control instanceof HTMLElement)) return false;
     const descriptor = window.__codeyMutationDispatcher.controlDescriptor(control);
-    if (fallbackLabelPattern.test(descriptor)) return true;
+    if (
+      fallbackLabelPattern.test(descriptor)
+      || fallbackLabelPattern.test(optionPrimaryLabel(control))
+    ) return true;
 
     const payloads = reactPayloadSnapshot(control);
     if (payloads.length === 0) return false;

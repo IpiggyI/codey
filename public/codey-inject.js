@@ -125,7 +125,6 @@
   let conversationRichTooltipHandoffTrigger = null;
   const sessionIdentityAttributes = [
     "data-above-composer-conversation-id",
-    "data-conversation-id",
     "data-response-annotation-conversation",
   ];
   const sessionIdentitySelector = sessionIdentityAttributes
@@ -140,9 +139,9 @@
     "[data-app-action-sidebar-project-list-id]",
   ].join(", ");
   const sidebarThreadRowSelector = "[data-app-action-sidebar-thread-row]";
+  const sidebarArchiveThreadIdAttribute = "data-sidebar-archive-thread-id";
   const sidebarProjectListSelector = "[data-app-action-sidebar-project-list-id]";
   const sidebarProjectShowAllAttribute = "data-app-action-sidebar-project-show-all";
-  const sidebarProjectShowAllToggleSelector = "[data-app-action-sidebar-project-show-all-toggle]";
   const taskListSectionHeadings = new Set([
     "task",
     "tasks",
@@ -259,7 +258,7 @@
     const activeThread = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]')
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return activeThread.replace(/^local:/, "");
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     return new URLSearchParams(location.search).get("conversation_id") || new URLSearchParams(location.search).get("session_id") || "";
   };
@@ -605,10 +604,6 @@
     return normalized;
   };
 
-  const isHistoryTailMessageId = (value) => (
-    /(?:^|:)tail(?::|$)/i.test(String(value || ""))
-  );
-
   const reactStateKeys = (element) => Object.keys(element).filter((key) => (
     key.startsWith("__reactFiber")
     || key.startsWith("__reactProps")
@@ -705,7 +700,7 @@
     "ref",
   ]);
 
-  const messageIdFromReactState = (element, stableTurnOnly = false) => {
+  const messageIdFromReactState = (element) => {
     const visited = new WeakSet();
     const stack = reactStateKeys(element).map((key) => ({
       value: element[key],
@@ -713,12 +708,8 @@
       path: key.toLowerCase(),
     }));
     const candidates = [];
-    const addCandidate = (value, score, turnCandidate = false) => {
+    const addCandidate = (value, score) => {
       const messageId = usableMessageId(value);
-      if (
-        stableTurnOnly
-        && (!turnCandidate || isHistoryTailMessageId(messageId))
-      ) return;
       if (messageId) candidates.push({ messageId, score });
     };
     let scanned = 0;
@@ -771,31 +762,6 @@
     .replace(/[_\s-]+/g, "")
     .toLowerCase();
 
-  const continuationReferenceFromReactTurn = (entry, turn) => {
-    const fields = [
-      "resumedFromTurnId",
-      "resumed_from_turn_id",
-      "continuedFromTurnId",
-      "continued_from_turn_id",
-      "continuationOfTurnId",
-      "continuation_of_turn_id",
-    ];
-    for (const source of [turn, entry]) {
-      if (!source || typeof source !== "object") continue;
-      for (const field of fields) {
-        if (!Object.prototype.hasOwnProperty.call(source, field)) continue;
-        return {
-          continuationFromMessageId: usableMessageId(source[field]),
-          hasContinuationReference: true,
-        };
-      }
-    }
-    return {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
-    };
-  };
-
   const metadataFromReactTurnEntry = (entry, expectedMessageId) => {
     if (!entry || typeof entry !== "object") return null;
     const turn = entry.turn;
@@ -812,9 +778,7 @@
     const items = Array.isArray(turn.items) ? turn.items : null;
     const status = normalizedTurnStatus(turn.status || entry.status);
     if (!items && !status) return null;
-    const continuation = continuationReferenceFromReactTurn(entry, turn);
     return {
-      ...continuation,
       hasUserMessage: items?.length
         ? items.some((item) => item?.type === "userMessage")
         : null,
@@ -826,8 +790,6 @@
     const expectedMessageId = usableMessageId(messageId);
     if (!expectedMessageId) {
       return {
-        continuationFromMessageId: "",
-        hasContinuationReference: false,
         hasUserMessage: null,
         status: "",
       };
@@ -896,8 +858,6 @@
     }
     candidates.sort((left, right) => right.score - left.score);
     return candidates[0] || {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
       hasUserMessage: null,
       status: "",
     };
@@ -911,27 +871,18 @@
     return hasUserMessage ? { ...metadata, hasUserMessage: true } : metadata;
   };
 
-  const preferStableReactTurnId = (row, messageId) => (
-    isHistoryTailMessageId(messageId)
-      ? messageIdFromReactState(row, true) || messageId
-      : messageId
-  );
-
   const getMessageId = (row) => {
-    const direct = ["data-turn-key", "data-message-id", "data-messageid", "data-item-id", "data-id"]
+    const direct = ["data-turn-key", "data-message-id", "data-id"]
       .map((key) => row.getAttribute(key)).find(Boolean);
-    if (direct) return preferStableReactTurnId(row, usableMessageId(direct));
-    const child = row.querySelector("[data-turn-key], [data-message-id], [data-item-id], [data-id]");
+    if (direct) return usableMessageId(direct);
+    const child = row.querySelector("[data-turn-key], [data-message-id], [data-id]");
     const childMessageId = usableMessageId(
       child?.getAttribute("data-turn-key")
       || child?.getAttribute("data-message-id")
-      || child?.getAttribute("data-item-id")
       || child?.getAttribute("data-id")
       || "",
     );
-    return childMessageId
-      ? preferStableReactTurnId(row, childMessageId)
-      : messageIdFromReactState(row);
+    return childMessageId || messageIdFromReactState(row);
   };
 
   const hardDeletedMessageKey = (sessionId, messageId) => {
@@ -1064,31 +1015,6 @@
     const prefix = `${normalizedSessionId}\u0000`;
     for (const key of selectedLogicalMessageIdsByKey.keys()) {
       if (key.startsWith(prefix)) selectedLogicalMessageIdsByKey.delete(key);
-    }
-  };
-
-  const replaceLogicalMessageId = (sessionId, previousMessageId, messageId) => {
-    const previousId = normalizeMessageId(previousMessageId);
-    const nextId = normalizeMessageId(messageId);
-    if (!previousId || !nextId || previousId === nextId) return;
-    const cachedIds = cachedLogicalMessageIds(sessionId, previousId);
-    if (cachedIds.length > 1) {
-      const replacedIds = [...new Set(cachedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      forgetLogicalMessageIds(sessionId, cachedIds);
-      rememberLogicalMessageIds(sessionId, replacedIds);
-    }
-    const normalizedSessionId = String(sessionId || "").replace(/^local:/, "").trim();
-    const prefix = normalizedSessionId ? `${normalizedSessionId}\u0000` : "";
-    if (!prefix) return;
-    for (const [key, selectedIds] of [...selectedLogicalMessageIdsByKey.entries()]) {
-      if (!key.startsWith(prefix) || !selectedIds.includes(previousId)) continue;
-      selectedLogicalMessageIdsByKey.delete(key);
-      const replacedIds = [...new Set(selectedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      rememberLogicalMessageSelection(sessionId, replacedIds, true);
     }
   };
 
@@ -1515,7 +1441,6 @@
 
   const tasksOptionsControlReactIds = new Set([
     "sidebarElectron.flatProjectSidebar.chatOptionsLabel",
-    "sidebarElectron.tasksSection.options",
     "organize-sidebar",
     "sort-sidebar",
   ]);
@@ -1684,6 +1609,9 @@
       row.getAttribute("data-app-action-sidebar-thread-id"),
     );
     if (!rowSessionId.startsWith("client-new-thread:")) return rowSessionId;
+    // 新对话的侧栏行可能一直沿用临时 ID，归档操作已使用正式会话 ID。
+    const archiveId = normalizeThreadSessionId(row.getAttribute(sidebarArchiveThreadIdAttribute));
+    if (isCanonicalThreadSessionId(archiveId)) return archiveId;
     let fiber = reactFiberFromElement(row);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       const sessionId = canonicalThreadSessionIdFromReactValue(fiber.memoizedProps)
@@ -1838,15 +1766,31 @@
       String(child.className || "").includes("h-full w-full items-center")
     ));
     if (contentRoot) {
-      const children = [...(contentRoot.children || [])].filter((child) => child !== label);
-      const mainContentIndex = children.findIndex((child) => {
+      let mount = contentRoot;
+      let children = [...(mount.children || [])].filter((child) => child !== label);
+      let mainContentIndex = children.findIndex((child) => {
         const className = String(child.className || "");
         return className.includes("min-w-0") && className.includes("flex-1");
       });
-      const trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      let trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      // 项目子行把标题和状态栏包进缩进容器，时间标签要挂在容器内、状态栏之前。
+      if (mainContentIndex >= 0 && trailing.length === 0) {
+        const indentWrapper = children[mainContentIndex];
+        const innerChildren = [...(indentWrapper?.children || [])].filter((child) => child !== label);
+        const innerMainIndex = innerChildren.findIndex((child) => {
+          const className = String(child.className || "");
+          return className.includes("min-w-0") && className.includes("flex-1");
+        });
+        if (innerMainIndex >= 0) {
+          mount = indentWrapper;
+          children = innerChildren;
+          mainContentIndex = innerMainIndex;
+          trailing = innerChildren.slice(innerMainIndex + 1);
+        }
+      }
       return {
         before: mainContentIndex >= 0 ? children[mainContentIndex + 1] || null : null,
-        mount: contentRoot,
+        mount,
         statusRail: trailing[0] || null,
         trailing,
       };
@@ -2278,12 +2222,6 @@
   );
 
   const projectShowAllButton = (projectList) => {
-    const toggleMatch = queryWithin(
-      projectList,
-      sidebarProjectShowAllToggleSelector,
-    ).find(isUsableProjectShowAllCandidate);
-    if (toggleMatch) return toggleMatch;
-
     const candidates = queryWithin(
       projectList,
       "button, [role=button]",
@@ -3466,9 +3404,7 @@
     // Managed ChatGPT authentication, token refresh, credential-store access,
     // and request serialization stay inside Codex's own AppServerManager.
     const manager = controller.manager;
-    return isAppServerRpcStub(manager)
-      ? callHostedAppServer(() => manager.sendRequest("account/rateLimits/read"))
-      : manager.sendRequest("account/rateLimits/read");
+    return callHostedAppServer(() => manager.sendRequest("account/rateLimits/read"));
   };
   window.__codeyReadAccountRateLimits = readAccountRateLimits;
 
@@ -3476,13 +3412,9 @@
     if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
       return window.__codeySharedRuntime.appServerRequestClient();
     }
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
+    // 额度和 MCP 配置属于本机。重连期间即使只剩一个远程宿主也不能借用。
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
   };
 
   const reloadMcpServers = async () => {
@@ -3490,11 +3422,7 @@
     capabilityProbes.delete("mcpReload");
     const sendReload = async (target) => {
       // The protocol requires object params; Codex applies the config on the next turn.
-      if (isAppServerRpcStub(target)) {
-        await callHostedAppServer(() => target.sendRequest("config/mcpServer/reload", {}));
-      } else {
-        await target.sendRequest("config/mcpServer/reload", {});
-      }
+      await callHostedAppServer(() => target.sendRequest("config/mcpServer/reload", {}));
       publishCapability("mcpReload", true);
       return { ok: true };
     };
@@ -4027,13 +3955,12 @@
     let slot = control.parentElement;
     for (let depth = 0; slot && slot !== thread && depth < 3; depth += 1, slot = slot.parentElement) {
       const className = String(slot.getAttribute?.("class") || slot.className || "");
-      const hasActionSlotMarker = /(?:^|[\s_-])actionSlot(?:$|[\s_-])/.test(className);
       const hasTrailingHoverClasses = (
         /\bend-0\b/.test(className)
         && /\bjustify-end\b/.test(className)
         && /group-hover:opacity-100/.test(className)
       );
-      if (!hasActionSlotMarker && !hasTrailingHoverClasses) continue;
+      if (!hasTrailingHoverClasses) continue;
       const slotButtons = [...slot.querySelectorAll("button, [role=button]")]
         .filter((candidate) => (
           candidate instanceof HTMLElement
@@ -4196,7 +4123,6 @@
   const projectActionControls = (project) => [...project.querySelectorAll("button, [role=button]")]
     .filter((control) => {
       if (!(control instanceof HTMLElement) || control.hasAttribute(projectImportAttribute)) return false;
-      if (control.hasAttribute("data-app-action-sidebar-select-project")) return false;
       const className = String(control.getAttribute("class") || "").trim();
       const classes = className.split(/\s+/);
       return Boolean(className) && !classes.includes("sr-only") && control.getClientRects().length > 0;
@@ -4252,7 +4178,7 @@
     // Sidebar selection can update before the routed conversation unmounts.
     // Check the URL independently instead of letting getSessionId's DOM
     // fallback hide a route that still points at the deletion target.
-    const routeSessionId = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/)?.[1]
+    const routeSessionId = location.pathname.match(/(?:\/local\/|\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/)?.[1]
       || new URLSearchParams(location.search).get("conversation_id")
       || new URLSearchParams(location.search).get("session_id");
     return normalizeThreadSessionId(getSessionId()) === sessionId
@@ -4309,7 +4235,6 @@
 
   // 硬删除会话后同步移除关联的内置浏览器侧栏容器与内嵌 <webview>，
   // 并调用渲染层浏览器侧栏会话清理钩子，释放后台进程内存、标签页状态与播放中的音频。
-  const browserSidebarWebviewContainerSelector = "[data-browser-sidebar-webview]";
   const browserSidebarConversationAttribute = "data-browser-sidebar-conversation-id";
 
   const destroyBrowserWebviewElement = (webview) => {
@@ -4334,39 +4259,29 @@
     if (!targetIds.size) return 0;
     const matchesTargetConversation = (element) => {
       if (!element || typeof element.getAttribute !== "function") return false;
-      for (const attr of [browserSidebarConversationAttribute, "data-conversation-id"]) {
-        const candidateId = normalizeThreadSessionId(element.getAttribute(attr)).trim();
-        if (candidateId && targetIds.has(candidateId)) return true;
-      }
-      return false;
+      const candidateId = normalizeThreadSessionId(element.getAttribute(browserSidebarConversationAttribute)).trim();
+      return Boolean(candidateId && targetIds.has(candidateId));
     };
+    const isWebviewElement = (element) => String(element?.tagName || "").toUpperCase() === "WEBVIEW";
     const matchedContainers = new Set();
     const matchedWebviews = new Set();
-    for (const container of collectMatchingElements(browserSidebarWebviewContainerSelector)) {
-      const innerWebviews = queryWithin(container, "webview");
-      if (matchesTargetConversation(container)) {
-        matchedContainers.add(container);
-        innerWebviews.forEach((webview) => matchedWebviews.add(webview));
+    // 会话标记可能在 webview 上，也可能在其容器上；容器内仍有其他会话的 webview 时，
+    // 只销毁属于目标会话的部分，容器保留。
+    for (const element of collectMatchingElements(`[${browserSidebarConversationAttribute}]`)) {
+      if (!matchesTargetConversation(element)) continue;
+      if (isWebviewElement(element)) {
+        matchedWebviews.add(element);
         continue;
       }
-      const matchingInner = innerWebviews.filter(matchesTargetConversation);
-      if (matchingInner.length) {
-        matchingInner.forEach((webview) => matchedWebviews.add(webview));
-        if (matchingInner.length === innerWebviews.length) {
-          matchedContainers.add(container);
-        }
+      const innerWebviews = queryWithin(element, "webview");
+      const remaining = innerWebviews.filter((webview) => {
+        const id = normalizeThreadSessionId(webview.getAttribute?.(browserSidebarConversationAttribute)).trim();
+        return Boolean(id && !targetIds.has(id));
+      });
+      for (const webview of innerWebviews) {
+        if (!remaining.includes(webview)) matchedWebviews.add(webview);
       }
-    }
-    for (const webview of collectMatchingElements("webview")) {
-      if (!matchesTargetConversation(webview)) continue;
-      matchedWebviews.add(webview);
-      const container = webview.closest?.(browserSidebarWebviewContainerSelector);
-      if (container) {
-        const remaining = queryWithin(container, "webview").filter(
-          (item) => !matchedWebviews.has(item) && !matchesTargetConversation(item),
-        );
-        if (!remaining.length) matchedContainers.add(container);
-      }
+      if (!remaining.length) matchedContainers.add(element);
     }
     for (const webview of matchedWebviews) {
       destroyBrowserWebviewElement(webview);
@@ -4971,8 +4886,6 @@
         messageId,
         metadata.status,
         metadata.hasUserMessage,
-        metadata.hasContinuationReference,
-        metadata.continuationFromMessageId,
       ]),
     };
   };
@@ -5012,17 +4925,7 @@
       const cachedIds = knownLogicalMessageIds(sessionId, record.messageId);
       const cachedIndex = cachedIds.indexOf(record.messageId);
       if (cachedIndex < 0) return;
-      const expectedPredecessorId = cachedIndex > 0 ? cachedIds[cachedIndex - 1] : "";
-      const continuationReferenceContradictsCache = (
-        record.metadata.hasContinuationReference
-        && record.metadata.continuationFromMessageId !== expectedPredecessorId
-      );
-      const newlyConfirmedUserTurn = (
-        !record.metadata.hasContinuationReference
-        && record.metadata.hasUserMessage === true
-        && cachedIndex > 0
-      );
-      if (continuationReferenceContradictsCache || newlyConfirmedUserTurn) {
+      if (record.metadata.hasUserMessage === true && cachedIndex > 0) {
         invalidateLogicalMessageGroup(sessionId, cachedIds);
       }
     });
@@ -5041,12 +4944,6 @@
         previousGroup?.messageIds[previousGroup.messageIds.length - 1]
         === previousRecord?.messageId
       );
-      const explicitlyContinuesPrevious = (
-        previousRecordClosesGroup
-        && record.metadata.hasContinuationReference
-        && Boolean(record.metadata.continuationFromMessageId)
-        && record.metadata.continuationFromMessageId === previousRecord?.messageId
-      );
       const cachedWithPrevious = (
         cachedIds.length > 1
         && Boolean(previousRecord)
@@ -5054,22 +4951,18 @@
       );
       const heuristicallyContinuesInterruptedRequest = (
         previousRecordClosesGroup
-        && !record.metadata.hasContinuationReference
         && record.metadata.hasUserMessage === false
         && previousRecord?.metadata.status === "interrupted"
         && previousGroup?.originHasUserMessage === true
       );
       if (
         previousGroup
-        && (explicitlyContinuesPrevious
-          || cachedWithPrevious
-          || heuristicallyContinuesInterruptedRequest)
+        && (cachedWithPrevious || heuristicallyContinuesInterruptedRequest)
       ) {
         previousGroup.records.push(record);
         previousGroup.messageIds = mergeMessageIds(
           previousGroup.messageIds,
           cachedIds,
-          explicitlyContinuesPrevious ? record.metadata.continuationFromMessageId : [],
           record.messageId,
         );
       } else {
@@ -5244,14 +5137,8 @@
       const previousMessageId = row.dataset.codeyMessageId || "";
       if (previousMessageId !== record.messageId) {
         const previousNormalizedMessageId = normalizeMessageId(previousMessageId);
-        const tailHydrated = isHistoryTailMessageId(previousMessageId)
-          && !isHistoryTailMessageId(record.messageId);
-        if (tailHydrated) {
-          replaceLogicalMessageId(sessionId, previousMessageId, record.messageId);
-        }
         if (
-          !tailHydrated
-          && previousNormalizedMessageId
+          previousNormalizedMessageId
           && previousNormalizedMessageId !== record.messageId
         ) {
           const previousAnchor = logicalAnchorForMessageRow(row);
@@ -6563,17 +6450,15 @@
       "class",
       "data-turn-key",
       "data-message-id",
-      "data-messageid",
-      "data-item-id",
       "data-id",
       "data-message-author-role",
       "data-testid",
       "data-above-composer-conversation-id",
-      "data-conversation-id",
       "data-response-annotation-conversation",
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
       "data-app-action-sidebar-thread-id",
+      sidebarArchiveThreadIdAttribute,
       "data-app-action-sidebar-thread-kind",
       "data-app-action-sidebar-thread-title",
       "data-app-action-sidebar-project-id",

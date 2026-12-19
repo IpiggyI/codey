@@ -15,6 +15,12 @@
   ];
   const warningTitleMessageId = "composer.fullAccessWarning.title";
   const warningPersistentActionMessageId = "composer.fullAccessWarning.dismissForThirtyDays";
+  const confirmFullAccessTitleMessageIds = [
+    "composer.mode.agentMode.ultraFullAccessConfirm.title",
+    "composer.mode.agentMode.ultraFullAccessConfirm.title.pro",
+  ];
+  const confirmFullAccessActionMessageId =
+    "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess";
   const persistentActionPatterns = [
     /^don['’]t show again$/i,
     /^(?:隐藏|不再显示)(?:本次会话)?$/,
@@ -71,7 +77,11 @@
     "[data-app-action-sidebar-project-row]",
     "[data-radix-portal]",
     "[data-portal]",
+    "[data-above-composer-portal]",
+    "[data-radix-popper-content-wrapper]",
   ].join(", ");
+  const warningPortalSelector =
+    "[data-radix-portal], [data-portal], [data-above-composer-portal], [data-radix-popper-content-wrapper]";
   let enabled = false;
   let scanTimer = 0;
   let unsubscribeMutations = null;
@@ -108,6 +118,11 @@
     return null;
   };
 
+  const matchesIntlMessageId = (id, expectedId) => (
+    typeof id === "string"
+    && (Array.isArray(expectedId) ? expectedId.includes(id) : id === expectedId)
+  );
+
   const hasIntlMessageId = (node, expectedId, depth = 0) => {
     if (!node || depth > 4 || typeof node !== "object") return false;
     try {
@@ -119,32 +134,32 @@
       }
       const props = node.props;
       if (!props || typeof props !== "object") return false;
-      if (props.id === expectedId) return true;
+      if (matchesIntlMessageId(props.id, expectedId)) return true;
       return hasIntlMessageId(props.children, expectedId, depth + 1);
     } catch {
       return false;
     }
   };
 
-  const isPersistentWarningIntlControl = (control) => {
+  const hasControlIntlMessageId = (control, expectedId) => {
     try {
       const reactProps = readReactInternalProperty(control, "__reactProps$");
-      if (hasIntlMessageId(reactProps?.children, warningPersistentActionMessageId)) {
+      if (hasIntlMessageId(reactProps?.children, expectedId)) {
         return true;
       }
       const hostFiber = readReactInternalProperty(control, "__reactFiber$");
       if (!hostFiber) return false;
-      if (hasIntlMessageId(hostFiber.memoizedProps?.children, warningPersistentActionMessageId)) {
+      if (hasIntlMessageId(hostFiber.memoizedProps?.children, expectedId)) {
         return true;
       }
       if (!hostFiber.child) return false;
       const queue = [hostFiber.child];
       let visited = 0;
-      while (queue.length && visited < 8) {
+      while (queue.length && visited < 12) {
         const fiber = queue.shift();
         if (!fiber || typeof fiber !== "object") continue;
         visited += 1;
-        if (fiber.memoizedProps?.id === warningPersistentActionMessageId) {
+        if (matchesIntlMessageId(fiber.memoizedProps?.id, expectedId)) {
           return true;
         }
         if (fiber.child) queue.push(fiber.child);
@@ -155,6 +170,14 @@
     }
     return false;
   };
+
+  const isPersistentWarningIntlControl = (control) => (
+    hasControlIntlMessageId(control, warningPersistentActionMessageId)
+  );
+
+  const isConfirmFullAccessIntlControl = (control) => (
+    hasControlIntlMessageId(control, confirmFullAccessActionMessageId)
+  );
 
   const isSessionWarningIntlControl = (control) => {
     try {
@@ -193,7 +216,7 @@
     try {
       const hostFiber = readReactInternalProperty(element, "__reactFiber$");
       let fiber = hostFiber?.return || null;
-      for (let step = 0; fiber && step < 8; step += 1) {
+      for (let step = 0; fiber && step < 16; step += 1) {
         if (typeof fiber.type === "string") break;
         const props = fiber.memoizedProps;
         if (
@@ -201,7 +224,12 @@
             typeof props?.onDismissForThirtyDays === "function"
             && typeof props?.onDismissForSession === "function"
           )
+          || (
+            typeof props?.onContinueWithFullAccess === "function"
+            && typeof props?.onContinueWithFallback === "function"
+          )
           || hasIntlMessageId(props?.title, warningTitleMessageId)
+          || hasIntlMessageId(props?.title, confirmFullAccessTitleMessageIds)
           || hasIntlMessageId(props?.primaryAction?.label, warningPersistentActionMessageId)
         ) {
           return true;
@@ -216,6 +244,7 @@
 
   const isPersistentWarningControl = (control) => (
     isPersistentWarningIntlControl(control)
+    || isConfirmFullAccessIntlControl(control)
     || normalizedControlLabels(control).some((label) => (
       matchesAny(label, persistentActionPatterns)
     ))
@@ -223,6 +252,7 @@
 
   const isWarningActionControl = (control) => (
     isPersistentWarningIntlControl(control)
+    || isConfirmFullAccessIntlControl(control)
     || isSessionWarningIntlControl(control)
     || normalizedControlLabels(control).some((label) => (
       matchesAny(label, actionPatterns)
@@ -251,7 +281,7 @@
       return false;
     }
     const targetSurface = target.closest?.(warningSurfaceSelector);
-    const targetPortal = target.closest?.("[data-radix-portal], [data-portal]");
+    const targetPortal = target.closest?.(warningPortalSelector);
     if (
       targetSurface
       && (
@@ -273,12 +303,20 @@
     ));
   };
 
+  const confirmDialogSelector =
+    "dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']";
+
   const warningContainerFor = (control) => {
+    const isConfirmControl = isConfirmFullAccessIntlControl(control);
     let candidate = control?.parentElement || null;
+    let dialogCandidate = null;
     let textCandidate = null;
     for (let depth = 0; candidate && depth < 8; depth += 1) {
       if (candidate === document.body || candidate === document.documentElement) break;
       if (isWarningIntlContainer(candidate)) return candidate;
+      if (isConfirmControl && !dialogCandidate && candidate.matches?.(confirmDialogSelector)) {
+        dialogCandidate = candidate;
+      }
       if (!textCandidate) {
         const text = normalizedText(candidate);
         if (matchesAny(text, titlePatterns) && matchesAny(text, riskPatterns)) {
@@ -287,7 +325,7 @@
       }
       candidate = candidate.parentElement;
     }
-    return textCandidate;
+    return dialogCandidate || textCandidate;
   };
 
   const createContinuation = (root, continuation = null) => (
@@ -565,7 +603,7 @@
           : mutation.target?.parentElement;
         if (shouldSkipMountedTurnMutation(mutation, target)) continue;
         const targetSurface = target?.closest?.(warningSurfaceSelector);
-        const targetPortal = target?.closest?.("[data-radix-portal], [data-portal]");
+        const targetPortal = target?.closest?.(warningPortalSelector);
         if (
           targetSurface
           && targetPortal

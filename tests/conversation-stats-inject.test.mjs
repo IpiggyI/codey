@@ -1765,6 +1765,26 @@ test("mounts cached stats when the composer appears after the initial response",
   }
 });
 
+test("resolves the /local/:id route and scopes the composer bottom margin to [data-codex-composer-root]", async () => {
+  const env = createEnvironment({
+    anchor: false,
+    pathname: "/local/thread-local-9",
+    statsBySession: { "thread-local-9": STATS },
+  });
+  try {
+    await flushTimers(30);
+    assert.equal(env.statsCalls().length, 1);
+    assert.equal(env.statsCalls()[0]?.sessionId ?? env.statsCalls()[0]?.payload?.sessionId, "thread-local-9");
+    const css = env.document.getElementById("codey-conversation-stats-styles").textContent;
+    assert.match(
+      css,
+      /\[data-codex-composer-root\] > \[data-above-composer-conversation-id\] ~ :last-child \{ margin-bottom: 34px !important; \}/,
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
 test("keeps the bar visible while the current conversation has no stats", async () => {
   const env = createEnvironment();
   try {

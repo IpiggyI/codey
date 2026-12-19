@@ -414,6 +414,47 @@ function activeModelQueryClient(initialModels) {
   };
 }
 
+test("manual compaction cannot leak unsupported minimal effort to a local fork (#69084)", async () => {
+  const { patch } = await loadPatch({
+    status: "ok", models: ["route/astra", "route/other"], default_model: "route/astra",
+    model_metadata: [
+      { model: "route/astra", supported_reasoning_efforts: ["low", "medium", "high"], default_reasoning_effort: "medium" },
+      { model: "route/other", supported_reasoning_efforts: ["minimal", "high"] },
+    ],
+  }, [statsigClient()]);
+  let saved = { model: "route/astra", effort: "high" };
+  let calls = 0, disposed = 0, released = 0;
+  const rpc = {
+    getConversationActionSettings(id) {
+      assert.equal(id, "parent");
+      calls++;
+      const request = Promise.resolve({ latestThreadSettings: saved, [Symbol.dispose]() { released++; } });
+      request[Symbol.dispose] = () => { disposed++; };
+      return request;
+    },
+  };
+  const fork = (latestModel, latestReasoningEffort, host = "local") =>
+    patch.hostedForkEffort(rpc, host, "parent", { latestModel, latestReasoningEffort });
+  assert.equal(await fork("route/astra", "minimal", "remote"), "minimal");
+  assert.equal(await fork("route/astra", "low"), "low");
+  assert.equal(await fork("route/other", "minimal"), "minimal");
+  assert.equal(calls, 0);
+  assert.equal(await fork("route/astra", "minimal"), "high");
+  saved = { model: "different/astra", effort: "high" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "route/astra", effort: "minimal" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "unlisted", effort: "high" };
+  assert.equal(await fork("unlisted", "minimal"), "high");
+  assert.equal(await fork("other", "minimal"), "minimal");
+  assert.equal(disposed, calls);
+  assert.equal(released, calls);
+  rpc.getConversationActionSettings = async () => { throw new Error("host disconnected"); };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  assert.equal(await fork("unlisted", "minimal"), "minimal");
+  patch.dispose();
+});
+
 test("native third-party selection notifies mounted pickers without mutating shared React query results", async () => {
   const upstreamModels = [
     "MiniMax-M2.7-highspeed", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
@@ -795,7 +836,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "65");
+  assert.equal(patch.version, "66");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
