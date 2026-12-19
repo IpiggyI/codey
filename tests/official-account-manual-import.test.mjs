@@ -40,6 +40,7 @@ function panel({ invoke } = {}) {
   const graph = createModuleGraph(new URL("../src/OfficialAccountsPanel.tsx", import.meta.url), {
     stubs: {
       "./components/ui": ui,
+      "@tabler/icons-react": autoStubModule("icons"),
       "./api": { invoke: async (command, args = {}) => {
         calls.invoke.push({ command, args });
         return invoke ? invoke(command, args) : listResult([]);
@@ -66,7 +67,7 @@ function panel({ invoke } = {}) {
     return graph.exports.OfficialAccountsPanel(props);
   };
   const exactButton = (tree, label) => collectElements(tree, (node) =>
-    elementType(node) === ui.Button && textContent(node) === label)[0];
+    elementType(node) === ui.Button && (elementProps(node)["aria-label"] ?? textContent(node)) === label)[0];
   const card = (tree, text) => collectElements(tree, (node) => node.type === "li" && textContent(node).includes(text))[0];
   const fileInput = (tree) => collectElements(tree, (node) => node.type === "input" && node.props.type === "file")[0];
   const textarea = (tree) => collectElements(tree, (node) => node.type === "textarea")[0];

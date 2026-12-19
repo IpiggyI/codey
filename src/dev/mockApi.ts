@@ -34,6 +34,7 @@ const OFFICIAL_ACCOUNT_COMMANDS = new Set<string>([
   "set_default_official_account",
   "remove_official_account",
   "query_official_account_usage",
+  "query_official_account_subscription",
   "store_official_account_usage",
 ]);
 
@@ -214,6 +215,8 @@ if (import.meta.env.DEV) {
     const officialBrowserPreview = new URLSearchParams(window.location.search).get("officialBrowser") !== "0";
     // ?officialCallback=0 预览登录回调端口被占用：开始登录后只能粘贴回调地址完成。
     const officialCallbackPreview = new URLSearchParams(window.location.search).get("officialCallback") !== "0";
+    // ?officialInvalid=1 预览账号库里有凭据失效的账号。
+    const officialInvalidPreview = new URLSearchParams(window.location.search).get("officialInvalid") === "1";
     const previewEndpoints = {
       primary: "https://primary.example.invalid/v1",
       backup: "https://backup.example.invalid/v1",
@@ -448,6 +451,9 @@ if (import.meta.env.DEV) {
     let previewAccounts: OfficialAccount[] = [
       { id: "preview-account", accountId: "acct-preview-plus", addedAt: 1_760_000_000, invalid: false, isDefault: false, email: "plus@example.invalid", planType: "plus", lastRefresh: "2026-10-27T08:00:00Z" },
       { id: "preview-pro", accountId: "acct-preview-pro", addedAt: 1_760_100_000, invalid: false, isDefault: false, email: "pro@example.invalid", planType: "prolite" },
+      ...(officialInvalidPreview
+        ? [{ id: "preview-invalid", accountId: "acct-preview-invalid", addedAt: 1_760_200_000, invalid: true, isDefault: false, email: "expired-login-with-a-rather-long-address@example.invalid", planType: "pro" }]
+        : []),
     ];
     let previewCurrentAccountId: string | null = "preview-account";
     // Codex 当前登录的账号；从账号库移除后仍可再次导入。
@@ -1123,6 +1129,12 @@ if (import.meta.env.DEV) {
           // plus 账号的最近过期时间落在 12 小时内，用来预览过期预警。
           const resetCredits = { availableCount: 2, nextExpiresAt: now + (account.planType === "plus" ? 6 * 3600 : 5 * 86400) };
           return { ...snapshot, resetCredits, status: "ok", authGeneration: previewUsageGeneration };
+        }
+        if (command === "query_official_account_subscription") {
+          const account = previewAccounts.find((item) => item.id === args.accountId);
+          if (!account || account.invalid) return failed("官方账号不可用");
+          const days = account.id === previewCurrentAccountId ? 24 : 5;
+          return { status: "ok", subscriptionExpiresAt: Math.floor(Date.now() / 1000) + days * 86400 };
         }
         if (command === "store_official_account_usage") {
           if (!("authGeneration" in args)) return failed("缺少参数：authGeneration");

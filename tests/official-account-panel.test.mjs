@@ -45,6 +45,7 @@ function panel({ view = viewOf([account("cur", { isDefault: true, planType: "plu
   const graph = createModuleGraph(new URL("../src/OfficialAccountsPanel.tsx", import.meta.url), {
     stubs: {
       "./components/ui": ui,
+      "@tabler/icons-react": autoStubModule("icons"),
       "./api": { invoke: async (command, args = {}) => {
         calls.invoke.push({ command, args });
         if (invoke) return invoke(command, args);
@@ -69,10 +70,12 @@ function panel({ view = viewOf([account("cur", { isDefault: true, planType: "plu
     graph.restart();
     return graph.exports.OfficialAccountsPanel({ ...props, ...overrides });
   };
+  // 图标按钮没有文字，用无障碍名称定位。
+  const nameOf = (node) => elementProps(node)["aria-label"] ?? textContent(node);
   const buttons = (tree, label) => collectElements(tree, (node) =>
-    elementType(node) === ui.Button && textContent(node).includes(label));
+    elementType(node) === ui.Button && nameOf(node).includes(label));
   const exactButton = (tree, label) => collectElements(tree, (node) =>
-    elementType(node) === ui.Button && textContent(node) === label)[0];
+    elementType(node) === ui.Button && nameOf(node) === label)[0];
   const card = (tree, text) => collectElements(tree, (node) => node.type === "li" && textContent(node).includes(text))[0];
   return {
     ui, graph, hook, calls, render, buttons, exactButton, card,
@@ -110,10 +113,11 @@ test("只有有效的非当前账号可以切换，切换按钮带说明重启�
     account("cur", { isDefault: true }), account("other"), account("bad", { invalid: true }),
   ]) });
   const tree = render();
-  const state = (name) => elementProps(buttons(card(tree, name), "切换到此账号")[0]);
-  assert.equal(state("cur@").disabled, true);
+  const switchButtons = (name) => buttons(card(tree, name), "切换到此账号");
+  const state = (name) => elementProps(switchButtons(name)[0]);
+  assert.equal(switchButtons("cur@").length, 0, "当前账号不提供切换入口");
+  assert.equal(switchButtons("bad@").length, 0, "失效账号不提供切换入口");
   assert.equal(state("other@").disabled, false);
-  assert.equal(state("bad@").disabled, true);
   assert.equal(state("other@").title, exports.SWITCH_TIP);
   assert.match(exports.SWITCH_TIP, /改写为该账号/);
   assert.match(exports.SWITCH_TIP, /重启 Codex/);
@@ -151,7 +155,7 @@ test("凭据存储不是 file 模式时，切换和导入当前登录被禁用�
   const reason = "Codex 凭据存储不是 file 模式，不能导入当前登录或切换官方账号";
   const { render, buttons } = panel({ view: viewOf([account("cur", { isDefault: true }), account("other")], { switchDisabledReason: reason }) });
   const tree = render();
-  assert.deepEqual(buttons(tree, "切换到此账号").map((button) => elementProps(button).disabled), [true, true]);
+  assert.deepEqual(buttons(tree, "切换到此账号").map((button) => elementProps(button).disabled), [true], "只剩可切换的账号，且被禁用");
   assert.equal(elementProps(buttons(tree, "导入当前登录")[0]).disabled, true);
   assert.equal(elementProps(buttons(tree, "浏览器登录添加")[0]).disabled, false, "其他添加方式不受影响");
   const alerts = collectElements(tree, (node) => node.props.role === "alert");
