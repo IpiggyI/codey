@@ -24,7 +24,7 @@
 
 | 侧 | 标签 | 提交 | 日期 |
 |---|---|---|---|
-| 本分叉 | `v1.4.7` | `release: v1.4.7` 提交 | 2026-12-12 |
+| 本分叉 | `v1.4.8` | `release: v1.4.8` 提交 | 2026-12-19 |
 | 上游 | [`v1.7.2`](https://github.com/SuperGness/codey/releases/tag/v1.7.2) 之后的 `master` | [`1628b309`](https://github.com/SuperGness/codey/commit/1628b309) | 2026-12-19 对照的固定目标，见 [2026-12-19-plan.md](../upstream-sync/2026-12-19-plan.md) |
 | 早期内容锚点 | 上游 `v0.10.7` | `bd03e13` | 上次整段同步 |
 | vendor | 上游 `v1.7.0` | `48663a85` | 上游 `1628b309` 的 vendor 与此相同；2026-12-12 按补丁应用 `5dfff08f` 到 `48663a85` 的改动（新增 `std_ext.rs`、桥接消息泵、商店版路径刷新、诊断日志清理），不整目录替换；此前 2026-11-30 按补丁应用 `9316ed47` 到 `5dfff08f`；本地差异六处：`assets/model-catalog-metadata.json` 补入 `gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna` 三个模型的元数据，`bridge.rs` 的页面独有请求编号，`cdp.rs` 里 `browser_websocket_url` 的本地测试，`model_suffix.rs` 保留 `bundled_model_catalog`（上游已删除，`backend/src/model_catalog.rs` 仍在用），`plugin_marketplace.rs` 的旧桌面操作插件清理范围（见「桌面操作」行），`std_ext.rs` 的 RFC 3339 与时区偏移解析拒绝非 ASCII 输入（上游按字节下标切片，外部时间字段含多字节字符时会 panic）；上游 `3e6902a5` 删除了 `codey-runtime-data`，vendor 只剩 `codey-runtime-core`，会话删除代码移入 `backend/src/session_delete/` |
