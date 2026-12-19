@@ -1771,10 +1771,15 @@ fn is_gpt_61_sol(model: &str) -> bool {
 fn third_party_model_efforts(model: &str, template: Option<&Value>) -> Vec<String> {
     if is_gpt_61_sol(model) {
         // GPT-6.1 Sol 的官方能力声明包含六档；旧模板缺失时也保留该精确声明。
-        return GPT_61_SOL_REASONING_EFFORTS
+        // 模板另外声明 persistent 时，与同系列模型一样保留。
+        let mut efforts: Vec<String> = GPT_61_SOL_REASONING_EFFORTS
             .iter()
             .map(|effort| (*effort).to_string())
             .collect();
+        if template.is_some_and(third_party_template_supports_persistent) {
+            efforts.push("persistent".to_string());
+        }
+        return efforts;
     }
     template
         .map(third_party_reasoning_efforts_from_value)
@@ -3449,6 +3454,18 @@ mod tests {
         });
         assert_eq!(
             third_party_model_efforts("gpt-6.1-sol", Some(&persistent_sol_61)),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        assert_eq!(
+            third_party_model_efforts("gpt-6.1-sol", None),
             ["low", "medium", "high", "xhigh", "max", "ultra"]
         );
     }
