@@ -2313,7 +2313,15 @@ fn enable_desktop_reasoning_efforts(doc: &mut DocumentMut) -> Result<()> {
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("desktop 必须是 TOML table"))?;
     let mut efforts = Array::new();
-    for effort in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+    for effort in [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ] {
         efforts.push(effort);
     }
     desktop["enabled-reasoning-efforts"] = value(efforts);

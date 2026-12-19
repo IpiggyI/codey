@@ -249,7 +249,9 @@ impl AssetSource {
 
     fn scan(&self, anchors: &[String]) -> Result<AssetScan> {
         match self {
-            Self::Asar { archive, unpacked } => scan_asar(archive, unpacked, anchors),
+            Self::Asar { archive, unpacked } => {
+                scan_asar(archive, unpacked, anchors, |_, _| Ok(()))
+            }
             Self::Directory { app } => scan_directory(&app.join("webview/assets"), anchors),
         }
     }
@@ -279,7 +281,12 @@ fn is_scannable_asset(relative: &str) -> bool {
         || css_asset_name(relative.strip_prefix("async/").unwrap_or(relative))
 }
 
-fn scan_asar(archive: &Path, unpacked: &Path, anchors: &[String]) -> Result<AssetScan> {
+fn scan_asar(
+    archive: &Path,
+    unpacked: &Path,
+    anchors: &[String],
+    mut on_candidate: impl FnMut(&str, &[u8]) -> Result<()>,
+) -> Result<AssetScan> {
     let mut file = File::open(archive)
         .with_context(|| format!("无法打开 Codex 归档：{}", archive.display()))?;
     let archive_len = file.metadata().context("无法读取 Codex 归档大小")?.len();
@@ -343,6 +350,7 @@ fn scan_asar(archive: &Path, unpacked: &Path, anchors: &[String]) -> Result<Asse
                 .with_context(|| format!("无法读取 ASAR 条目：{relative}"))?;
         }
         if coverage.observe(&buffer) && is_scannable_asset(relative) {
+            on_candidate(relative, &buffer)?;
             candidates.push(relative.clone());
         }
     }
@@ -414,6 +422,44 @@ fn scan_directory(assets: &Path, anchors: &[String]) -> Result<AssetScan> {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "需要已安装的 Codex 和 Node.js，仅读取应用资源"]
+    fn installed_renderer_assets() -> Result<()> {
+        use std::io::{BufWriter, Write};
+        use std::process::{Command, Stdio};
+
+        let app =
+            std::env::var_os("CODEY_TEST_CODEX_APP").context("请设置 CODEY_TEST_CODEX_APP")?;
+        let AssetSource::Asar { archive, unpacked } = AssetSource::locate(Path::new(&app))? else {
+            bail!("请选择包含 ASAR 归档的 Codex 安装目录");
+        };
+        let anchors = crate::renderer_asset_patch::test_patch_anchors()?;
+        let mut checker = Command::new("node")
+            .arg("--experimental-vm-modules")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/helpers/installed-renderer.mjs"
+            ))
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("无法启动 Node.js 渲染补丁检查")?;
+        let mut input = BufWriter::new(checker.stdin.take().unwrap());
+        let scan = scan_asar(&archive, &unpacked, &anchors, |name, bytes| {
+            let source = std::str::from_utf8(bytes).with_context(|| name.to_owned())?;
+            serde_json::to_writer(&mut input, &(name, source))?;
+            writeln!(input)?;
+            Ok(())
+        });
+        let flushed = input.flush();
+        drop(input);
+        let status = checker.wait()?;
+        let missing = scan?.missing_items(true);
+        flushed?;
+        ensure!(missing.is_empty(), "缺少补丁项：{missing:?}");
+        ensure!(status.success(), "安装包中的渲染资源未通过补丁检查");
+        Ok(())
+    }
+
     fn anchors() -> Vec<String> {
         vec![
             "sendMessageFromView".to_string(),
@@ -428,7 +474,8 @@ mod tests {
             eprintln!("未提供真实 Codex 包，跳过目录扫描");
             return;
         };
-        let scan = scan_directory(Path::new(&assets), &anchors()).unwrap();
+        let anchors = crate::renderer_asset_patch::test_patch_anchors().unwrap();
+        let scan = scan_directory(Path::new(&assets), &anchors).unwrap();
         for disable_pet in [false, true] {
             let missing = scan.missing_items(disable_pet);
             assert!(missing.is_empty(), "disable_pet={disable_pet}: {missing:?}");
@@ -791,6 +838,31 @@ mod tests {
     fn synced_renderer_asset_literals_preserve_per_item_coverage() {
         let mut coverage = Coverage::new(&anchors()).unwrap();
         for (label, incomplete, complete) in [
+            (
+                "desktop appServices bootstrap export",
+                "setAppHost:function(e){}",
+                "setAppServices:function(e){}",
+            ),
+            (
+                "hosted app server rpc client register",
+                "Desktop host did not provide its AppServerManager service rpc:",
+                "directPortGeneration:",
+            ),
+            (
+                "thread speed comparison",
+                ".tierUnavailable(",
+                ".serviceTiers?.find(",
+            ),
+            (
+                "git live query retry backoff",
+                r#""subscribe-live-query" "git-live-query-failed""#,
+                r#""git-live-query-updated""#,
+            ),
+            (
+                "save reading paragraph",
+                "routeBookmark:{scrollTop: ?.hasSaved() data-content-search-unit-key",
+                "threadScroll.restore",
+            ),
             (
                 "browser sidebar conversation disposer export",
                 "removeConversationBrowserStateIfEmpty( ownerRoutePathsByConversation.delete(",

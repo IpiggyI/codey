@@ -1,4 +1,8 @@
 import { memo, useEffect, useRef, useState } from "react";
+import {
+  IconAlertCircle, IconClipboard, IconClock, IconDownload, IconLogin2 as IconLogin, IconPlus, IconRefresh,
+  IconSparkles, IconTrash, IconUserCheck,
+} from "@tabler/icons-react";
 
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
@@ -11,13 +15,15 @@ import type {
 } from "./App.types";
 import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./components/ui";
 import { downloadResource } from "./features/codex-extensions/download";
-import { createLoginSession, type UsageView } from "./officialAccountsRequests";
+import { createLoginSession, type AccountsCall, type UsageView } from "./officialAccountsRequests";
 import { useOfficialAccountLoginPoll } from "./useOfficialAccountLoginPoll";
 import { useOfficialAccounts } from "./useOfficialAccounts";
 
 // 浏览器登录会话在后端 10 分钟后过期。
 const LOGIN_VALID_MS = 10 * 60_000;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
+const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
+const SUBSCRIPTION_RETRY_MS = 60_000;
 
 export const SWITCH_TIP = "切换会把 Codex 的登录改写为该账号，并需要重启 Codex 后生效";
 export const SESSION_NOTICE =
@@ -93,6 +99,8 @@ function windowLabel(minutes: number) {
   return `${minutes} 分钟`;
 }
 
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
 function formatTime(value: number | string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
@@ -100,33 +108,257 @@ function formatTime(value: number | string) {
 
 const accountLabel = (account: OfficialAccount) => account.email?.trim() || account.accountId || account.id;
 
-function UsageLine({ usage, loading }: { usage: UsageView | undefined; loading: boolean }) {
-  if (!usage) return <small className="text-xs text-[var(--codey-muted)]">{loading ? "正在读取账号额度…" : "尚未读取账号额度"}</small>;
-  if (usage.status === "error") return <small className="text-xs text-[var(--codey-amber)]">{usage.message}</small>;
-  const windows = [usage.snapshot.primary, usage.snapshot.secondary].filter(
-    (window): window is OfficialUsageWindow => Boolean(window),
+export type Subscription = { subscriptionExpiresAt: number | null; error?: string };
+export type SubscriptionState = Subscription | "loading";
+
+// 套餐到期时间的显示文案：null、已过期的时间戳不显示；查询失败只提示，不影响账号状态。
+export function subscriptionExpiryText(state: SubscriptionState | undefined, nowMs = Date.now()) {
+  if (state === undefined) return null;
+  if (state === "loading") return "正在查询到期时间…";
+  if (state.error) return "到期时间查询失败";
+  const expiresAt = state.subscriptionExpiresAt;
+  if (expiresAt === null || expiresAt * 1000 <= nowMs) return null;
+  const date = new Date(expiresAt * 1000);
+  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  return `套餐到期 ${day} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+// 套餐到期时间按账号分别守卫：请求代次挡住旧响应，账号移除或更换后 forget 使在途请求作废。
+// 成功结果缓存到换套餐、换账号记录或过期为止；失败后的重试间隔内，手动刷新也不重复请求官方。
+export function createSubscriptionTracker(deps: {
+  call: AccountsCall;
+  onState: (accountId: string, state: SubscriptionState | null) => void;
+  now?: () => number;
+}) {
+  const now = deps.now ?? Date.now;
+  const requests = new Map<string, number>();
+  const cache = new Map<string, { key: string; until: number; result: Subscription }>();
+  const known = new Set<string>();
+  let disposed = false;
+
+  function settle(accountId: string, state: SubscriptionState | null) {
+    if (state === null) known.delete(accountId);
+    else known.add(accountId);
+    deps.onState(accountId, state);
+  }
+
+  async function query(accountId: string, key: string, force: boolean) {
+    if (disposed) return;
+    const cached = cache.get(accountId);
+    if (cached && cached.key === key && cached.until > now() && (!force || cached.result.error)) {
+      settle(accountId, cached.result);
+      return;
+    }
+    cache.delete(accountId);
+    const request = (requests.get(accountId) ?? 0) + 1;
+    requests.set(accountId, request);
+    if (!known.has(accountId)) settle(accountId, "loading");
+    let result: Subscription;
+    try {
+      const reply = await deps.call<{ subscriptionExpiresAt?: unknown }>("query_official_account_subscription", { accountId });
+      const expiresAt = reply?.subscriptionExpiresAt;
+      result = { subscriptionExpiresAt: typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : null };
+    } catch (error) {
+      result = { subscriptionExpiresAt: null, error: errorText(error) };
+    }
+    if (disposed || requests.get(accountId) !== request) return;
+    const ttl = result.error ? SUBSCRIPTION_RETRY_MS : SUBSCRIPTION_CACHE_MS;
+    const expiresAtMs = result.subscriptionExpiresAt === null ? Infinity : result.subscriptionExpiresAt * 1000;
+    cache.set(accountId, { key, result, until: Math.min(now() + ttl, expiresAtMs) });
+    settle(accountId, result);
+  }
+
+  function forget(accountId: string) {
+    requests.set(accountId, (requests.get(accountId) ?? 0) + 1);
+    cache.delete(accountId);
+    if (known.has(accountId)) settle(accountId, null);
+  }
+
+  return {
+    query,
+    forget,
+    dispose: () => {
+      disposed = true;
+    },
+  };
+}
+
+// 账号额度查询成功后，按账号查询套餐到期时间：额度结果是新对象才触发，失效账号和 Free 套餐不查。
+function useSubscriptions(active: boolean, accounts: OfficialAccount[] | null, usages: Record<string, UsageView>) {
+  const [states, setStates] = useState<Record<string, SubscriptionState>>({});
+  const tracker = useRef<ReturnType<typeof createSubscriptionTracker> | null>(null);
+  const seen = useRef(new Map<string, UsageView>());
+  // 手动刷新账号额度时登记，下一份额度结果到达时跳过到期时间的成功缓存。
+  const forced = useRef(new Set<string>());
+
+  useEffect(() => {
+    const created = createSubscriptionTracker({
+      call: invoke,
+      onState: (accountId, state) => setStates((current) => {
+        if (state !== null) return { ...current, [accountId]: state };
+        const { [accountId]: _removed, ...rest } = current;
+        return rest;
+      }),
+    });
+    tracker.current = created;
+    return () => {
+      created.dispose();
+      // 新的追踪器没有缓存，已处理过的额度结果需要重新触发查询。
+      seen.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const current = tracker.current;
+    if (!current) return;
+    const ids = new Set(accounts?.map((account) => account.id));
+    for (const accountId of [...seen.current.keys()]) {
+      if (ids.has(accountId)) continue;
+      seen.current.delete(accountId);
+      forced.current.delete(accountId);
+      current.forget(accountId);
+    }
+    if (!active || !accounts) return;
+    for (const account of accounts) {
+      const usage = usages[account.id];
+      if (!usage || seen.current.get(account.id) === usage) continue;
+      seen.current.set(account.id, usage);
+      const force = forced.current.delete(account.id);
+      if (usage.status !== "ok") continue;
+      const planType = usage.snapshot.planType || account.planType;
+      if (account.invalid || normalizePlan(planType) === "free") {
+        current.forget(account.id);
+        continue;
+      }
+      void current.query(account.id, `${account.addedAt}:${normalizePlan(planType)}`, force);
+    }
+  }, [active, accounts, usages]);
+
+  return {
+    subscriptions: states,
+    forceSubscription: (accountId: string) => {
+      forced.current.add(accountId);
+    },
+  };
+}
+
+function formatSpecificResetTime(resetsAt?: number): { exact: string; relative: string } | null {
+  if (!resetsAt) return null;
+  const date = new Date(resetsAt * 1000);
+  const now = new Date();
+  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const remaining = resetsAt * 1000 - Date.now();
+  let relative: string;
+  if (remaining <= 0) {
+    relative = "即将重置";
+  } else {
+    const hours = Math.floor(remaining / 3_600_000);
+    if (hours >= 48) relative = `${Math.floor(hours / 24)} 天后`;
+    else if (hours >= 1) relative = `${hours} 小时后`;
+    else relative = `${Math.max(1, Math.floor(remaining / 60_000))} 分钟后`;
+  }
+  const sameDay = (left: Date, right: Date) =>
+    left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  let dateLabel: string;
+  if (sameDay(date, now)) dateLabel = "今天 ";
+  else if (sameDay(date, tomorrow)) dateLabel = "明天 ";
+  else if (date.getFullYear() === now.getFullYear()) dateLabel = `${date.getMonth() + 1}月${date.getDate()}日 `;
+  else dateLabel = `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} `;
+  return { exact: `${dateLabel}${time}`, relative };
+}
+
+// 短时窗口固定在左栏、长周期窗口固定在右栏，多个账号的同类额度上下对齐。
+function usageSlots(snapshot: { primary?: OfficialUsageWindow; secondary?: OfficialUsageWindow }): [OfficialUsageWindow | null, OfficialUsageWindow | null] {
+  const windows = [snapshot.primary, snapshot.secondary]
+    .filter((window): window is OfficialUsageWindow => Boolean(window))
+    .sort((left, right) => left.windowMinutes - right.windowMinutes);
+  if (windows.length !== 1) return [windows[0] ?? null, windows[1] ?? null];
+  return windows[0].windowMinutes < 1440 ? [windows[0], null] : [null, windows[0]];
+}
+
+function UsageMeter({ window }: { window: OfficialUsageWindow }) {
+  const usedPercent = Math.round(window.usedPercent);
+  const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
+  const resetInfo = formatSpecificResetTime(window.resetsAt);
+  const label = windowLabel(window.windowMinutes);
+  const tone = remainingPercent <= 10 ? "is-danger" : remainingPercent <= 30 ? "is-warning" : "is-normal";
+  const title = window.resetsAt
+    ? `重置时间：${formatTime(window.resetsAt * 1000)}（已消耗 ${usedPercent}%，剩余 ${remainingPercent}%）`
+    : `已消耗 ${usedPercent}%，剩余 ${remainingPercent}%`;
+  return (
+    <div className={`official-account-meter ${tone}`} title={title}>
+      <div className="official-account-meter-head">
+        <span className="official-account-meter-label">{label}</span>
+        <span className="official-account-meter-value">
+          <small>剩余</small>
+          {remainingPercent}%
+        </span>
+      </div>
+      <div
+        className="official-account-meter-track"
+        role="meter"
+        aria-label={`${label}剩余额度`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={remainingPercent}
+      >
+        <div className="official-account-meter-fill" style={{ width: `${remainingPercent}%` }} />
+      </div>
+      <div className="official-account-meter-foot">
+        {resetInfo ? (
+          <>
+            <span className="official-account-meter-reset">
+              <IconClock size={11} aria-hidden="true" />
+              <span>{resetInfo.relative === "即将重置" ? resetInfo.relative : `${resetInfo.relative}重置`}</span>
+            </span>
+            <span className="official-account-meter-time">{resetInfo.exact}</span>
+          </>
+        ) : (
+          <span className="official-account-meter-time">暂无重置信息</span>
+        )}
+      </div>
+    </div>
   );
-  if (windows.length === 0) return <small className="text-xs text-[var(--codey-muted)]">官方未返回额度窗口</small>;
+}
+
+function UsageLine({ usage, loading, onRetry }: { usage: UsageView | undefined; loading: boolean; onRetry?: () => void }) {
+  if (!usage) {
+    if (!loading) return <small className="official-account-usage is-muted">尚未读取账号额度</small>;
+    return (
+      <div className="official-account-usage-grid" role="status">
+        <span className="sr-only">正在读取账号额度…</span>
+        {[0, 1].map((index) => (
+          <div key={index} className="official-account-meter is-skeleton" aria-hidden="true">
+            <span className="official-account-skeleton-line" />
+            <div className="official-account-meter-track" />
+            <span className="official-account-skeleton-line is-short" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+  if (usage.status === "error") {
+    return (
+      <small className="official-account-usage is-muted">
+        <IconAlertCircle size={12} className="official-account-usage-error-icon" aria-hidden="true" />
+        <span>{usage.message}</span>
+        {onRetry ? (
+          <button type="button" className="official-account-usage-action" onClick={onRetry}>重试</button>
+        ) : null}
+      </small>
+    );
+  }
+  const slots = usageSlots(usage.snapshot);
+  if (!slots[0] && !slots[1]) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
   return (
     <div className="official-account-usage-grid">
-      {windows.map((window) => {
-        const remaining = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
-        const tone = remaining <= 10 ? "is-danger" : remaining <= 30 ? "is-warning" : "is-normal";
-        return (
-          <div key={window.windowMinutes} className="official-account-usage-cell">
-            <div className="flex items-center justify-between text-xs">
-              <span>{windowLabel(window.windowMinutes)}</span>
-              <span className={`official-account-usage-percent ${tone}`}>剩余 {remaining}%</span>
-            </div>
-            <div className="official-account-progress-track" aria-hidden="true">
-              <div className={`official-account-progress-fill ${tone}`} style={{ width: `${remaining}%` }} />
-            </div>
-            <small className="text-[11px] text-[var(--codey-muted)]">
-              {window.resetsAt ? `${formatTime(window.resetsAt * 1000)} 重置` : "暂无重置信息"}
-            </small>
-          </div>
-        );
-      })}
+      {slots.map((window, index) =>
+        window
+          ? <UsageMeter key={`${window.windowMinutes}-${index}`} window={window} />
+          : <div key={`empty-${index}`} className="official-account-meter is-empty" aria-hidden="true" />,
+      )}
     </div>
   );
 }
@@ -157,6 +389,7 @@ function OfficialAccountsPanelComponent({
 }: OfficialAccountsPanelProps) {
   const { view, loadError, accountSwitched, usages, usageLoading, apply, refresh, refreshUsage } =
     useOfficialAccounts({ active, refreshKey });
+  const { subscriptions, forceSubscription } = useSubscriptions(active, view?.accounts ?? null, usages);
   const [pending, setPending] = useState<string | null>(null);
   const [login, setLogin] = useState<LoginStart | null>(null);
   // 关闭登录对话框或卸载面板时递增，使在途的开始登录请求作废。
@@ -424,56 +657,74 @@ function OfficialAccountsPanelComponent({
 
   const accounts = view?.accounts ?? null;
 
+  // 手动刷新同时重查套餐到期时间。
+  function refreshAccountUsage(accountId: string) {
+    forceSubscription(accountId);
+    void refreshUsage(accountId);
+  }
+
   return (
-    <aside className="current-provider-snapshot" aria-label="官方账号">
-      <div className="mb-2 flex flex-wrap items-start gap-2">
-        <div className="current-provider-snapshot-heading mb-0 min-w-0 flex-1">
-          <strong>官方账号{accounts && accounts.length > 0 ? `（${accounts.length} 个）` : ""}</strong>
-          <small>保存多个 ChatGPT 官方账号，查看每个账号的账号额度，并切换 Codex 当前登录的账号。每个官方账号也是一个渠道。</small>
+    <aside className="current-provider-snapshot official-accounts-panel" aria-label="官方账号">
+      <div className="official-accounts-header">
+        <div className="official-accounts-heading-text">
+          <strong className="official-accounts-title">官方账号{accounts && accounts.length > 0 ? `（${accounts.length} 个）` : ""}</strong>
+          <small className="official-accounts-subtitle">
+            保存多个 ChatGPT 官方账号，查看每个账号的账号额度和套餐到期时间，并切换 Codex 当前登录的账号。每个官方账号也是一个渠道。
+          </small>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="official-accounts-actions">
           <Button
-            variant="outline"
+            variant="link"
+            color="primary"
             size="xs"
+            title="把 Codex 里已登录的 ChatGPT 账号加入列表"
             disabled={disabled || switchDisabledReason !== null}
             loading={pending === "import"}
             onPress={() => void importCurrent()}
           >
-            导入当前登录
+            <IconLogin size={13} aria-hidden="true" />
+            <span>导入当前登录</span>
           </Button>
           <Button
-            variant="outline"
+            variant="link"
+            color="primary"
             size="xs"
+            title="粘贴刷新令牌、OAuth JSON，或选择账号文件"
             disabled={disabled}
             onPress={openManual}
           >
-            粘贴凭据
+            <IconClipboard size={13} aria-hidden="true" />
+            <span>粘贴凭据</span>
           </Button>
           <Button size="xs" disabled={disabled} loading={pending === "login"} onPress={() => void startLogin()}>
-            浏览器登录添加
+            <IconPlus size={13} aria-hidden="true" />
+            <span>浏览器登录添加</span>
           </Button>
         </div>
       </div>
 
       {switchDisabledReason ? (
-        <p role="alert" className="mb-2 text-xs text-[var(--codey-amber)]">{switchDisabledReason}</p>
+        <p role="alert" className="official-accounts-note is-warning">{switchDisabledReason}</p>
       ) : null}
       {accountSwitched ? (
-        <p role="status" className="mb-2 text-xs text-[var(--codey-amber)]">{SESSION_NOTICE}</p>
+        <p role="status" className="official-accounts-note is-warning">{SESSION_NOTICE}</p>
       ) : null}
       {loadError ? (
-        <div role="alert" className="mb-2 flex items-center gap-2 text-xs text-[var(--codey-red)]">
+        <div role="alert" className="official-accounts-note is-error">
           <span className="min-w-0 flex-1">{loadError}</span>
           <Button variant="outline" size="xs" disabled={disabled} onPress={() => void refresh()}>重新读取</Button>
         </div>
       ) : null}
-      {!accounts && !loadError ? <small className="text-xs text-[var(--codey-muted)]">正在读取官方账号</small> : null}
+      {!accounts && !loadError ? <small className="official-accounts-empty" role="status">正在读取官方账号…</small> : null}
       {accounts && accounts.length === 0 ? (
-        <small className="text-xs text-[var(--codey-muted)]">尚未添加官方账号。添加后，每个官方账号都会作为一个渠道出现在渠道列表中。</small>
+        <div className="official-accounts-empty">
+          <strong>尚未添加官方账号</strong>
+          <span>添加后，每个官方账号都会作为一个渠道出现在渠道列表中。</span>
+        </div>
       ) : null}
 
       {accounts && accounts.length > 0 ? (
-        <ul className="provider-row-list m-0 grid list-none gap-0 p-0">
+        <ul className="official-account-list">
           {accounts.map((account) => {
             const label = accountLabel(account);
             const usage = usages[account.id];
@@ -481,69 +732,120 @@ function OfficialAccountsPanelComponent({
             const planType = (usage?.status === "ok" ? usage.snapshot.planType : undefined) || account.planType;
             const plan = formatPlan(planType);
             const loading = usageLoading[account.id] === true;
-            const switchable = !account.isDefault && !account.invalid && switchDisabledReason === null;
+            const switchable = !account.isDefault && !account.invalid;
+            const subscription = account.invalid ? undefined : subscriptions[account.id];
+            const expiry = subscriptionExpiryText(subscription);
+            const initial = (label.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
             return (
               <li
                 key={account.id}
-                className={`official-account-item grid gap-2${account.invalid ? " is-invalid" : ""}`}
+                className={`official-account-item${account.isDefault ? " is-default" : ""}${account.invalid ? " is-invalid" : ""}`}
               >
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="min-w-0 truncate text-[13px]" title={label}>{label}</strong>
-                  {plan ? <span className={planTagClass(planType)}>{plan}</span> : null}
-                  {account.isDefault ? (
-                    <Badge variant="success">{view?.officialAccountAvailable ? "当前账号" : "当前账号（未登录）"}</Badge>
-                  ) : null}
-                  {account.invalid ? <Badge variant="destructive">已失效</Badge> : null}
-                  {account.lastRefresh ? (
-                    <span className="ml-auto text-xs text-[var(--codey-muted)]">上次刷新：{formatTime(account.lastRefresh)}</span>
-                  ) : null}
+                <div className="official-account-identity">
+                  <span className="official-account-avatar" aria-hidden="true">{initial}</span>
+                  <div className="official-account-main">
+                    <div className="official-account-line">
+                      <strong title={label}>{label}</strong>
+                    </div>
+                    <div className="official-account-tags">
+                      {account.isDefault ? (
+                        <span
+                          className={`official-account-default-corner${account.invalid ? " is-invalid" : view?.officialAccountAvailable ? " is-ready" : " is-pending"}`}
+                          title={view?.officialAccountAvailable ? "Codex 当前以此账号登录" : "Codex 当前没有登录，重启后以此账号登录"}
+                        >
+                          {view?.officialAccountAvailable ? "当前账号" : "当前账号（未登录）"}
+                        </span>
+                      ) : null}
+                      {plan ? (
+                        <span className={planTagClass(planType)}>
+                          {isProPlan(planType) ? (
+                            <IconSparkles size={11} stroke={2.2} className="official-account-plan-icon" aria-hidden="true" />
+                          ) : null}
+                          <span>{plan}</span>
+                        </span>
+                      ) : null}
+                      {account.invalid ? <Badge variant="destructive">已失效</Badge> : null}
+                    </div>
+                    {expiry ? (
+                      <small
+                        className="official-account-expiry"
+                        title={typeof subscription === "object" ? subscription.error : undefined}
+                      >
+                        {expiry}
+                      </small>
+                    ) : null}
+                    {account.lastRefresh ? (
+                      <small className="official-account-expiry">上次刷新：{formatTime(account.lastRefresh)}</small>
+                    ) : null}
+                  </div>
                 </div>
-                {account.invalid ? (
-                  <small className="text-xs text-[var(--codey-red)]">账号凭据已失效，不再查询账号额度；请移除后重新添加。</small>
-                ) : (
-                  <UsageLine usage={usage} loading={loading} />
-                )}
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    title={SWITCH_TIP}
-                    disabled={disabled || !switchable}
-                    loading={pending === `switch:${account.id}`}
-                    onPress={() => void switchTo(account)}
-                  >
-                    切换到此账号
-                  </Button>
+                <div className="official-account-usage-container">
+                  {account.invalid ? (
+                    <small className="official-account-usage is-error">
+                      <IconAlertCircle size={12} className="official-account-usage-error-icon" aria-hidden="true" />
+                      <span>账号凭据已失效，不再查询账号额度；请移除后重新添加。</span>
+                    </small>
+                  ) : (
+                    <UsageLine
+                      usage={usage}
+                      loading={loading}
+                      onRetry={loading || disabled ? undefined : () => refreshAccountUsage(account.id)}
+                    />
+                  )}
+                </div>
+                <div className="official-account-controls">
+                  {switchable ? (
+                    <Button
+                      variant="link"
+                      size="icon-sm"
+                      className="official-account-set-default-btn"
+                      title={SWITCH_TIP}
+                      aria-label="切换到此账号"
+                      disabled={disabled || switchDisabledReason !== null}
+                      loading={pending === `switch:${account.id}`}
+                      onPress={() => void switchTo(account)}
+                    >
+                      <IconUserCheck size={14} aria-hidden="true" />
+                    </Button>
+                  ) : null}
                   {!account.invalid ? (
                     <Button
-                      variant="ghost"
-                      size="xs"
+                      variant="link"
+                      size="icon-sm"
+                      className="official-account-usage-refresh-btn"
+                      title={loading ? "正在刷新账号额度…" : "刷新账号额度和套餐到期时间"}
+                      aria-label="刷新账号额度"
+                      aria-busy={loading}
                       disabled={disabled || loading}
-                      loading={loading}
-                      onPress={() => void refreshUsage(account.id)}
+                      onPress={() => refreshAccountUsage(account.id)}
                     >
-                      刷新账号额度
+                      <IconRefresh size={14} className={loading ? "animate-spin" : undefined} aria-hidden="true" />
                     </Button>
                   ) : null}
                   <Button
-                    variant="ghost"
-                    size="xs"
+                    variant="link"
+                    size="icon-sm"
+                    className="official-account-export-btn"
                     title="导出账号文件；文件含登录凭据，请妥善保管"
+                    aria-label="导出账号文件"
                     disabled={disabled}
                     loading={pending === `export:${account.id}`}
                     onPress={() => void exportAccount(account)}
                   >
-                    导出账号文件
+                    <IconDownload size={14} aria-hidden="true" />
                   </Button>
                   <Button
-                    variant="ghost"
+                    variant="link"
                     color="danger"
-                    size="xs"
+                    size="icon-sm"
+                    className="official-account-delete-btn"
+                    title="移除账号"
+                    aria-label="移除"
                     disabled={disabled}
                     loading={pending === `remove:${account.id}`}
                     onPress={() => askRemove(account)}
                   >
-                    移除
+                    <IconTrash size={14} aria-hidden="true" />
                   </Button>
                 </div>
               </li>

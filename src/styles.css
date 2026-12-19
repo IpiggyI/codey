@@ -498,7 +498,9 @@ input:focus-visible,
   transition: transform 180ms ease-out, opacity 180ms ease-out;
 }
 
-.skip-link:focus {
+/* 保存按钮禁用等焦点丢失时，设置对话框会把焦点移回首个可聚焦元素即本链接；
+   只在键盘焦点时显示，鼠标操作引起的回退不露出。 */
+.skip-link:focus-visible {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);

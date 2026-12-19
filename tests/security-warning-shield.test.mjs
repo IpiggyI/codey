@@ -418,6 +418,33 @@ test("keeps a warning portal nested in a conversation turn eligible", async () =
   assert.equal(portal.querySelector("button").clicks, 1);
 });
 
+test("keeps a current Codex portal nested in a conversation turn eligible", async () => {
+  for (const attribute of ["data-above-composer-portal", "data-radix-popper-content-wrapper"]) {
+    const runtime = createRuntime(
+      { hideFullAccessWarning: true },
+      { deferTimers: true },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    runtime.flushNextTimer();
+    const turn = runtime.body.appendChild(new FakeElement("section"));
+    turn.setAttribute("data-turn-key", "turn-1");
+    const host = turn.appendChild(new FakeElement("div"));
+    const portal = host.appendChild(new FakeElement("section"));
+    portal.setAttribute(attribute, "");
+    portal.textContent = "Full access is on without your permission";
+    portal.appendChild(new FakeElement("button", "Hide from this session"));
+
+    runtime.mutationCallback([{
+      addedNodes: [portal],
+      target: host,
+      type: "childList",
+    }]);
+    runtime.flushNextTimer();
+
+    assert.equal(portal.querySelector("button").clicks, 1, attribute);
+  }
+});
+
 test("dismisses a mounted turn portal when its action button arrives late", async () => {
   const runtime = createRuntime(
     { hideFullAccessWarning: true },
@@ -969,4 +996,115 @@ test("dismisses zh-HK full-access warning via plain-text fallback", async () => 
   assert.equal(zhHkWarning.style.display, "none:important");
   assert.equal(outerParent.style.display, undefined);
   assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+});
+
+test("dismisses mounted Ultra/Pro full-access confirmation dialog via React Intl IDs without clicking restricted fallback", async () => {
+  for (const { titleId, useFiberChild } of [
+    { titleId: "composer.mode.agentMode.ultraFullAccessConfirm.title", useFiberChild: false },
+    { titleId: "composer.mode.agentMode.ultraFullAccessConfirm.title.pro", useFiberChild: true },
+  ]) {
+    const runtime = createRuntime({ hideFullAccessWarning: true });
+    const outerParent = runtime.body.appendChild(new FakeElement("div", "App shell"));
+    const dialog = outerParent.appendChild(new FakeElement("div", "Use Ultra with Full access?"));
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    const form = dialog.appendChild(new FakeElement("form"));
+    const footer = form.appendChild(new FakeElement("div"));
+
+    const onContinueWithFullAccess = () => {};
+    const onContinueWithFallback = () => {};
+    const appFiber = { type: function App() {}, memoizedProps: {}, return: null };
+    const outerFiber = { type: "div", memoizedProps: {}, return: appFiber };
+    const confirmFiber = {
+      type: function UltraFullAccessConfirmModal() {},
+      memoizedProps: {
+        onContinueWithFullAccess,
+        onContinueWithFallback,
+        title: { props: { id: titleId } },
+      },
+      return: outerFiber,
+    };
+    let wrapperFiber = confirmFiber;
+    for (let depth = 0; depth < 10; depth += 1) {
+      wrapperFiber = { type: function RadixWrapper() {}, memoizedProps: {}, return: wrapperFiber };
+    }
+    const dialogFiber = { type: "div", memoizedProps: {}, return: wrapperFiber };
+    const formFiber = { type: "form", memoizedProps: {}, return: dialogFiber };
+    const footerFiber = { type: "div", memoizedProps: {}, return: formFiber };
+    outerParent.__reactFiber$test = outerFiber;
+    dialog.__reactFiber$test = dialogFiber;
+    form.__reactFiber$test = formFiber;
+    footer.__reactFiber$test = footerFiber;
+
+    const fullAccessButton = new FakeElement("button", "Use Full access");
+    const restrictedButton = new FakeElement("button", "Continue");
+    const fullAccessLabelElement = {
+      props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess" },
+    };
+    const restrictedLabelElement = {
+      props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithRestrictedPermissions" },
+    };
+    if (useFiberChild) {
+      fullAccessButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: {},
+        return: footerFiber,
+        child: {
+          type: function DangerIcon() {},
+          memoizedProps: {},
+          sibling: {
+            type: function FormattedMessage() {},
+            memoizedProps: {
+              id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess",
+            },
+          },
+        },
+      };
+    } else {
+      fullAccessButton.__reactProps$test = {
+        children: [{ type: "svg", props: {} }, fullAccessLabelElement],
+      };
+      fullAccessButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: fullAccessButton.__reactProps$test,
+        return: footerFiber,
+      };
+    }
+    restrictedButton.__reactProps$test = { children: restrictedLabelElement };
+    restrictedButton.__reactFiber$test = {
+      type: "button",
+      memoizedProps: restrictedButton.__reactProps$test,
+      return: footerFiber,
+    };
+
+    footer.appendChild(restrictedButton);
+    footer.appendChild(fullAccessButton);
+
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(fullAccessButton.clicks, 1);
+    assert.equal(restrictedButton.clicks, 0);
+    assert.equal(dialog.isConnected, false);
+    assert.equal(outerParent.style.display, undefined);
+    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+  }
+
+  // 关闭开关时保留 Ultra 完整访问确认模态框，不自动点击任何按钮。
+  const disabledRuntime = createRuntime({ hideFullAccessWarning: false });
+  const dialog = disabledRuntime.body.appendChild(new FakeElement("div", "Use Ultra with Full access?"));
+  dialog.setAttribute("role", "dialog");
+  const fullAccessButton = dialog.appendChild(new FakeElement("button", "Use Full access"));
+  fullAccessButton.__reactProps$test = {
+    children: { props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess" } },
+  };
+  const restrictedButton = dialog.appendChild(new FakeElement("button", "Continue"));
+  restrictedButton.__reactProps$test = {
+    children: { props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithRestrictedPermissions" } },
+  };
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(fullAccessButton.clicks, 0);
+  assert.equal(restrictedButton.clicks, 0);
+  assert.equal(dialog.style.display, undefined);
 });

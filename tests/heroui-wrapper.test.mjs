@@ -330,3 +330,15 @@ test("input keeps one DOM structure while a section toggles between null and con
   );
   assert.match(proxyInput, /rightSection=\{\s*launchProxy \? \([\s\S]*?\) : null\s*\}/);
 });
+
+test("skip link appears only for keyboard focus", async () => {
+  const styles = await readAppStyles(root);
+
+  // 保存按钮被禁用、触发按钮被替换时，设置对话框把焦点移回首个可聚焦元素即跳转链接；
+  // 这类鼠标操作引起的回退不匹配 :focus-visible，链接保持隐藏。
+  assert.doesNotMatch(styles, /\.skip-link:focus\s*[{,]/);
+  assert.match(
+    styles,
+    /\.skip-link:focus-visible\s*\{[^}]*opacity:\s*1;[^}]*transform:\s*translateY\(0\);/,
+  );
+});

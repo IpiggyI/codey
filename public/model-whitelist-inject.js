@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "65";
+  const patchVersion = "66";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -3320,6 +3320,37 @@
     deliveryState.responsePatchInstalled = true;
   }
 
+  const hostedRpcResult = async (call) => {
+    const pending = call();
+    try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
+  };
+  // 手动压缩会把临时轮次的 minimal 写入执行状态，但保留了原会话设置（#69084）。
+  const hostedForkEffort = async (rpc, hostId, threadId, state) => {
+    const effort = state?.latestReasoningEffort ?? null;
+    if (disposed || hostId !== "local" || effort !== "minimal" || !state.latestModel) return effort;
+    const name = catalog.modelNamesByKey.get(modelKey(state.latestModel));
+    const metadata = name && catalog.modelMetadata[name];
+    const supported = reasoningEffortDescriptors(metadata?.supported_reasoning_efforts).map(reasoningEffortName);
+    if (supported.includes(effort)) return effort;
+
+    let settings;
+    try {
+      settings = await hostedRpcResult(() => rpc.getConversationActionSettings(threadId));
+    } catch (error) {
+      // 额外的设置查询失败时，只修正目录明确不支持的档位。
+      console.warn("[Codey] cannot read parent thread settings before fork", error);
+    }
+    try {
+      const saved = settings?.latestThreadSettings;
+      if (saved?.model === state.latestModel && saved.effort && (!supported.length || supported.includes(saved.effort))) {
+        return saved.effort;
+      }
+      return supported.length ? modelDescriptor(name).defaultReasoningEffort : effort;
+    } finally {
+      settings?.[Symbol.dispose]?.();
+    }
+  };
+
   const api = {
     version: patchVersion,
     nativeSelectionOnly,
@@ -3345,6 +3376,7 @@
     isBlockedOutgoingMessage: (detail) => Boolean(blockedProviderRequest(detail)),
     notifyBlockedOutgoingMessage: showBlockedProviderNotice,
     enhanceModelMenus: enhanceGroupedModelMenus,
+    hostedForkEffort,
     delivery: () => ({ ...deliveryState }),
     installGptPrefixGate,
     snapshot: () => ({

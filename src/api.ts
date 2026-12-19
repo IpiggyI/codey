@@ -19,6 +19,7 @@ export const CODEY_API_COMMANDS = [
   "set_default_official_account",
   "remove_official_account",
   "query_official_account_usage",
+  "query_official_account_subscription",
   "store_official_account_usage",
   "save_official_route_models",
   "runtime_status",

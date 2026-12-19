@@ -162,6 +162,28 @@ async fn startup_animation_resumes_the_page_before_registering_the_player() {
         .reply(&script, json!({ "identifier": "startup" }))
         .await;
 
+    service
+        .attach_page(
+            "restore-session",
+            "restore-main",
+            "app://-/index.html?restoreLastRoute=1",
+            true,
+        )
+        .await;
+    let restore_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(restore_resume["sessionId"], "restore-session");
+    let restore_page_enable = service.expect("Page.enable").await;
+    assert_eq!(restore_page_enable["sessionId"], "restore-session");
+    service.reply(&restore_page_enable, json!({})).await;
+    let restore_script = service
+        .expect("Page.addScriptToEvaluateOnNewDocument")
+        .await;
+    assert_eq!(restore_script["sessionId"], "restore-session");
+    assert_eq!(restore_script["params"]["worldName"], "codey-startup");
+    service
+        .reply(&restore_script, json!({ "identifier": "startup-restore" }))
+        .await;
+
     service.finish().await;
 }
 
@@ -201,7 +223,7 @@ async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "patchedGate()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "patchedGate()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -385,7 +407,7 @@ async fn renderer_asset_mismatches_are_rechecked_on_the_next_launch() {
                 .reply(
                     &evaluate,
                     json!({"result": {"value": {
-                        "installed": true, "patched": patched, "logs": [log]
+                        "installed": true, "cachedFailures": 0, "patched": patched, "logs": [log]
                     }}}),
                 )
                 .await;
@@ -471,7 +493,7 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
     service
         .reply(
             &evaluate,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -547,7 +569,7 @@ async fn paused_assets_are_fulfilled_or_continued_with_rewrite_statistics() {
             .reply(
                 &evaluate,
                 json!({ "result": { "value": {
-                "installed": true, "patched": patched.then_some("rewritten"), "logs": []
+                "installed": true, "cachedFailures": 0, "patched": patched.then_some("rewritten"), "logs": []
             } } }),
             )
             .await;
@@ -599,7 +621,7 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(
             &evaluate,
-            json!({ "result": { "value": { "installed": false, "logs": [] } } }),
+            json!({ "result": { "value": { "installed": false, "cachedFailures": 0, "logs": [] } } }),
         )
         .await;
     let pass = service.expect("Fetch.continueRequest").await;
@@ -636,7 +658,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call1,
-            json!({ "result": { "value": { "installed": true, "patched": "p1()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p1()", "logs": [] } } }),
         )
         .await;
     let fulfill1 = service.expect("Fetch.fulfillRequest").await;
@@ -652,7 +674,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call2,
-            json!({ "result": { "value": { "installed": true, "patched": "p2()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 1, "patched": "p2()", "logs": [] } } }),
         )
         .await;
     let fulfill2 = service.expect("Fetch.fulfillRequest").await;
@@ -684,12 +706,15 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &retry_call,
-            json!({ "result": { "value": { "installed": true, "patched": "p3()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p3()", "logs": [] } } }),
         )
         .await;
     let fulfill3 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill3, json!({})).await;
+    let context = service.context.clone();
     service.finish().await;
+    assert_eq!(context.page_stats("main").unwrap().failed_gates, 1);
+    assert!(context.cache.load(url2).await.is_none());
 }
 
 #[tokio::test]
@@ -784,7 +809,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(
             &evaluate,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfilled = service.expect("Fetch.fulfillRequest").await;

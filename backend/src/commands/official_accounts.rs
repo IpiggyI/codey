@@ -47,6 +47,9 @@ pub(super) async fn invoke(
         "query_official_account_usage" => Ok(query_usage(state, args, home)
             .await
             .unwrap_or_else(|message| json!({"status":"error","message":message}))),
+        "query_official_account_subscription" => {
+            query_subscription(state, string_argument(args, "accountId")?).await
+        }
         "store_official_account_usage" => store_usage(state, args, home).await,
         "set_default_official_account" => {
             switch_account(state, &string_argument(args, "accountId")?, home).await
@@ -298,6 +301,24 @@ pub(super) async fn switch_account(
     *current = config;
     super::config_apply::supersede_running(state);
     Ok(payload)
+}
+
+// 面板先查额度并同步凭据。订阅查询只读，接口拒绝访问也不标记账号失效。
+async fn query_subscription(state: &AppState, id: String) -> Result<Value, String> {
+    let store = state.official_accounts();
+    let account = tokio::task::spawn_blocking(move || store.get(&id))
+        .await
+        .map_err(|_| "读取官方账号任务异常退出")?
+        .map_err(|_| "读取官方账号失败")?
+        .ok_or("找不到官方账号")?;
+    if account.invalid {
+        return Err("官方账号已失效，请重新添加账号".into());
+    }
+    let auth = account_usage::official_auth_from_value(&account.auth).map_err(|e| e.to_string())?;
+    let expires_at = account_usage::query_subscription_expiry(state.http_client().await?, &auth)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"status":"ok","subscriptionExpiresAt":expires_at}))
 }
 
 async fn query_usage(state: &Arc<AppState>, args: &Value, home: &Path) -> Result<Value, String> {
@@ -859,6 +880,28 @@ mod tests {
         )
         .unwrap();
         (dir, home, state, account.id)
+    }
+
+    #[tokio::test]
+    async fn subscription_rejects_invalid_account_before_creating_client() {
+        let (_dir, home, state, id) = fixture();
+        let store = state.official_accounts();
+        let mut account = store.get(&id).unwrap().unwrap();
+        account.invalid = true;
+        let saved = store.save_credentials(account).unwrap();
+        let error = invoke(
+            &state,
+            "query_official_account_subscription",
+            &json!({"accountId":id}),
+            &home,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "官方账号已失效，请重新添加账号");
+        assert!(state.http_client.get().is_none());
+        let after = store.get(&id).unwrap().unwrap();
+        assert!(after.invalid);
+        assert_eq!(after.generation, saved.generation);
     }
 
     #[tokio::test]

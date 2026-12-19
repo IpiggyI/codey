@@ -53,6 +53,7 @@ const REASONING_EFFORT_LABELS: Record<string, string> = {
   xhigh: "极高",
   max: "最大",
   ultra: "超高",
+  persistent: "持续",
 };
 const SUBAGENT_TASK_TYPES = [
   {

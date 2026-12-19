@@ -10,7 +10,6 @@
     && window.__codeySharedRuntime?.reactFiberFor
     && window.__codeySharedRuntime?.reactInternalGraphIncludes
     && window.__codeySharedRuntime?.reactInternalKeys
-    && window.__codeySharedRuntime?.registerFetchInterceptor
     && window.__codeySharedRuntime?.showRuntimeToast
     && window.__codeySharedRuntime?.statsigClients
     && window.__codeySharedRuntime?.walkElementsBudgeted
@@ -147,63 +146,6 @@
     });
   };
 
-  const fetchInterceptors = new Map();
-  let sortedFetchInterceptors = [];
-  let fetchBase = typeof window.fetch === "function" ? window.fetch : null;
-  const rebuildSortedFetchInterceptors = () => {
-    sortedFetchInterceptors = [...fetchInterceptors.values()]
-      .sort((left, right) => right.priority - left.priority);
-  };
-  const dispatchFetch = function dispatchCodeyFetch(...args) {
-    const receiver = this;
-    const interceptors = sortedFetchInterceptors;
-    const invoke = (index, currentArgs) => {
-      const entry = interceptors[index];
-      if (!entry) {
-        return Reflect.apply(fetchBase, receiver, currentArgs);
-      }
-      const next = (...nextArgs) => invoke(
-        index + 1,
-        nextArgs.length ? nextArgs : currentArgs,
-      );
-      return entry.interceptor(next, ...currentArgs);
-    };
-    return invoke(0, args);
-  };
-
-  const syncFetchDispatcher = () => {
-    if (typeof window.fetch !== "function") return;
-    if (fetchInterceptors.size === 0) {
-      if (window.fetch === dispatchFetch && fetchBase) window.fetch = fetchBase;
-      return;
-    }
-    if (window.fetch !== dispatchFetch) {
-      fetchBase = window.fetch;
-      window.fetch = dispatchFetch;
-    }
-  };
-
-  const registerFetchInterceptor = (id, interceptor, priority = 0) => {
-    if (typeof interceptor !== "function" || typeof window.fetch !== "function") {
-      return () => {};
-    }
-    const key = String(id);
-    const entry = { interceptor, priority: Number(priority) || 0 };
-    fetchInterceptors.set(key, entry);
-    rebuildSortedFetchInterceptors();
-    syncFetchDispatcher();
-    let registered = true;
-    return () => {
-      if (!registered) return;
-      registered = false;
-      if (fetchInterceptors.get(key) === entry) {
-        fetchInterceptors.delete(key);
-        rebuildSortedFetchInterceptors();
-      }
-      syncFetchDispatcher();
-    };
-  };
-
   const codeyNow = () =>
     typeof performance === "object" && typeof performance.now === "function"
       ? performance.now()
@@ -241,13 +183,9 @@
   };
 
   const appServerRequestClient = () => {
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
+    // 额度和 MCP 配置属于本机。重连期间即使只剩一个远程宿主也不能借用。
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
   };
 
   const runtimeToastId = "codey-runtime-toast";
@@ -371,10 +309,6 @@
     callBridge,
     codeyTimed,
     createElementContinuation,
-    fetchSnapshot: () => Object.freeze({
-      installed: window.fetch === dispatchFetch,
-      interceptorCount: fetchInterceptors.size,
-    }),
     hasElementContinuation,
     objectGraphIncludes,
     publishInjectionStatus,
@@ -382,7 +316,6 @@
     reactInternalGraphIncludes,
     reactInternalKeys,
     reactInternals,
-    registerFetchInterceptor,
     showRuntimeToast,
     statsigClients,
     walkElementsBudgeted,
@@ -717,23 +650,18 @@
     "[role='dialog']",
     "[role='alertdialog']",
     "[aria-modal='true']",
-    "[data-codey-critical-context]",
     "aside",
     "[data-above-composer-conversation-id]",
+    "[data-above-composer-portal]",
     "[data-app-action-sidebar-thread-active]",
     "[data-app-action-sidebar-thread-id]",
     "[data-sidebar]",
     "[data-testid*='sidebar']",
     "[data-testid*='composer']",
-    "[data-radix-portal]",
-    "[data-testid*='portal']",
+    "[data-radix-popper-content-wrapper]",
     "[data-testid*='dialog']",
     "[data-testid*='modal']",
-    "[data-slot='sidebar']",
-    "[data-slot='dialog']",
     "[data-slot='popover']",
-    "[data-slot='sheet']",
-    "[data-slot='drawer']",
   ].join(", ");
 
   const createShieldLifecycle = ({

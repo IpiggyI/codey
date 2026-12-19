@@ -210,8 +210,8 @@ function loadInjection({
     },
     querySelector(selector) {
       if (selector in sessionElements) return sessionElements[selector][0] || null;
-      if (selector === "[data-conversation-id]" && sessionId) {
-        return new FakeElement({ "data-conversation-id": sessionId });
+      if (selector === "[data-above-composer-conversation-id]" && sessionId) {
+        return new FakeElement({ "data-above-composer-conversation-id": sessionId });
       }
       return null;
     },
@@ -483,7 +483,6 @@ test("uses the visible retained session for initial reconciliation", async () =>
   });
   const selector = [
     "[data-above-composer-conversation-id]",
-    "[data-conversation-id]",
     "[data-response-annotation-conversation]",
   ].join(", ");
   loadInjection({
@@ -689,6 +688,56 @@ test("MCP reload prefers the patched AppServerRequestClient over fiber discovery
   assert.equal((await runtime.window.__codeyReloadMcpServers()).ok, true);
   assert.equal(JSON.stringify(requests), JSON.stringify([["config/mcpServer/reload", {}]]));
   assert.equal(runtime.window.__codeyCodexSessionController, null);
+});
+
+test("MCP reload never borrows a remote client or replays a failed request", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  const calls = [];
+  const clients = runtime.window.__codeyAppServerRequestClients = new Map([
+    ["remote", { sendRequest: (method) => { calls.push(method); } }],
+  ]);
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), { code: "codey_capability_unavailable" });
+  assert.deepEqual(calls, []);
+  clients.set("local", {
+    sendRequest: async (method) => { calls.push(method); throw new Error("host rejected request"); },
+  });
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), /host rejected request/);
+  assert.deepEqual(calls, ["config/mcpServer/reload"], "a failed local request is not replayed");
+});
+
+test("MCP reload releases the RpcPromise handle of the local client request", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  let disposed = 0;
+  runtime.window.__codeyAppServerRequestClients = new Map([
+    ["local", {
+      sendRequest() {
+        const pending = Promise.resolve({});
+        pending[Symbol.dispose] = () => { disposed += 1; };
+        return pending;
+      },
+    }],
+  ]);
+  assert.equal((await runtime.window.__codeyReloadMcpServers()).ok, true);
+  assert.equal(disposed, 1);
+});
+
+test("account rate limits release the RpcPromise handle of the manager request", async () => {
+  let disposed = 0;
+  const runtime = loadInjection({
+    initialSessionId: "",
+    discoveredAppServerManager: {
+      sendRequest(method) {
+        const pending = Promise.resolve({ method });
+        pending[Symbol.dispose] = () => { disposed += 1; };
+        return pending;
+      },
+    },
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await runtime.window.__codeyReadAccountRateLimits())),
+    { method: "account/rateLimits/read" },
+  );
+  assert.equal(disposed, 1);
 });
 
 test("MCP reload awaits the native request without restarting or resuming a task", async () => {
@@ -1836,14 +1885,14 @@ test("deletes an interrupted turn and its userless continuation as one logical r
   const wrapper = new TreeElement({ "data-message-author-role": "assistant" });
   wrapper.isConnected = true;
   const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "history-content:tail:1:local:temporary-interrupted",
+    "data-turn-key": "history-content:turn:stable-interrupted-turn",
   }), {
     items: [{ type: "userMessage" }, { type: "commandExecution" }],
     status: "interrupted",
     turnId: "stable-interrupted-turn",
   }));
   const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "history-content:tail:0:local:temporary-continued",
+    "data-turn-key": "history-content:turn:stable-continued-turn",
   }), {
     items: [{ type: "commandExecution" }, { type: "final_answer" }],
     status: "completed",
@@ -1897,124 +1946,6 @@ test("does not mistake a response id for a stable tail turn id", () => {
   };
 
   assert.equal(runtime.window.__codeyGetMessageId(row), tailKey);
-});
-
-test("upgrades an installed tail selector when React hydrates its stable turn id", () => {
-  const runtime = loadInjection({ turnIds: [] });
-  const tailKey = "history-content:tail:0:local:temporary-tail";
-  const row = new TreeElement({ "data-turn-key": tailKey });
-  row.isConnected = true;
-
-  runtime.window.__codeyInstallMessageSelection(row);
-  assert.equal(row.dataset.codeyMessageId, tailKey);
-
-  row.__reactProps$test = {
-    children: { props: { entry: { turnId: "hydrated-stable-turn" } } },
-  };
-  runtime.window.__codeyInstallMessageSelection(row);
-
-  assert.equal(row.dataset.codeyMessageId, "hydrated-stable-turn");
-});
-
-test("regroups a selected interrupted request when its tail continuation hydrates", () => {
-  const runtime = loadInjection({ turnIds: [] });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-before-tail",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const tailKey = "history-content:tail:0:local:temporary-continuation";
-  const continued = wrapper.appendChild(new TreeElement({ "data-turn-key": tailKey }));
-
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  messageSelectButton(interrupted).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  assert.equal(continued.dataset.codeyLogicalTurn, "anchor");
-
-  attachReactTurn(continued, {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-    turnId: "hydrated-continuation",
-  });
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-
-  assert.equal(continued.dataset.codeyMessageId, "hydrated-continuation");
-  assert.equal(continued.dataset.codeyLogicalTurn, "continuation");
-  assert.equal(messageSelectButton(continued).hidden, true);
-  assert.equal(interrupted.classList.contains("codey-message-selected"), true);
-  assert.equal(continued.classList.contains("codey-message-selected"), true);
-});
-
-test("replaces a grouped tail placeholder with its hydrated stable turn id", async () => {
-  const runtime = loadInjection({
-    turnIds: [],
-    codexSessionController: createRecoveryController([]),
-    bridgeHandler: async (path) => (
-      path === "/session/delete-messages"
-        ? {
-          status: "ok",
-          deleted: 2,
-          resolvedMessageIds: ["turn-tail-origin", "turn-tail-stable"],
-        }
-        : { status: "ok" }
-    ),
-  });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-tail-origin",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const tailKey = "history-content:tail:0:local:temporary-grouped-tail";
-  const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": tailKey,
-  }), {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-    turnId: tailKey,
-  }));
-  runtime.appendExistingRow(interrupted);
-  runtime.appendExistingRow(continued);
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  assert.deepEqual(JSON.parse(interrupted.dataset.codeyMessageIds), [
-    "turn-tail-origin",
-    tailKey,
-  ]);
-  messageSelectButton(interrupted).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-
-  attachReactTurn(continued, {
-    items: [{ type: "commandExecution" }, { type: "final_answer" }],
-    status: "completed",
-    turnId: "turn-tail-stable",
-  });
-  runtime.window.__codeyInstallMessageSelection();
-
-  assert.deepEqual(JSON.parse(interrupted.dataset.codeyMessageIds), [
-    "turn-tail-origin",
-    "turn-tail-stable",
-  ]);
-  assert.equal(continued.classList.contains("codey-message-selected"), true);
-  await runtime.window.__codeyDeleteSelectedMessages();
-  const deletion = runtime.bridgeCalls.find(
-    (call) => call.path === "/session/delete-messages",
-  );
-  assert.deepEqual(JSON.parse(JSON.stringify(deletion?.payload)), {
-    sessionId: "session-1",
-    restartCodex: true,
-    messageIds: ["turn-tail-origin", "turn-tail-stable"],
-  });
 });
 
 test("waits for non-user continuation content before grouping an empty hydrated tail", () => {
@@ -2508,65 +2439,6 @@ test("keeps the origin selected when a continuation row is reused for a new user
   assert.deepEqual(runtime.getVisibleTurnIds(), ["turn-reuse-new-user"]);
 });
 
-test("keeps an explicitly mismatched continuation reference in a separate group", async () => {
-  const runtime = loadInjection({
-    turnIds: [],
-    codexSessionController: createRecoveryController([]),
-    bridgeHandler: async (path) => (
-      path === "/session/delete-messages"
-        ? {
-          status: "ok",
-          deleted: 1,
-          resolvedMessageIds: ["turn-explicit-continuation"],
-        }
-        : { status: "ok" }
-    ),
-  });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-explicit-origin",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-explicit-continuation",
-  }), {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-  }));
-  runtime.appendExistingRow(interrupted);
-  runtime.appendExistingRow(continued);
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  assert.equal(continued.dataset.codeyLogicalTurn, "continuation");
-
-  continued.__reactProps$test.children.props.entry.turn.resumedFromTurnId = "turn-other-origin";
-  runtime.window.__codeyInstallMessageSelection();
-
-  assert.equal(interrupted.dataset.codeyLogicalTurn, "anchor");
-  assert.equal(continued.dataset.codeyLogicalTurn, "anchor");
-  assert.equal(messageSelectButton(continued).hidden, false);
-  assert.deepEqual(JSON.parse(continued.dataset.codeyMessageIds), [
-    "turn-explicit-continuation",
-  ]);
-
-  messageSelectButton(continued).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  await runtime.window.__codeyDeleteSelectedMessages();
-  const deletion = runtime.bridgeCalls.find(
-    (call) => call.path === "/session/delete-messages",
-  );
-  assert.deepEqual(JSON.parse(JSON.stringify(deletion?.payload)), {
-    sessionId: "session-1",
-    restartCodex: true,
-    messageIds: ["turn-explicit-continuation"],
-  });
-});
-
 test("invalidates a cached group when a non-member turn appears between its rows", () => {
   const runtime = loadInjection({ turnIds: [] });
   const wrapper = new TreeElement();
@@ -2895,20 +2767,14 @@ test("rescans every canonical sibling inside one newly added subtree", () => {
   assert.equal(second.dataset.codeyMessageId, "turn-new-second");
 });
 
-test("installs selection on tail-hydrated data-turn-key rows and keeps the legacy non-turn-key wrapper fallback", () => {
+test("installs selection on canonical data-turn-key rows and keeps the legacy non-turn-key wrapper fallback", () => {
   const runtime = loadInjection({
     turnIds: ["turn-keyed"],
   });
-  const tailHydratedRow = new FakeElement({
-    "data-turn-key": "history-content:tail:0:local:temporary-react-turn",
+  const canonicalRow = new FakeElement({
+    "data-turn-key": "history-content:turn:react-turn",
     "data-testid": "conversation-turn",
   });
-  tailHydratedRow.__reactFiber$test = {
-    memoizedProps: {
-      turn: { id: "history-content:turn:react-turn" },
-    },
-    return: null,
-  };
   const legacyNonTurnKeyRow = new FakeElement({
     "data-testid": "conversation-turn",
   });
@@ -2918,12 +2784,12 @@ test("installs selection on tail-hydrated data-turn-key rows and keeps the legac
     },
     return: null,
   };
-  runtime.appendExistingRow(tailHydratedRow);
+  runtime.appendExistingRow(canonicalRow);
   runtime.appendExistingRow(legacyNonTurnKeyRow);
 
   runtime.window.__codeyInstallMessageSelection();
 
-  assert.equal(tailHydratedRow.dataset.codeyMessageId, "react-turn");
+  assert.equal(canonicalRow.dataset.codeyMessageId, "react-turn");
   assert.equal(legacyNonTurnKeyRow.dataset.codeyMessageId, "legacy-row");
 });
 

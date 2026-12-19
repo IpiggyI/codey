@@ -18,10 +18,18 @@ pub(crate) use crate::model_catalog_store::{
     CatalogSnapshot, is_codey_owned_model_catalog_path, restore_snapshot, snapshot,
 };
 pub(crate) const THIRD_PARTY_REASONING_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
-const THIRD_PARTY_REASONING_EFFORT_ALLOWLIST: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+const THIRD_PARTY_REASONING_EFFORT_ALLOWLIST: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+const GPT_61_SOL_REASONING_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 pub(crate) const THIRD_PARTY_DEFAULT_REASONING_EFFORT: &str = "low";
-const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 6] = [
+const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 7] = [
     ("low", "Fast responses with lighter reasoning"),
     (
         "medium",
@@ -31,6 +39,7 @@ const REASONING_LEVEL_DESCRIPTIONS: [(&str, &str); 6] = [
     ("xhigh", "Extra high reasoning depth for complex problems"),
     ("max", "Maximum reasoning depth for the toughest tasks"),
     ("ultra", "Maximum reasoning with automatic task delegation"),
+    ("persistent", "Keep working on long-running tasks"),
 ];
 const FAST_SERVICE_TIER_ID: &str = "priority";
 const FAST_SPEED_TIER_ID: &str = "fast";
@@ -1639,8 +1648,11 @@ fn reasoning_efforts_from_value(model: &Value) -> Vec<String> {
 fn third_party_reasoning_efforts_from_value(model: &Value) -> Vec<String> {
     let mut efforts = fallback_third_party_reasoning_efforts();
     let allow_ultra = third_party_template_supports_ultra(model);
+    let allow_persistent = third_party_template_supports_persistent(model);
     for effort in reasoning_efforts_from_value(model) {
-        let allowed = effort == "max" || (effort == "ultra" && allow_ultra);
+        let allowed = effort == "max"
+            || (effort == "ultra" && allow_ultra)
+            || (effort == "persistent" && allow_persistent);
         if allowed && !efforts.iter().any(|existing| existing == &effort) {
             efforts.push(effort);
         }
@@ -1652,8 +1664,20 @@ fn third_party_reasoning_efforts_from_value(model: &Value) -> Vec<String> {
 /// Luna 的上游目录停在 max，但桌面档位选择器仍提供 ultra。不补上这一档时，
 /// 客户端会把选中的 ultra 退回默认强度。
 fn forwards_ultra_despite_template(slug: &str) -> bool {
-    let slug = route_scoped_upstream_model_id(slug);
-    model_id::equal(slug, "gpt-6-luna") || model_id::equal(slug, "gpt-5.6-luna")
+    let key = model_id::key(route_scoped_upstream_model_id(slug));
+    key.starts_with("gpt-") && model_family_key(&key) == "luna"
+}
+
+/// `gpt-6-sol` 与 `gpt-5.6-sol` 共用末尾的系列名。
+fn model_family_key(slug: &str) -> &str {
+    slug.rsplit_once('-')
+        .map(|(_, family)| family)
+        .unwrap_or(slug)
+}
+
+fn is_supported_gpt_coordination_family(slug: &str) -> bool {
+    let key = model_id::key(route_scoped_upstream_model_id(slug));
+    key.starts_with("gpt-") && matches!(model_family_key(&key), "astra" | "sol" | "terra" | "luna")
 }
 
 fn with_forwarded_ultra(slug: &str, mut efforts: Vec<String>) -> Vec<String> {
@@ -1661,7 +1685,12 @@ fn with_forwarded_ultra(slug: &str, mut efforts: Vec<String>) -> Vec<String> {
         && efforts.iter().any(|effort| effort == "max")
         && !efforts.iter().any(|effort| effort == "ultra")
     {
-        efforts.push("ultra".to_string());
+        // ultra 排在 persistent 之前，与 Codex 档位选择器的顺序一致。
+        if let Some(index) = efforts.iter().position(|effort| effort == "persistent") {
+            efforts.insert(index, "ultra".to_string());
+        } else {
+            efforts.push("ultra".to_string());
+        }
     }
     efforts
 }
@@ -1677,33 +1706,37 @@ fn ensure_forwarded_ultra_level(model: &mut Value) {
             .get_mut("supported_reasoning_levels")
             .and_then(Value::as_array_mut)
     {
-        levels.push(json!({
+        let ultra = json!({
             "effort": "ultra",
             "description": reasoning_level_description("ultra"),
-        }));
+        });
+        if let Some(index) = levels
+            .iter()
+            .position(|level| level.get("effort").and_then(Value::as_str) == Some("persistent"))
+        {
+            levels.insert(index, ultra);
+        } else {
+            levels.push(ultra);
+        }
     }
 }
 
 fn third_party_template_supports_ultra(model: &Value) -> bool {
-    let is_supported_model = model
+    third_party_template_declares(model, "ultra")
+}
+
+fn third_party_template_supports_persistent(model: &Value) -> bool {
+    third_party_template_declares(model, "persistent")
+}
+
+fn third_party_template_declares(model: &Value, effort: &str) -> bool {
+    model
         .get("slug")
         .and_then(Value::as_str)
-        .is_some_and(|slug| {
-            [
-                "gpt-6-astra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-            ]
-            .iter()
-            .any(|candidate| model_id::equal(slug, candidate))
-        });
-    is_supported_model
+        .is_some_and(is_supported_gpt_coordination_family)
         && reasoning_efforts_from_value(model)
             .iter()
-            .any(|effort| effort == "ultra")
+            .any(|declared| declared == effort)
 }
 
 fn default_reasoning_effort_from_value(model: &Value, supported: &[String]) -> String {
@@ -1738,10 +1771,15 @@ fn is_gpt_61_sol(model: &str) -> bool {
 fn third_party_model_efforts(model: &str, template: Option<&Value>) -> Vec<String> {
     if is_gpt_61_sol(model) {
         // GPT-6.1 Sol 的官方能力声明包含六档；旧模板缺失时也保留该精确声明。
-        return THIRD_PARTY_REASONING_EFFORT_ALLOWLIST
+        // 模板另外声明 persistent 时，与同系列模型一样保留。
+        let mut efforts: Vec<String> = GPT_61_SOL_REASONING_EFFORTS
             .iter()
             .map(|effort| (*effort).to_string())
             .collect();
+        if template.is_some_and(third_party_template_supports_persistent) {
+            efforts.push("persistent".to_string());
+        }
+        return efforts;
     }
     template
         .map(third_party_reasoning_efforts_from_value)
@@ -3340,6 +3378,163 @@ mod tests {
                 .any(|effort| effort == "ultra")
         );
         assert_eq!(metadata.default_reasoning_effort, "medium");
+    }
+
+    #[test]
+    fn third_party_persistent_follows_the_template_for_gpt_coordination_families() {
+        let astra = json!({
+            "slug": "gpt-6.3-astra",
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                {"effort": "xhigh"}, {"effort": "max"}, {"effort": "ultra"},
+                {"effort": "persistent"}
+            ]
+        });
+        assert_eq!(
+            third_party_reasoning_efforts_from_value(&astra),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+
+        let custom = json!({
+            "slug": "provider-custom-model",
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                {"effort": "xhigh"}, {"effort": "ultra"}, {"effort": "persistent"}
+            ]
+        });
+        assert_eq!(
+            third_party_reasoning_efforts_from_value(&custom),
+            ["low", "medium", "high", "xhigh"]
+        );
+
+        let mut luna = json!({
+            "slug": "gpt-6.3-luna",
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                {"effort": "xhigh"}, {"effort": "max"}, {"effort": "persistent"}
+            ]
+        });
+        assert_eq!(
+            third_party_reasoning_efforts_from_value(&luna),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        ensure_forwarded_ultra_level(&mut luna);
+        assert_eq!(
+            reasoning_efforts_from_value(&luna),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+
+        let persistent_sol_61 = json!({
+            "slug": "gpt-6.1-sol",
+            "supported_reasoning_levels": [{"effort": "persistent"}]
+        });
+        assert_eq!(
+            third_party_model_efforts("gpt-6.1-sol", Some(&persistent_sol_61)),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        assert_eq!(
+            third_party_model_efforts("gpt-6.1-sol", None),
+            ["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+    }
+
+    #[test]
+    fn third_party_catalog_keeps_persistent_declared_by_the_official_template() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cache = official_cache();
+        cache["models"].as_array_mut().unwrap().push(json!({
+            "slug": "gpt-6.3-astra",
+            "display_name": "GPT-6.3-Astra",
+            "visibility": "list",
+            "priority": 0,
+            "default_reasoning_level": "low",
+            "base_instructions": "gpt-6.3-astra instructions",
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "medium"}, {"effort": "high"},
+                {"effort": "xhigh"}, {"effort": "max"}, {"effort": "ultra"},
+                {"effort": "persistent"}
+            ]
+        }));
+        fs::write(
+            home.path().join("models_cache.json"),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
+        let upstream = vec!["gpt-6.3-astra".to_string()];
+
+        refresh_for_provider(home.path(), false, Some(&upstream), &upstream).unwrap();
+
+        let catalog: Value =
+            serde_json::from_slice(&fs::read(home.path().join(DERIVED_CATALOG_FILE_NAME)).unwrap())
+                .unwrap();
+        let astra = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == "gpt-6.3-astra")
+            .unwrap();
+        assert_eq!(
+            reasoning_efforts_from_value(astra),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        let state = selection_state(home.path(), false, Some(&upstream), &upstream, None).unwrap();
+        let metadata = state
+            .third_party_model_metadata
+            .iter()
+            .find(|model| model.slug == "gpt-6.3-astra")
+            .unwrap();
+        assert_eq!(
+            metadata.supported_reasoning_efforts,
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
     }
 
     #[test]

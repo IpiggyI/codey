@@ -7,9 +7,12 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
-use reqwest::{Client, StatusCode, header::ACCEPT};
+use reqwest::{Client, RequestBuilder, StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod subscription;
+pub(crate) use subscription::query_subscription_expiry;
 
 static LAST_GOOD_USAGE_ENDPOINT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -345,6 +348,18 @@ fn account_usage_failure_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn official_account_request(request: RequestBuilder, auth: &OfficialAuth) -> RequestBuilder {
+    let mut request = request
+        .timeout(Duration::from_secs(8))
+        .header(ACCEPT, "application/json")
+        .header("user-agent", "codex_cli_rs")
+        .bearer_auth(&auth.access_token);
+    if let Some(account_id) = auth.account_id.as_deref() {
+        request = request.header("chatgpt-account-id", account_id);
+    }
+    request
+}
+
 // shortcut: 账号额度始终按本机 auth.json 的 ChatGPT 登录读取 ChatGPT backend 用量; ceiling: 当前 provider 为账号池型中转时数字不代表实际消耗; replace when: 能从当前 provider 取得该登录账号自己的用量
 pub(crate) async fn fetch_usage_for_auth(
     client: &Client,
@@ -358,15 +373,7 @@ pub(crate) async fn fetch_usage_for_auth(
     for offset in 0..USAGE_ENDPOINTS.len() {
         let index = (start + offset) % USAGE_ENDPOINTS.len();
         let endpoint = USAGE_ENDPOINTS[index];
-        let mut request = client
-            .get(endpoint)
-            .timeout(Duration::from_secs(8))
-            .header(ACCEPT, "application/json")
-            .header("user-agent", "codex_cli_rs")
-            .bearer_auth(&auth.access_token);
-        if let Some(account_id) = auth.account_id.as_deref() {
-            request = request.header("chatgpt-account-id", account_id);
-        }
+        let request = official_account_request(client.get(endpoint), &auth);
 
         let response = request.send().await.with_context(|| "官方额度请求失败")?;
         let status = response.status();
@@ -428,15 +435,7 @@ async fn fetch_reset_credits_expiry(
     };
     let base = USAGE_ENDPOINTS[usage_endpoint_index].rsplit_once('/')?.0;
     let endpoint = format!("{base}/rate-limit-reset-credits");
-    let mut request = client
-        .get(&endpoint)
-        .timeout(Duration::from_secs(8))
-        .header(ACCEPT, "application/json")
-        .header("user-agent", "codex_cli_rs")
-        .bearer_auth(&auth.access_token);
-    if let Some(account_id) = auth.account_id.as_deref() {
-        request = request.header("chatgpt-account-id", account_id);
-    }
+    let request = official_account_request(client.get(&endpoint), auth);
     let response = request
         .send()
         .await

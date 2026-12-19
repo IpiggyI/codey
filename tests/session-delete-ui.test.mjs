@@ -1250,10 +1250,10 @@ test("mounting multiple sidebar thread rows reuses wrapper placement without per
   }
 });
 
-function appendBrowserWebview(body, conversationId, tabId = "tab-1") {
-  const container = new FakeElement("div", {
-    "data-browser-sidebar-webview": `${conversationId}:${tabId}`,
-  });
+function appendBrowserWebview(body, conversationId, tabId = "tab-1", { tagContainer = false } = {}) {
+  const container = new FakeElement("div", tagContainer
+    ? { "data-browser-sidebar-conversation-id": conversationId }
+    : {});
   const webview = new FakeElement("webview", {
     "data-browser-sidebar-browser-tab-id": tabId,
     "data-browser-sidebar-conversation-id": conversationId,
@@ -1277,7 +1277,7 @@ test("destroys the residual browser webview only for the deleted session", async
   const survivor = appendBrowserWebview(runtime.document.body, "thread-keep", "tab-b");
 
   runtime.thread.querySelector("[data-codey-session-delete]").click();
-  assert.equal(target.container.parentElement, runtime.document.body, "opening the popover must not clean up");
+  assert.equal(target.webview.parentElement, target.container, "opening the popover must not clean up");
   runtime.document.body.querySelector("[data-codey-session-delete-confirm]").click();
   await new Promise((resolve) => setImmediate(resolve));
 
@@ -1286,8 +1286,8 @@ test("destroys the residual browser webview only for the deleted session", async
   assert.equal(target.webview.src, "about:blank");
   assert.deepEqual(target.webview.loadedUrls, ["about:blank"]);
   assert.equal(target.webview.parentElement, null);
-  assert.equal(target.container.parentElement, null);
-  assert.equal(survivor.container.parentElement, runtime.document.body);
+  assert.equal(target.webview.parentElement, null);
+  assert.equal(survivor.webview.parentElement, survivor.container);
   assert.equal(survivor.webview.stopped, 0);
   assert.deepEqual(runtime.disposedConversations, ["thread-1"]);
 });
@@ -1314,13 +1314,39 @@ test("cleanupDeletedSessionWebviews purges internal browser sidebar state for no
   assert.equal(removedCount, 1);
   assert.equal(mountedBrowser.webview.stopped, 1);
   assert.equal(mountedBrowser.webview.parentElement, null);
-  assert.equal(mountedBrowser.container.parentElement, null);
-  assert.equal(survivorBrowser.container.parentElement, runtime.document.body);
+  assert.equal(survivorBrowser.webview.parentElement, survivorBrowser.container);
   assert.deepEqual(runtime.disposedConversations, [
     "conv-throw",
     "conv-mounted",
     "conv-headless",
   ]);
+});
+
+test("cleanupDeletedSessionWebviews removes a container only when it carries the conversation marker and holds no other conversation", () => {
+  const runtime = loadInjection();
+  const tagged = appendBrowserWebview(runtime.document.body, "conv-tagged", "tab-1", { tagContainer: true });
+  const untagged = appendBrowserWebview(runtime.document.body, "conv-untagged", "tab-2");
+  const survivor = appendBrowserWebview(runtime.document.body, "conv-keep", "tab-3", { tagContainer: true });
+  // 同一个容器里还有其他会话的 webview 时，容器和那个 webview 必须保留。
+  const shared = appendBrowserWebview(runtime.document.body, "conv-shared-a", "tab-4", { tagContainer: true });
+  const sharedOther = appendBrowserWebview(runtime.document.body, "conv-shared-b", "tab-5");
+  shared.container.append(sharedOther.webview);
+
+  runtime.window.__codeyCleanupDeletedSessionWebviews([
+    "conv-tagged",
+    "conv-untagged",
+    "conv-shared-a",
+  ]);
+
+  assert.equal(tagged.webview.parentElement, null);
+  assert.equal(tagged.container.parentElement, null, "a container carrying the marker is removed with its webview");
+  assert.equal(untagged.webview.parentElement, null);
+  assert.equal(untagged.container.parentElement, runtime.document.body, "an unmarked container is left to Codex");
+  assert.equal(survivor.webview.parentElement, survivor.container);
+  assert.equal(shared.webview.parentElement, null);
+  assert.equal(sharedOther.webview.parentElement, shared.container);
+  assert.equal(sharedOther.webview.stopped, 0);
+  assert.equal(shared.container.parentElement, runtime.document.body);
 });
 
 test("keeps the browser webview when the session deletion fails", async () => {
@@ -1424,7 +1450,7 @@ test("destroys browser webviews of threads removed through the native batch dele
   const runtime = loadInjection();
   const keep = appendBrowserWebview(runtime.document.body, "thread-keep", "tab-k");
   const batchA = appendBrowserWebview(runtime.document.body, "batch-1", "tab-1");
-  const batchB = appendBrowserWebview(runtime.document.body, "batch-2", "tab-2");
+  const batchB = appendBrowserWebview(runtime.document.body, "batch-2", "tab-2", { tagContainer: true });
   const dialog = new FakeElement("div", { role: "dialog" });
   dialog.__reactFiber$test = {
     memoizedProps: {},
@@ -1447,19 +1473,20 @@ test("destroys browser webviews of threads removed through the native batch dele
   runtime.dispatchDocumentEvent("click", { target: cancelButton });
   dialog.remove();
   await Promise.resolve();
-  assert.equal(batchA.container.parentElement, runtime.document.body, "cancel keeps every webview");
-  assert.equal(batchB.container.parentElement, runtime.document.body);
+  assert.equal(batchA.webview.parentElement, batchA.container, "cancel keeps every webview");
+  assert.equal(batchB.webview.parentElement, batchB.container);
 
   runtime.document.body.appendChild(dialog);
   runtime.dispatchDocumentEvent("submit", { target: form });
   dialog.remove();
   await Promise.resolve();
 
-  assert.equal(batchA.container.parentElement, null);
-  assert.equal(batchB.container.parentElement, null);
+  assert.equal(batchA.webview.parentElement, null);
+  assert.equal(batchB.webview.parentElement, null);
+  assert.equal(batchB.container.parentElement, null, "a container carrying the conversation marker goes with its webview");
   assert.equal(batchA.webview.stopped, 1);
   assert.equal(batchB.webview.stopped, 1);
-  assert.equal(keep.container.parentElement, runtime.document.body);
+  assert.equal(keep.webview.parentElement, keep.container);
   assert.equal(keep.webview.stopped, 0);
 });
 

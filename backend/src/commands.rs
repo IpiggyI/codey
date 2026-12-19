@@ -973,6 +973,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "set_default_official_account"
         | "remove_official_account"
         | "query_official_account_usage"
+        | "query_official_account_subscription"
         | "store_official_account_usage" => {
             official_accounts::invoke(state, command, &args, codex_home()).await
         }

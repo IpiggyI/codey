@@ -143,7 +143,7 @@ test("streaming childList changes inside a mounted turn skip selector scans", ()
   assert.equal(runtime.timers.size, 0);
 });
 
-test("turn-external sidebar and navigation rail changes still schedule probes", () => {
+test("turn-external sidebar and navigation root changes still schedule probes", () => {
   const runtime = createRuntime();
   const sidebarRoot = runtime.body.appendChild(new FakeElement("div"));
   const sidebarMarker = new FakeElement("div", {
@@ -157,20 +157,21 @@ test("turn-external sidebar and navigation rail changes still schedule probes", 
   assert.ok([...runtime.timers.values()].some(({ delay }) => delay === 60));
 
   runtime.timers.clear();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
   }));
-  const railChild = rail.appendChild(new FakeElement("button"));
-  runtime.bootstrap.handler([childListMutation(rail, [railChild])]);
+  const navChild = navRoot.appendChild(new FakeElement("div"));
+  runtime.bootstrap.handler([childListMutation(runtime.body, [navRoot])]);
   assert.equal(runtime.timers.size, 1);
+  assert.ok(navChild);
 });
 
-test("turn-external attribute changes still process navigation rail and sidebar updates", () => {
+test("turn-external attribute changes still process sidebar navigation root and sidebar updates", () => {
   const runtime = createRuntime();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
   }));
-  runtime.bootstrap.handler([attributeMutation(rail)]);
+  runtime.bootstrap.handler([attributeMutation(navRoot)]);
   assert.equal(runtime.timers.size, 1);
 
   runtime.timers.clear();
@@ -434,8 +435,7 @@ test("harvests pre-patched open-within classes from :root metadata without walki
     },
   });
   const encodedMeta = encodeURIComponent(JSON.stringify({
-    d: ["customMetaGroup"],
-    a: ["has-meta-any"],
+    a: ["customMetaGroup", "has-meta-any"],
     b: ["has-meta-button"],
   }));
   let earlierRuleReads = 0;
@@ -480,6 +480,50 @@ test("harvests pre-patched open-within classes from :root metadata without walki
   assert.equal(card.getAttribute("data-codey-open-within"), "");
   assert.equal(anyHost.getAttribute("data-codey-open-within"), "");
   assert.equal(btnHost.getAttribute("data-codey-open-within"), "");
+});
+
+test("rewrites modal :has([aria-modal=true]:not([data-state=closed])) CSS and syncs data-codey-active-modal", () => {
+  const head = new FakeElement("head");
+  const modalLink = head.appendChild(new FakeElement("link", {
+    attributes: {
+      rel: "stylesheet",
+      href: "app://-/assets/async/edfeaecba0db.css",
+    },
+  }));
+  const modalSheet = {
+    ownerNode: modalLink,
+    disabled: false,
+    cssRules: [
+      {
+        selectorText: "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])) .reopen-H8WhBg:popover-open",
+        cssText: "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])) .reopen-H8WhBg:popover-open { display: none; }",
+      },
+    ],
+  };
+  const runtime = createRuntime({ styleSheets: [modalSheet] });
+  const replacementStyle = head.children.find(
+    (child) => child.tagName === "STYLE" && child.getAttribute("data-codey-open-state-patched") === "true",
+  );
+  assert.ok(replacementStyle);
+  assert.match(replacementStyle.textContent, /body:has\(dialog:modal,\[data-codey-active-modal\]\)/);
+
+  const modal = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "aria-modal": "true", "data-state": "open" },
+  }));
+  runtime.bootstrap.handler([{ type: "childList", target: runtime.documentElement, addedNodes: [modal], removedNodes: [] }]);
+  assert.equal(modal.getAttribute("data-codey-active-modal"), "");
+
+  modal.setAttribute("data-state", "closed");
+  runtime.bootstrap.handler([attributeMutation(modal, "data-state")]);
+  assert.equal(modal.hasAttribute("data-codey-active-modal"), false);
+
+  modal.setAttribute("data-state", "open");
+  runtime.bootstrap.handler([attributeMutation(modal, "data-state")]);
+  assert.equal(modal.getAttribute("data-codey-active-modal"), "");
+
+  modal.setAttribute("aria-modal", "false");
+  runtime.bootstrap.handler([attributeMutation(modal, "aria-modal")]);
+  assert.equal(modal.hasAttribute("data-codey-active-modal"), false);
 });
 
 const mountAccountUsageSidebar = (runtime) => {
@@ -771,21 +815,24 @@ test("error after fresh ok keeps stale state across sidebar DOM removal and sync
   assert.equal(fourthUsage.hasAttribute("title"), false);
 });
 
-test("self-inserted direct rail button mutations stay no-ops while native rail button changes schedule a scan", () => {
+test("self-inserted sidebar footer button mutations stay no-ops while native footer button changes schedule a scan", () => {
   const runtime = createRuntime();
-  const rail = runtime.body.appendChild(new FakeElement("nav", {
-    attributes: { "data-app-navigation-rail": "true" },
+  const navRoot = runtime.body.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const footer = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
   }));
   const selfButton = new FakeElement("button");
   selfButton.id = "codey-settings-button";
-  rail.appendChild(selfButton);
+  footer.appendChild(selfButton);
 
-  runtime.bootstrap.handler([childListMutation(rail, [selfButton])]);
-  assert.equal(runtime.timers.size, 0, "inserting #codey-settings-button directly into rail must not trigger a remount scan");
+  runtime.bootstrap.handler([childListMutation(footer, [selfButton])]);
+  assert.equal(runtime.timers.size, 0, "inserting #codey-settings-button must not trigger a remount scan");
 
-  const nativeSettingsButton = rail.appendChild(new FakeElement("button"));
-  runtime.bootstrap.handler([childListMutation(rail, [nativeSettingsButton])]);
-  assert.equal(runtime.timers.size, 1, "adding a native direct rail footer button must schedule a scan");
+  const nativeFooterButton = footer.appendChild(new FakeElement("button"));
+  runtime.bootstrap.handler([childListMutation(footer, [nativeFooterButton])]);
+  assert.equal(runtime.timers.size, 1, "adding a native sidebar footer button must schedule a scan");
 });
 
 test("mounts account usage into empty 26.1201 shrink-0 sidebar footer slot and keeps it before native banners", async () => {
@@ -984,4 +1031,34 @@ test("sidebar footer mutations ignore self-inserted #codey-settings-button and r
   for (const timer of [...runtime.timers.values()]) timer.callback();
   runtime.timers.clear();
   assert.deepEqual(trailing.children, [button, resolvedQuota]);
+});
+
+test("observers include aria-modal and hidden, and a hidden toggle on the sidebar footer schedules a rescan after bootstrap disconnects", async () => {
+  const runtime = createRuntime();
+  assert.ok(
+    runtime.bootstrap.options.attributeFilter.includes("aria-modal"),
+    "bootstrapMutationOptions must include aria-modal",
+  );
+
+  await runtime.window.__codeyLoadSessionTools();
+  const openStateSubscriber = runtime.subscribers.find(
+    (entry) => entry !== runtime.bootstrap
+      && !entry.disconnected
+      && entry.options.attributeFilter?.includes("data-state"),
+  );
+  assert.ok(openStateSubscriber);
+  assert.ok(
+    openStateSubscriber.options.attributeFilter.includes("hidden"),
+    "openStateMutationOptions must include hidden",
+  );
+  assert.ok(openStateSubscriber.options.attributeFilter.includes("aria-modal"));
+  const navRoot = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { "data-sidebar-navigation-root": "" },
+  }));
+  const footer = navRoot.appendChild(new FakeElement("div", {
+    attributes: { class: "relative z-20 shrink-0" },
+  }));
+  runtime.timers.clear();
+  openStateSubscriber.handler([attributeMutation(footer, "hidden")]);
+  assert.equal(runtime.timers.size, 1, "hidden attribute change on sidebar footer must schedule a rescan");
 });

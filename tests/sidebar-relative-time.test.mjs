@@ -1121,6 +1121,36 @@ test("loads visible thread timestamps through the Codey bridge", async () => {
   assert.equal(document.threadRowQueries, 1);
 });
 
+test("loads new thread times when only the archive attribute has the canonical ID", async () => {
+  const now = Date.UTC(2026, 11, 18, 12);
+  const firstId = "019f948c-dba4-73c0-83e3-804e6ad6a5be";
+  const secondId = "019f948c-dba4-73c0-83e3-804e6ad6a5bf";
+  const first = sidebarThreadEntry({ sessionId: "local:client-new-thread:first" });
+  const second = sidebarThreadEntry({ sessionId: "local:client-new-thread:second" });
+  const attribute = "data-sidebar-archive-thread-id";
+  first.row.setAttribute(attribute, firstId);
+  const calls = [];
+  const runtime = loadInjection({
+    now,
+    rows: [first.row, second.row],
+    bridgeHandler: timestampBridge(({ sessionIds }) => {
+      calls.push([...sessionIds]);
+      return Object.fromEntries(sessionIds.map((id) => [id, id === firstId ? now - 120_000 : now]));
+    }),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId]]);
+  assert.equal(first.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "2 分");
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]"), null);
+
+  assert.ok(runtime.observedOptions.attributeFilter.includes(attribute));
+  second.row.setAttribute(attribute, secondId);
+  runtime.notifyMutations([{ type: "attributes", target: second.row, attributeName: attribute }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId], [secondId]]);
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "刚刚");
+});
+
 test("disposed timestamp responses cannot overwrite a reinstalled sidebar", async () => {
   const now = Date.UTC(2026, 9, 3, 0);
   const { row, content } = sidebarThreadEntry({ sessionId: "thread-1" });
@@ -1669,15 +1699,18 @@ function setupHiddenRunningProject({ projectId, sessionId, sharedRuntime } = {})
   return { project, visibleIdle, window };
 }
 
-test("projectShowAllButton prefers [data-app-action-sidebar-project-show-all-toggle] in arbitrary locales while skipping disabled, expanded, and row-nested toggles", () => {
+test("projectShowAllButton matches sidebarElectron.showMore in arbitrary locales while skipping disabled, expanded, and row-nested toggles", () => {
   const { project, visibleIdle, window } = setupHiddenRunningProject({
     projectId: "project-ja-toggle",
     sessionId: "client-new-thread:hidden-ja",
   });
+  const attachShowMoreProps = (el) => {
+    el.__reactProps$test = { children: { props: { id: "sidebarElectron.showMore" } } };
+  };
 
   // Toggle inside a thread row must never be clicked.
   const nestedRowToggle = new FakeElement("button");
-  nestedRowToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  attachShowMoreProps(nestedRowToggle);
   nestedRowToggle.textContent = "もっと見る";
   let nestedClicks = 0;
   nestedRowToggle.click = () => { nestedClicks += 1; };
@@ -1686,7 +1719,7 @@ test("projectShowAllButton prefers [data-app-action-sidebar-project-show-all-tog
   // Disabled toggle must be skipped.
   const disabledFooter = new FakeElement();
   const disabledToggle = new FakeElement("button");
-  disabledToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  attachShowMoreProps(disabledToggle);
   disabledToggle.disabled = true;
   disabledToggle.textContent = "もっと見る";
   let disabledClicks = 0;
@@ -1696,16 +1729,16 @@ test("projectShowAllButton prefers [data-app-action-sidebar-project-show-all-tog
 
   // Expanded ("Show less") toggle must be skipped.
   const expandedToggle = new FakeElement("button");
-  expandedToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  attachShowMoreProps(expandedToggle);
   expandedToggle.setAttribute("aria-expanded", "true");
   expandedToggle.textContent = "表示を減らす";
   let expandedClicks = 0;
   expandedToggle.click = () => { expandedClicks += 1; };
   disabledFooter.appendChild(expandedToggle);
 
-  // Valid locale-independent Japanese show-more toggle must be selected first.
+  // Valid locale-independent Japanese show-more toggle must be selected.
   const realToggle = new FakeElement("button");
-  realToggle.setAttribute("data-app-action-sidebar-project-show-all-toggle", "");
+  attachShowMoreProps(realToggle);
   realToggle.setAttribute("aria-expanded", "false");
   realToggle.textContent = "もっと見る";
   let realClicks = 0;
@@ -1793,4 +1826,37 @@ test("projectShowAllButton matches Traditional Chinese (zh-TW/zh-HK) labels with
     window.__codeyRecoverHiddenRunningThreads(project.projectRow);
     assert.equal(clicks, 1, `expected label "${label}" to trigger show-all expansion`);
   }
+});
+
+test("places relative timestamp inside indented project sub-row wrapper before its trailing status rail", async () => {
+  const now = Date.UTC(2026, 6, 21, 12);
+  const row = new FakeElement();
+  row.setAttribute("data-app-action-sidebar-thread-row", "");
+  row.setAttribute("data-app-action-sidebar-thread-id", "subthread-1");
+  row.setAttribute("data-app-action-sidebar-thread-title", "Indented task");
+  const content = new FakeElement();
+  content.className = "flex h-full w-full items-center";
+  const indentWrapper = new FakeElement();
+  indentWrapper.className = "flex min-w-0 flex-1 items-center ps-4";
+  const innerTitle = new FakeElement();
+  innerTitle.className = "flex min-w-0 flex-1 items-center gap-2";
+  const statusRail = new FakeElement();
+  statusRail.className = "ml-[3px] flex items-center justify-end gap-1";
+  indentWrapper.appendChild(innerTitle);
+  indentWrapper.appendChild(statusRail);
+  content.appendChild(indentWrapper);
+  row.appendChild(content);
+
+  loadInjection({
+    now,
+    rows: [row],
+    bridgeHandler: timestampBridge(() => ({ "subthread-1": now - 5 * 60_000 })),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const label = indentWrapper.children.find((child) => child.hasAttribute("data-codey-thread-updated-at"));
+  assert.ok(label, "timestamp label should mount inside indentWrapper");
+  assert.equal(label.parentElement, indentWrapper);
+  assert.deepEqual(indentWrapper.children, [innerTitle, label, statusRail]);
+  assert.equal(label.textContent, "5 分");
 });

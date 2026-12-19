@@ -727,34 +727,14 @@ test("direct controls stay synchronous after an earlier subscriber exhausts the 
   assert.deepEqual(calls, ["expensive", "direct", "tail"]);
 });
 
-test("shared runtime caches sorted fetch interceptors and exposes common helpers", async () => {
-  const runtime = createRuntime({ fetch: async (input) => ({ input }) });
+test("shared runtime exposes common helpers without wrapping window.fetch", () => {
+  const nativeFetch = async (input) => ({ input });
+  const runtime = createRuntime({ fetch: nativeFetch });
   const shared = runtime.window.__codeySharedRuntime;
-  const order = [];
-  const unregisterLow = shared.registerFetchInterceptor(
-    "low",
-    async (next, input, init) => {
-      order.push("low");
-      return next(input, init);
-    },
-    10,
-  );
-  const unregisterHigh = shared.registerFetchInterceptor(
-    "high",
-    async (next, input, init) => {
-      order.push("high");
-      return next(input, init);
-    },
-    20,
-  );
-  await runtime.window.fetch("/first");
-  await runtime.window.fetch("/second");
-  assert.deepEqual(order, ["high", "low", "high", "low"]);
-  unregisterHigh();
-  order.length = 0;
-  await runtime.window.fetch("/third");
-  assert.deepEqual(order, ["low"]);
-  unregisterLow();
+
+  assert.equal(runtime.window.fetch, nativeFetch);
+  assert.equal("registerFetchInterceptor" in shared, false);
+  assert.equal("fetchSnapshot" in shared, false);
 
   for (const name of [
     "appServerRequestClient",
@@ -769,6 +749,24 @@ test("shared runtime caches sorted fetch interceptors and exposes common helpers
   ]) {
     assert.equal(typeof shared[name], "function", `shared runtime exports ${name}`);
   }
+});
+
+test("shared request client only resolves the local host", () => {
+  const runtime = createRuntime();
+  const shared = runtime.window.__codeySharedRuntime;
+  assert.equal(shared.appServerRequestClient(), null);
+
+  const clients = runtime.window.__codeyAppServerRequestClients = new Map([
+    ["remote", { sendRequest() {} }],
+  ]);
+  assert.equal(shared.appServerRequestClient(), null, "a lone remote host is never borrowed");
+
+  const local = { sendRequest() {} };
+  clients.set("local", local);
+  assert.equal(shared.appServerRequestClient(), local);
+
+  clients.set("local", {});
+  assert.equal(shared.appServerRequestClient(), null, "a local entry without sendRequest is ignored");
 });
 
 test("shared control descriptor normalizes accessible labels and text", () => {
@@ -1070,46 +1068,6 @@ test("shared React graph walking preserves direct, ancestor, and container seman
     ),
     false,
   );
-});
-
-test("fetch interceptors share one stable wrapper and unregister independently", async () => {
-  const nativeCalls = [];
-  const nativeFetch = async (input) => {
-    nativeCalls.push(input);
-    return input;
-  };
-  const runtime = createRuntime({ fetch: nativeFetch });
-  const shared = runtime.window.__codeySharedRuntime;
-  const order = [];
-  const unregisterInner = shared.registerFetchInterceptor(
-    "inner",
-    (next, input) => {
-      order.push("inner");
-      return next(`${input}:inner`);
-    },
-    10,
-  );
-  const wrapper = runtime.window.fetch;
-  const unregisterOuter = shared.registerFetchInterceptor(
-    "outer",
-    (next, input) => {
-      order.push("outer");
-      return next(`${input}:outer`);
-    },
-    20,
-  );
-
-  assert.equal(runtime.window.fetch, wrapper);
-  assert.equal(await runtime.window.fetch("request"), "request:outer:inner");
-  assert.deepEqual(order, ["outer", "inner"]);
-  assert.deepEqual(nativeCalls, ["request:outer:inner"]);
-  assert.equal(shared.fetchSnapshot().interceptorCount, 2);
-
-  unregisterOuter();
-  assert.equal(runtime.window.fetch, wrapper);
-  unregisterInner();
-  assert.equal(runtime.window.fetch, nativeFetch);
-  assert.equal(shared.fetchSnapshot().installed, false);
 });
 
 test("a stalled mutation queue stays bounded without losing records and clears when empty", () => {

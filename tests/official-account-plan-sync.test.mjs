@@ -5,7 +5,7 @@ import { autoStubModule, createModuleGraph } from "./helpers/jsx-tree.mjs";
 
 const { formatPlan, isProPlan, planTagClass } = createModuleGraph(
   new URL("../src/OfficialAccountsPanel.tsx", import.meta.url),
-  { stubs: { "./components/ui": autoStubModule("ui"), "./api": { invoke: async () => ({}) } } },
+  { stubs: { "./components/ui": autoStubModule("ui"), "@tabler/icons-react": autoStubModule("icons"), "./api": { invoke: async () => ({}) } } },
 ).exports;
 
 test("官方 Pro 套餐与明确数字别名显示对应档位与分档徽标", () => {
