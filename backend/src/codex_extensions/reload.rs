@@ -32,7 +32,12 @@ pub async fn reload_mcp_servers(websocket_url: &str) -> Result<()> {
     try {
       const client = pickClient();
       if (client) {
-        await client.sendRequest("config/mcpServer/reload", {});
+        const pending = client.sendRequest("config/mcpServer/reload", {});
+        try {
+          await pending;
+        } finally {
+          try { pending?.[Symbol.dispose]?.(); } catch {}
+        }
         return true;
       }
       if (typeof window.__codeyReloadMcpServers === "function") {

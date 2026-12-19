@@ -10,6 +10,7 @@ const THIRD_PARTY_REASONING_EFFORT_ALLOWLIST = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ];
 
 function thirdPartyReasoningEfforts(efforts?: readonly string[]) {
