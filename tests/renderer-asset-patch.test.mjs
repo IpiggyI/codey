@@ -257,7 +257,7 @@ test("every renderer patch label has anchors covered by the unchanged asset pref
   const anchors = readTable("anchors");
   const labels = [...source.split("const patchCodexRendererAsset =")[1].split("const patchCodexRendererCssAsset =")[0].matchAll(/^\s*"([^"\n]+)",\n(?:\s*true,\n)?\s*\);/gm)]
     .map((match) => match[1]);
-  labels.push("stylesheet open state");
+  labels.push("stylesheet open state", "stylesheet active modal", "stylesheet browser hover", "stylesheet menu group");
   assert.match(source, /const patchCodexRendererCssAsset =/);
   assert.deepEqual([...new Set(items.map((item) => item.label))].sort(), [...new Set(labels)].sort());
   assert.equal(new Set(items.map((item) => item.label)).size, items.length);

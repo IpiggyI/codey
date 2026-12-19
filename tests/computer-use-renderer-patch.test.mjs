@@ -55,6 +55,32 @@ const desktopFeaturesFixture = `function syncDesktopFeatures({
 }
 `;
 
+const desktopServiceFixture = `function syncDesktopFeatures({
+  statsigLoading = false,
+  chromeGateSettled = false,
+  chromeReason = "statsig-disabled",
+  computerUseAvailable = true,
+  computerUseLoading = false,
+  deferCua = true,
+  tinysky = false,
+  enforceModelCheck = true,
+} = {}) {
+  const dispatched = [];
+  const n_ = { r(v) { return v; } };
+  const m = { appServices: { desktopApplication: { setFeatures(payload) { dispatched.push({ payload }); } } } };
+  let u = statsigLoading, c = chromeGateSettled;
+  let eb = { isLoading: false, available: false, allowed: true, reason: "statsig-disabled" };
+  let ex = { isLoading: false, available: false, allowed: true, reason: chromeReason };
+  let eI = { isLoading: computerUseLoading, available: computerUseAvailable, reason: computerUseAvailable ? "available" : "disabled" };
+  let eP = { isLoading: false, available: false };
+  let eT = { isLoading: false, available: false, reason: "unavailable" };
+  let X = "unavailable", q = { status: "allowed" }, eJ = { status: "allowed" }, e0 = { status: "allowed" };
+  let f = false, dC = deferCua, Q = tinysky, eK = false, eg = false, ev = enforceModelCheck;
+  u||eb.isLoading||ex.isLoading||!c&&"statsig-disabled"===ex.reason||eI.isLoading||eP.isLoading||eT.isLoading||"loading"===X||"loading"===q.status||"loading"===eJ.status||"loading"===e0.status||((0,n_.r)(m.appServices?.desktopApplication?.setFeatures({deferCodexAppTools:f,deferCuaTools:dC,inAppBrowserUse:eb.available,browserUseTinysky:Q,computerUse:eI.available,computerAudio:eI.available&&eK,computerUseAutoInstall:eg,nodeReplEnforceModelCheck:ev,messages:eP.available})));
+  return dispatched;
+}
+`;
+
 async function createPatchHarness() {
   const failures = [];
   const context = vm.createContext({
@@ -105,35 +131,37 @@ test("built-in Computer Use availability unlocks macOS and Windows while honorin
   assert.equal(evaluate({ platform: "macOS", enabled: false }).reason, "disabled");
 });
 
-test("desktop features sync dispatches offline and enables cua_repl for third-party models", async () => {
-  const h = await createPatchHarness();
-  const assetUrl = "app://-/assets/async/886197.c743fd93b0.js";
-  const patched = h.patch(desktopFeaturesFixture, assetUrl);
-  assert.match(patched, /\/\*codey-desktop-features-sync\*\//);
-  assert.match(patched, /\/\*codey-cua-features\*\//);
-  assert.equal(h.patch(patched, assetUrl), patched);
-  assert.deepEqual(h.failures, []);
+for (const fixture of [desktopFeaturesFixture, desktopServiceFixture]) {
+  test(`desktop features sync dispatches offline via ${fixture === desktopFeaturesFixture ? "IPC" : "the desktop service"}`, async () => {
+    const h = await createPatchHarness();
+    const assetUrl = "app://-/assets/async/886197.c743fd93b0.js";
+    const patched = h.patch(fixture, assetUrl);
+    assert.match(patched, /\/\*codey-desktop-features-sync\*\//);
+    assert.match(patched, /\/\*codey-cua-features\*\//);
+    assert.equal(h.patch(patched, assetUrl), patched);
+    assert.deepEqual(h.failures, []);
 
-  vm.runInContext(patched, h.context);
-  const sync = h.context.syncDesktopFeatures;
+    vm.runInContext(patched, h.context);
+    const sync = h.context.syncDesktopFeatures;
 
-  const offlineDispatched = sync({
-    statsigLoading: false,
-    chromeGateSettled: false,
-    chromeReason: "statsig-disabled",
-    computerUseAvailable: true,
-    deferCua: true,
-    tinysky: false,
-    enforceModelCheck: true,
+    const offlineDispatched = sync({
+      statsigLoading: false,
+      chromeGateSettled: false,
+      chromeReason: "statsig-disabled",
+      computerUseAvailable: true,
+      deferCua: true,
+      tinysky: false,
+      enforceModelCheck: true,
+    });
+    assert.equal(offlineDispatched.length, 1);
+    if (fixture === desktopFeaturesFixture) assert.equal(offlineDispatched[0].channel, "electron-desktop-features-changed");
+    assert.equal(offlineDispatched[0].payload.computerUse, true);
+    assert.equal(offlineDispatched[0].payload.browserUseTinysky, true);
+    assert.equal(offlineDispatched[0].payload.deferCuaTools, false);
+    assert.equal(offlineDispatched[0].payload.nodeReplEnforceModelCheck, false);
+
+    assert.equal(sync({ statsigLoading: true }).length, 0);
+    assert.equal(sync({ computerUseLoading: true }).length, 0);
+    assert.equal(sync({ computerUseAvailable: false })[0].payload.computerUse, false);
   });
-  assert.equal(offlineDispatched.length, 1);
-  assert.equal(offlineDispatched[0].channel, "electron-desktop-features-changed");
-  assert.equal(offlineDispatched[0].payload.computerUse, true);
-  assert.equal(offlineDispatched[0].payload.browserUseTinysky, true);
-  assert.equal(offlineDispatched[0].payload.deferCuaTools, false);
-  assert.equal(offlineDispatched[0].payload.nodeReplEnforceModelCheck, false);
-
-  assert.equal(sync({ statsigLoading: true }).length, 0);
-  assert.equal(sync({ computerUseLoading: true }).length, 0);
-  assert.equal(sync({ computerUseAvailable: false })[0].payload.computerUse, false);
-});
+}

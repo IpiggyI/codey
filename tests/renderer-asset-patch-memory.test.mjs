@@ -94,3 +94,33 @@ test("failed gate deduplication is isolated by asset URL and source length and r
   assert.match(first, /if\(null==t\)return!0/);
   assert.equal(harness.logs.length, 3);
 });
+
+test("CDP distinguishes deduplicated failures from clean patches without hashing clean assets", async () => {
+  const service = await readFile(new URL("../backend/src/renderer_asset_patch.rs", import.meta.url), "utf8");
+  const [, call] = service.match(/const PATCH_CALL_FUNCTION: &str = r#"([\s\S]*?)"#;/);
+  let multiplications = 0;
+  const math = Object.create(Math);
+  math.imul = (a, b) => { multiplications++; return Math.imul(a, b); };
+  const previous = () => assert.fail("CDP should collect patch errors in the response");
+  const context = vm.createContext({ URL, Math: math, __codeyPatchLog: previous, console: { error() {} } });
+  const evaluate = vm.runInContext(`${patchSource}\n(${call})`, context);
+  const clean = evaluate(assetUrl, accessFixture);
+  assert.equal(clean.installed, true);
+  assert.equal(clean.cachedFailures, 0);
+  assert.equal(clean.logs.length, 0);
+  assert.equal(multiplications, 0);
+  const broken = accessFixture + '// locale_source enable_i18n 72216192 .localeOverride';
+  const first = evaluate(assetUrl, broken);
+  assert.equal(first.logs.length, 1);
+  assert.equal(first.cachedFailures, 0);
+  assert.ok(multiplications > 0);
+  const repeated = evaluate(assetUrl, broken);
+  assert.match(repeated.patched, /return!0/);
+  assert.equal(repeated.patched, first.patched);
+  assert.equal(repeated.logs.length, 0);
+  assert.equal(repeated.cachedFailures, 1);
+  assert.equal(context.__codeyPatchLog, previous);
+  const repaired = evaluate(assetUrl, accessFixture);
+  assert.equal(repaired.cachedFailures, 0);
+  assert.equal(repaired.patched, clean.patched);
+});

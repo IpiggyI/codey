@@ -32,7 +32,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::error_log;
 
-/// 补丁脚本注入页面后暴露的纯函数入口：`(url, source) => patched | null`。
+/// 页面补丁入口返回改写后的文本或 null，并在求值结果中记录已知失配数。
 const RENDERER_ASSET_PATCH_SCRIPT: &str = include_str!("renderer_asset_patch.js");
 /// 需要改写的脚本名前缀，与页面侧 isCodexRendererAssetUrl 的名单保持一致。
 const PATCHABLE_ASSET_PREFIXES: [&str; 13] = [
@@ -92,6 +92,11 @@ pub(crate) fn renderer_asset_patch_document_script(disable_pet: bool) -> String 
     format!(
         "globalThis.__CODEY_RENDERER_PATCH_OPTIONS__ = {options};\n{RENDERER_ASSET_PATCH_SCRIPT}"
     )
+}
+
+#[cfg(test)]
+pub(crate) fn test_patch_anchors() -> Result<Vec<String>> {
+    renderer_patch_anchors_for_mode(RENDERER_ASSET_PATCH_SCRIPT, true)
 }
 
 struct ServiceHandle {
@@ -1367,14 +1372,24 @@ async fn on_request_paused(
     }
 }
 
-const PATCH_CALL_FUNCTION: &str = "function(url,source){\
-const logs=[];const previous=globalThis.__codeyPatchLog;\
-globalThis.__codeyPatchLog=(record)=>{logs.push(String(record))};\
-try{const entry=globalThis.__codeyRendererPatchEntry;\
-if(typeof entry!==\"function\")return{installed:false,logs};\
-return{installed:true,patched:entry(url,source),logs}}\
-catch(error){logs.push(String(error));return{installed:false,logs}}\
-finally{if(previous===undefined)delete globalThis.__codeyPatchLog;else globalThis.__codeyPatchLog=previous}}";
+const PATCH_CALL_FUNCTION: &str = r#"function(url,source){
+    const outcome = {installed:false, logs:[], cachedFailures:0};
+    const previous = globalThis.__codeyPatchLog;
+    globalThis.__codeyPatchLog = record => outcome.logs.push(String(record));
+    try {
+        const entry = globalThis.__codeyRendererPatchEntry;
+        if (typeof entry === "function") {
+            outcome.patched = entry(url, source, outcome);
+            outcome.installed = true;
+        }
+    } catch (error) {
+        outcome.logs.push(String(error));
+    } finally {
+        if (previous === undefined) delete globalThis.__codeyPatchLog;
+        else globalThis.__codeyPatchLog = previous;
+    }
+    return outcome;
+}"#;
 
 async fn install_patch_entry_object(
     connection: &BrowserConnection,
@@ -1506,10 +1521,9 @@ async fn patch_response(
         Err(error) => return Err(error),
     };
     // 同一页面会抑制重复失配日志；本次启动内始终禁止缓存失配资产。
-    if !outcome.logs.is_empty() {
-        context.update_page(session_id, |stats| {
-            stats.failed_gates += outcome.logs.len() as u64
-        });
+    let failed_gates = outcome.cached_failures + outcome.logs.len() as u64;
+    if failed_gates > 0 {
+        context.update_page(session_id, |stats| stats.failed_gates += failed_gates);
         context
             .uncacheable_assets
             .lock()
@@ -1550,8 +1564,10 @@ fn take_response_source(mut body: Value) -> Result<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PatchOutcome {
     installed: bool,
+    cached_failures: u64,
     #[serde(default)]
     patched: Option<String>,
     #[serde(default)]
