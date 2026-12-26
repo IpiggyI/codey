@@ -378,14 +378,17 @@ async fn unix_shutdown_keeps_an_instance_relaunched_from_the_same_path() {
     let home = tempfile::tempdir().unwrap();
     let app = home.path().canonicalize().unwrap().join("codex");
     let relaunched = home.path().join("relaunched");
-    std::fs::copy("/bin/sleep", &app).unwrap();
+    std::fs::create_dir(&app).unwrap();
+    // 部分发行版的 sleep 按程序名分派功能，改名后会立即退出。
+    let executable = app.join("sleep");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
     let mut command = Command::new("sh");
     command
         .args([
             "-c",
             "trap 'setsid \"$APP\" 30 & echo $! > \"$PID_FILE\"; exit' TERM; \"$APP\" 30 & wait",
         ])
-        .env("APP", &app)
+        .env("APP", &executable)
         .env("PID_FILE", &relaunched)
         .process_group(0);
     let mut child = command.spawn().unwrap();
@@ -404,7 +407,7 @@ async fn unix_shutdown_keeps_an_instance_relaunched_from_the_same_path() {
         .unwrap();
     let processes = crate::process_tree::unix_process_snapshot().await.unwrap();
     let alive = processes.iter().any(|process| {
-        process.process_id == pid && process.command.starts_with(app.to_str().unwrap())
+        process.process_id == pid && process.command.starts_with(executable.to_str().unwrap())
     });
     crate::process_tree::signal_processes(&HashSet::from([pid]), libc::SIGKILL).unwrap();
     assert!(alive, "停止旧实例时不应结束同一路径新启动的实例");
