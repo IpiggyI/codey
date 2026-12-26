@@ -273,7 +273,7 @@ function loadInjection({
       if (selector === "[data-browser-sidebar-webview]" || selector === "webview") {
         return body.querySelectorAll(selector);
       }
-      return [];
+      return body.querySelectorAll(selector);
     },
     removeEventListener(type, listener) {
       removeTrackedListener(documentListeners, type, listener);
@@ -1806,6 +1806,32 @@ test("blocks IME Enter and Escape during composition and the 60ms window after i
   const lateEscape = key({ isComposing: false, key: "Escape", keyCode: 27 });
   assert.equal(lateEscape.defaultPrevented, false);
   assert.equal(lateEscape.propagationStopped, false);
+});
+
+test("ordinary Enter skips unrelated buttons and leaves native recording handlers in charge", () => {
+  const runtime = loadInjection();
+  const { body } = runtime.document;
+  let inspections = 0;
+  for (let i = 0; i < 300; i += 1) {
+    const button = body.appendChild(new FakeElement("button", { "aria-label": `action ${i}` }));
+    Object.defineProperty(button, "__reactFiber$test", {
+      enumerable: true, get() { inspections += 1; return null; },
+    });
+  }
+  const composer = body.appendChild(new FakeElement("textarea"));
+  const enter = (target) => runtime.dispatchWindowEvent("keydown", { key: "Enter", target });
+  assert.equal(enter(composer).defaultPrevented, false);
+  assert.equal(inspections, 0);
+
+  const bar = body.appendChild(new FakeElement("div", { "data-dictation-recording-controls": "" }));
+  bar.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: { sendButton: {}, onSubmitRecording() {} } } };
+  bar.appendChild(new FakeElement("button", { "data-dictation-button": "dictating" }));
+  const send = bar.appendChild(new FakeElement("button", { "aria-busy": "false", "aria-label": "Transcribe and send" }));
+  let clicks = 0;
+  send.addEventListener("click", () => { clicks += 1; });
+  assert.equal(enter(bar).defaultPrevented, false);
+  assert.equal(enter(composer).defaultPrevented, false);
+  assert.equal(clicks, 0);
 });
 
 test("Enter on the dictation Cancel button submits the transcription instead of discarding it", () => {
