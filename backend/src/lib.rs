@@ -55,6 +55,7 @@ mod scope_guard;
 mod session_delete;
 mod session_index_cleanup;
 mod session_metadata;
+mod session_sources;
 mod session_transfer;
 mod sqlite_util;
 mod storage_cleanup;

@@ -704,9 +704,19 @@ fn force_delete(snapshot: &ScanSnapshot, force: &ForceTarget) -> Result<TreeDele
         ForceGuard::StartupBackupUnreferenced => {
             with_startup_backup_unreferenced(&roots.codey_config_dir, &force.target.path, delete)?
         }
-        ForceGuard::SessionUnregistered(session_id) => {
+        ForceGuard::SessionUnregistered(related_ids) => {
+            let meta = ensure_managed_non_symlink_path(&force.root, &force.target.path)
+                .map_err(|error| format!("无法核验会话记录路径：{error}"))?;
+            if !meta.is_file() {
+                return Err("会话记录路径已变化，已保留".to_string());
+            }
+            let header = crate::session_sources::read_rollout_header_meta(&force.target.path)
+                .map_err(|error| format!("无法确认会话身份：{error:#}"))?;
+            if header.related_ids != *related_ids {
+                return Err("会话身份已变化，已保留".to_string());
+            }
             let registered = KnownThreads::load_registered(&roots.codex_home)?;
-            if registered.contains(session_id) {
+            if related_ids.iter().any(|id| registered.contains(id)) {
                 return Err("该会话已重新登记到 Codex，已保留".to_string());
             }
             delete()

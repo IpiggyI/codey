@@ -61,32 +61,10 @@ const EXTERNAL_THREAD_REFERENCES: [(&str, &str); 7] = [
     ("agent_job_items", "assigned_thread_id"),
 ];
 
-pub(super) fn is_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-/// 提取文件名中出现的所有 UUID（子代理 rollout 文件名同时带父、子会话 ID）。
-pub(super) fn uuids_in(name: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let bytes = name.as_bytes();
-    let mut index = 0;
-    while index + 36 <= bytes.len() {
-        if let Some(candidate) = name.get(index..index + 36)
-            && is_uuid(candidate)
-        {
-            found.push(candidate.to_ascii_lowercase());
-            index += 36;
-        } else {
-            index += 1;
-        }
-    }
-    found
-}
+use crate::session_sources::{
+    SESSION_REFERENCE_COLUMNS, complete_session_files, read_rollout_header_meta,
+};
+pub(super) use crate::session_sources::{codex_database_files, is_uuid, uuids_in};
 
 fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     let mut path = db.as_os_str().to_os_string();
@@ -183,42 +161,6 @@ fn open_read_write(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-fn is_database_file(name: &str) -> bool {
-    name == ".codex-global-state.sqlite"
-        || ((name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db"))
-            && !name.starts_with('.')
-            && (!super::tree::excluded_cleanup_name(name)
-                || matches!(name, "codex-dev.db" | "codex-thread-summaries-dev.db")))
-}
-
-/// Codex 数据目录根部与 `sqlite/` 子目录中的数据库文件。
-pub(super) fn codex_database_files(codex_home: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
-    for dir in [codex_home.to_path_buf(), codex_home.join("sqlite")] {
-        let entries = match ensure_managed_non_symlink_path(codex_home, &dir)
-            .and_then(|_| fs::read_dir(&dir))
-        {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("无法读取数据库目录 {}：{error}", dir.display())),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("无法读取数据库目录项：{error}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_database_file(&name) {
-                let metadata = ensure_managed_non_symlink_path(codex_home, &entry.path())
-                    .map_err(|error| format!("无法核验数据库路径 {name}：{error}"))?;
-                if !metadata.is_file() {
-                    continue;
-                }
-                files.push(entry.path());
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
 fn collect_column(
     connection: &Connection,
     table: &str,
@@ -267,31 +209,17 @@ fn subagent_parent_id(source: &str) -> Option<String> {
 
 fn load_external_live_ids(codex_home: &Path, dbs: &[PathBuf]) -> Result<HashSet<String>, String> {
     let mut ids = HashSet::new();
-    for dir in ["sessions", "archived_sessions"] {
-        let mut stack = vec![codex_home.join(dir)];
-        while let Some(current) = stack.pop() {
-            let entries = match fs::read_dir(&current) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(format!("无法读取会话目录 {}：{error}", current.display()));
-                }
-            };
-            for entry in entries {
-                let entry = entry.map_err(|error| format!("无法读取会话目录：{error}"))?;
-                let kind = entry
-                    .file_type()
-                    .map_err(|error| format!("无法读取会话目录：{error}"))?;
-                if kind.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    ids.extend(uuids_in(&entry.file_name().to_string_lossy()));
-                }
-            }
+    for path in complete_session_files(codex_home).map_err(|e| format!("{e:#}"))? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if crate::rollout_file::is_rollout(&name) {
+            let header = read_rollout_header_meta(&path)
+                .map_err(|e| format!("无法确认会话身份 {}：{e:#}", path.display()))?;
+            ids.extend(header.related_ids);
+        } else {
+            ids.extend(uuids_in(&name));
         }
     }
-
-    load_session_index_ids(codex_home, &mut ids)?;
+    ids.extend(session_index_ids(codex_home)?);
 
     for db in dbs {
         read_database(db, |connection| {
@@ -305,23 +233,27 @@ fn load_external_live_ids(codex_home: &Path, dbs: &[PathBuf]) -> Result<HashSet<
     Ok(ids)
 }
 
-fn load_session_index_ids(codex_home: &Path, ids: &mut HashSet<String>) -> Result<(), String> {
+pub(super) fn session_index_ids(codex_home: &Path) -> Result<Vec<String>, String> {
     let index = codex_home.join("session_index.jsonl");
-    match fs::read_to_string(index) {
-        Ok(text) => {
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                let value = serde_json::from_str::<serde_json::Value>(line)
-                    .map_err(|error| format!("无法解析会话索引：{error}"))?;
-                if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
-                    ids.insert(id.to_ascii_lowercase());
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("无法读取会话索引：{error}")),
+    match ensure_managed_non_symlink_path(codex_home, &index) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("无法核验会话索引：{error}")),
+        Ok(_) => {}
     }
-
-    Ok(())
+    let text = fs::read_to_string(index).map_err(|error| format!("无法读取会话索引：{error}"))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let value = serde_json::from_str::<serde_json::Value>(line)
+                .map_err(|error| format!("无法解析会话索引：{error}"))?;
+            value["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| "会话索引缺少有效 ID".to_string())
+        })
+        .collect()
 }
 
 fn rollout_exists(codex_home: &Path, rollout: &str) -> bool {
@@ -483,31 +415,22 @@ impl KnownThreads {
 
     /// 只包含 Codex 数据库与会话索引中登记的会话，不包含仅凭正文文件名识别的会话。
     pub(super) fn load_registered(codex_home: &Path) -> Result<Self, String> {
+        let mut registered = Self::registered_database_ids(codex_home)?;
+        registered.ids.extend(session_index_ids(codex_home)?);
+        Ok(registered)
+    }
+
+    pub(super) fn registered_database_ids(codex_home: &Path) -> Result<Self, String> {
         let mut ids = HashSet::new();
         for db in codex_database_files(codex_home)? {
             read_database(&db, |connection| {
-                collect_column(connection, "threads", "id", &mut ids)?;
-                collect_column(
-                    connection,
-                    "thread_spawn_edges",
-                    "parent_thread_id",
-                    &mut ids,
-                )?;
-                collect_column(
-                    connection,
-                    "thread_spawn_edges",
-                    "child_thread_id",
-                    &mut ids,
-                )?;
-                for (table, column) in EXTERNAL_THREAD_REFERENCES {
+                for &(table, column) in SESSION_REFERENCE_COLUMNS {
                     collect_column(connection, table, column, &mut ids)?;
                 }
                 Ok(())
             })
             .map_err(|error| format!("无法读取 {} 中的会话记录：{error}", db.display()))?;
         }
-
-        load_session_index_ids(codex_home, &mut ids)?;
 
         Ok(Self { ids })
     }

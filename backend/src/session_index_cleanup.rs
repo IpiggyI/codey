@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -10,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::fs_util::{atomic_write_preserving_permissions as atomic_write, timestamp_millis};
-use crate::message_delete::rollout_thread_id_from_filename;
+use crate::rollout_file::{self, rollout_thread_id_from_filename};
+use crate::session_sources::{
+    SESSION_REFERENCE_COLUMNS, codex_database_files, complete_session_files, uuids_in,
+};
 use crate::sqlite_util::table_columns;
 
-const SESSION_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 const BACKUP_KEEP_COUNT: usize = 5;
 const MANAGED_BY: &str = "Codey session index cleanup";
 const CLEANUP_MARKER_VERSION: u32 = 1;
@@ -145,7 +146,7 @@ pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
     let candidate_ids = plan
         .candidates
         .iter()
-        .map(|candidate| candidate.id.clone())
+        .map(|candidate| candidate.id.to_ascii_lowercase())
         .collect::<HashSet<_>>();
     let live_thread_scan = collect_live_thread_ids(home, &candidate_ids)?;
     // A discoverable schema (including an old empty catalog) is not evidence
@@ -163,7 +164,7 @@ pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
         candidates: plan
             .candidates
             .into_iter()
-            .filter(|candidate| !live_thread_ids.contains(&candidate.id))
+            .filter(|candidate| !live_thread_ids.contains(&candidate.id.to_ascii_lowercase()))
             .collect(),
         ..plan
     };
@@ -251,22 +252,20 @@ fn apply_cleanup_plan(
 
 fn collect_live_thread_ids(home: &Path, candidate_ids: &HashSet<String>) -> Result<LiveThreadScan> {
     let mut scan = LiveThreadScan::default();
-    'rollouts: for path in rollout_files(home)? {
+    'rollouts: for path in complete_session_files(home)? {
+        let filename = path.file_name().unwrap_or_default().to_string_lossy();
+        if !rollout_file::is_rollout(&filename) {
+            continue;
+        }
+        rollout_file::resolve(&path)?;
         scan.authoritative_sources += 1;
-        if let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(rollout_thread_id_from_filename)
-        {
-            if candidate_ids.contains(&id) {
-                scan.ids.insert(id);
-                if scan.ids.len() == candidate_ids.len() {
-                    break 'rollouts;
-                }
-            }
-            // Standard Codex rollout names already contain the authoritative
-            // thread UUID. Avoid rereading the complete JSONL history merely
-            // to discover the same session_meta id.
+        scan.ids.extend(
+            uuids_in(&filename)
+                .into_iter()
+                .filter(|id| candidate_ids.contains(id)),
+        );
+        // 分段文件名同时标明所属会话和分段，标准文件无需解压整段历史。
+        if rollout_thread_id_from_filename(&filename).is_some() {
             continue;
         }
         let text = crate::rollout_file::text(&path)
@@ -282,20 +281,19 @@ fn collect_live_thread_ids(home: &Path, candidate_ids: &HashSet<String>) -> Resu
             if let Some(id) = record
                 .get("payload")
                 .and_then(Value::as_object)
-                .and_then(|payload| payload.get("id"))
+                .and_then(|payload| payload.get("id").or_else(|| payload.get("session_id")))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .filter(|id| candidate_ids.contains(*id))
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| candidate_ids.contains(id))
             {
-                scan.ids.insert(id.to_string());
+                scan.ids.insert(id);
                 if scan.ids.len() == candidate_ids.len() {
                     break 'rollouts;
                 }
             }
         }
     }
-    for path in sqlite_paths(home)? {
+    for path in codex_database_files(home).map_err(anyhow::Error::msg)? {
         if scan.ids.len() == candidate_ids.len() {
             break;
         }
@@ -312,63 +310,6 @@ fn collect_live_thread_ids(home: &Path, candidate_ids: &HashSet<String>) -> Resu
     Ok(scan)
 }
 
-fn rollout_files(home: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for dirname in SESSION_DIRS {
-        let root = home.join(dirname);
-        if root.exists() {
-            collect_rollout_files(&root, &mut files)?;
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn collect_rollout_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in
-        fs::read_dir(root).with_context(|| format!("扫描会话目录失败：{}", root.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_rollout_files(&path, files)?;
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(crate::rollout_file::is_rollout)
-        {
-            files.push(crate::rollout_file::resolve(&path)?);
-        }
-    }
-    Ok(())
-}
-
-fn sqlite_paths(home: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    let sqlite_dir = home.join("sqlite");
-    if sqlite_dir.exists() {
-        for entry in fs::read_dir(&sqlite_dir)
-            .with_context(|| format!("扫描 SQLite 目录失败：{}", sqlite_dir.display()))?
-        {
-            let path = entry?.path();
-            if path.is_file()
-                && matches!(
-                    path.extension().and_then(OsStr::to_str),
-                    Some("db" | "sqlite" | "sqlite3")
-                )
-            {
-                paths.push(path);
-            }
-        }
-    }
-    let legacy = home.join("state_5.sqlite");
-    if legacy.is_file() {
-        paths.push(legacy);
-    }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
-}
-
 fn sqlite_thread_ids(path: &Path, candidate_ids: &HashSet<String>) -> Result<SqliteThreadScan> {
     if candidate_ids.is_empty() {
         return Ok(SqliteThreadScan::default());
@@ -379,20 +320,7 @@ fn sqlite_thread_ids(path: &Path, candidate_ids: &HashSet<String>) -> Result<Sql
     let mut scan = SqliteThreadScan::default();
     let mut candidates = candidate_ids.iter().collect::<Vec<_>>();
     candidates.sort();
-    for (table, column) in [
-        ("threads", "id"),
-        ("local_thread_catalog", "thread_id"),
-        ("automation_runs", "thread_id"),
-        ("inbox_items", "thread_id"),
-        ("sessions", "id"),
-        ("messages", "session_id"),
-        ("thread_dynamic_tools", "thread_id"),
-        ("thread_goals", "thread_id"),
-        ("thread_spawn_edges", "parent_thread_id"),
-        ("thread_spawn_edges", "child_thread_id"),
-        ("stage1_outputs", "thread_id"),
-        ("agent_job_items", "assigned_thread_id"),
-    ] {
+    for &(table, column) in SESSION_REFERENCE_COLUMNS {
         if !table_columns(&db, table)?.contains(column) {
             continue;
         }
@@ -402,7 +330,7 @@ fn sqlite_thread_ids(path: &Path, candidate_ids: &HashSet<String>) -> Result<Sql
                 .collect::<Vec<_>>()
                 .join(",");
             let mut statement = db.prepare(&format!(
-                "SELECT DISTINCT {column} FROM {table} WHERE {column} IN ({placeholders})"
+                "SELECT DISTINCT lower({column}) FROM {table} WHERE {column} COLLATE NOCASE IN ({placeholders})"
             ))?;
             scan.ids.extend(
                 statement
@@ -600,354 +528,6 @@ fn split_line_ending(segment: &str) -> (&str, &str) {
     } else {
         (segment, "")
     }
-}
-
-fn uuids_in_name(name: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index + 36 <= name.len() {
-        match name.get(index..index + 36) {
-            Some(candidate)
-                if candidate.bytes().enumerate().all(|(i, b)| match i {
-                    8 | 13 | 18 | 23 => b == b'-',
-                    _ => b.is_ascii_hexdigit(),
-                }) =>
-            {
-                found.push(candidate.to_ascii_lowercase());
-                index += 36;
-            }
-            _ => index += 1,
-        }
-    }
-    found
-}
-
-/// 头部会话 ID 不在文件名中时单独核对是否已登记（会话索引或任一会话表）。
-fn header_registered(home: &Path, id: &str, index_ids: &HashSet<String>) -> bool {
-    if index_ids.contains(id) {
-        return true;
-    }
-    let wanted = HashSet::from([id.to_string()]);
-    sqlite_paths(home).is_ok_and(|paths| {
-        paths
-            .iter()
-            .any(|db| sqlite_thread_ids(db, &wanted).is_ok_and(|scan| !scan.ids.is_empty()))
-    })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OrphanRolloutRecord {
-    pub session_id: String,
-    pub project: Option<String>,
-    pub last_active_ms: Option<u64>,
-    pub file_path: PathBuf,
-    pub archived: bool,
-    pub size_bytes: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReadonlySessionAudit {
-    pub orphan_rollouts: Vec<OrphanRolloutRecord>,
-    pub missing_rollout_index_entries: usize,
-    pub linked_session_paths: Vec<PathBuf>,
-}
-
-fn collect_rollout_files_safe(
-    root: &Path,
-    files: &mut Vec<PathBuf>,
-    linked: &mut Vec<PathBuf>,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<()> {
-    use std::sync::atomic::Ordering;
-
-    let root_meta = match fs::symlink_metadata(root) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if crate::fs_util::is_symlink_or_reparse_point(&root_meta) {
-        linked.push(root.to_path_buf());
-        return Ok(());
-    }
-    if !root_meta.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(root)? {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        let entry = entry?;
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
-            linked.push(path);
-            continue;
-        }
-        if meta.is_dir() {
-            collect_rollout_files_safe(&path, files, linked, cancelled)?;
-        } else if meta.is_file()
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn read_rollout_header_meta(path: &Path) -> (Option<String>, Option<String>) {
-    use std::io::{BufRead, BufReader, Read};
-
-    const MAX_HEADER_BYTES: u64 = 64 * 1024;
-    const MAX_HEADER_LINES: usize = 16;
-
-    let Ok(file) = fs::File::open(path) else {
-        return (None, None);
-    };
-    let mut reader = BufReader::new(file.take(MAX_HEADER_BYTES));
-    let mut line = String::new();
-    for _ in 0..MAX_HEADER_LINES {
-        line.clear();
-        let Ok(read) = reader.read_line(&mut line) else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if record.get("type").and_then(Value::as_str) != Some("session_meta") {
-            continue;
-        }
-        let payload = record.get("payload").and_then(Value::as_object);
-        let id = payload
-            .and_then(|map| map.get("id").or_else(|| map.get("session_id")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
-        let cwd = payload
-            .and_then(|map| map.get("cwd"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
-        return (id, cwd);
-    }
-    (None, None)
-}
-
-/// 纯只读核对会话目录与索引，绝不写入锁文件、清理标记或备份。
-pub(crate) fn inspect_sessions_readonly(
-    home: &Path,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<ReadonlySessionAudit> {
-    use std::sync::atomic::Ordering;
-
-    if !home.exists() {
-        return Ok(ReadonlySessionAudit::default());
-    }
-    let mut audit = ReadonlySessionAudit::default();
-    let mut rollout_entries = Vec::<(PathBuf, bool)>::new();
-    for dirname in SESSION_DIRS {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(audit);
-        }
-        let archived = dirname == "archived_sessions";
-        let mut dir_files = Vec::new();
-        collect_rollout_files_safe(
-            &home.join(dirname),
-            &mut dir_files,
-            &mut audit.linked_session_paths,
-            cancelled,
-        )
-        .with_context(|| format!("扫描会话目录失败：{}", home.join(dirname).display()))?;
-        dir_files.sort();
-        for path in dir_files {
-            rollout_entries.push((path, archived));
-        }
-    }
-
-    let mut jsonl_all_ids = HashSet::<String>::new();
-    let mut jsonl_index_ids = Vec::<String>::new();
-    let index_path = home.join("session_index.jsonl");
-    if let Ok(meta) = fs::symlink_metadata(&index_path) {
-        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
-            audit.linked_session_paths.push(index_path);
-        } else if meta.is_file() {
-            let bytes = fs::read(&index_path)
-                .with_context(|| format!("读取会话索引失败：{}", index_path.display()))?;
-            if let Ok(text) = String::from_utf8(bytes) {
-                for (line_idx, segment) in text.split_inclusive('\n').enumerate() {
-                    let (line, _) = split_line_ending(segment);
-                    if let Some(candidate) = known_candidate(line, line_idx) {
-                        jsonl_all_ids.insert(candidate.id.clone());
-                        jsonl_index_ids.push(candidate.id);
-                        continue;
-                    }
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line)
-                        && let Some(id) = map
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                    {
-                        jsonl_all_ids.insert(id.to_string());
-                        jsonl_index_ids.push(id.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    struct ResolvedRollout {
-        path: PathBuf,
-        archived: bool,
-        session_id: Option<String>,
-        cached_cwd: Option<String>,
-        /// 文件名中的全部会话 ID 与头部记录的会话 ID。Codex 分页历史会把同一会话续写到
-        /// `<会话ID>_<分段ID>` 命名的新文件里，这些分段属于文件名第一个 ID 对应的会话。
-        related_ids: Vec<String>,
-    }
-
-    let mut rollout_ids = HashSet::<String>::new();
-    let mut resolved_rollouts = Vec::<ResolvedRollout>::with_capacity(rollout_entries.len());
-    for (path, archived) in rollout_entries {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(audit);
-        }
-        let filename_id = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(rollout_thread_id_from_filename);
-        let (session_id, cached_cwd) = match filename_id {
-            Some(id) => (Some(id), None),
-            None => read_rollout_header_meta(&path),
-        };
-        if let Some(id) = &session_id {
-            rollout_ids.insert(id.clone());
-        }
-        let mut related_ids = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(uuids_in_name)
-            .unwrap_or_default();
-        if let Some(id) = &session_id
-            && !related_ids.contains(id)
-        {
-            related_ids.push(id.clone());
-        }
-        resolved_rollouts.push(ResolvedRollout {
-            path,
-            archived,
-            session_id,
-            cached_cwd,
-            related_ids,
-        });
-    }
-
-    // 只对「不在 session_index.jsonl 中的 rollout ID」与「找不到 rollout 的索引 ID」合并查询 SQLite。
-    let mut ids_to_check_in_sqlite = HashSet::<String>::new();
-    for item in &resolved_rollouts {
-        if item.related_ids.iter().any(|id| jsonl_all_ids.contains(id)) {
-            continue;
-        }
-        ids_to_check_in_sqlite.extend(item.related_ids.iter().cloned());
-    }
-    for id in &jsonl_index_ids {
-        if !rollout_ids.contains(id) {
-            ids_to_check_in_sqlite.insert(id.clone());
-        }
-    }
-
-    let mut sqlite_known_ids = HashSet::<String>::new();
-    if !ids_to_check_in_sqlite.is_empty()
-        && let Ok(db_paths) = sqlite_paths(home)
-    {
-        for db_path in db_paths {
-            if cancelled.load(Ordering::Relaxed) {
-                return Ok(audit);
-            }
-            if let Ok(meta) = fs::symlink_metadata(&db_path)
-                && crate::fs_util::is_symlink_or_reparse_point(&meta)
-            {
-                audit.linked_session_paths.push(db_path);
-                continue;
-            }
-            let remaining = ids_to_check_in_sqlite
-                .difference(&sqlite_known_ids)
-                .cloned()
-                .collect::<HashSet<_>>();
-            if remaining.is_empty() {
-                break;
-            }
-            if let Ok(scan) = sqlite_thread_ids(&db_path, &remaining) {
-                sqlite_known_ids.extend(scan.ids);
-            }
-        }
-    }
-
-    for item in resolved_rollouts {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(audit);
-        }
-        let is_indexed = item
-            .related_ids
-            .iter()
-            .any(|id| jsonl_all_ids.contains(id) || sqlite_known_ids.contains(id));
-        if is_indexed {
-            continue;
-        }
-        // 头部记录的会话已登记时，该文件是现存会话的历史分段，不是孤立正文。
-        let (header_id, header_cwd) = if item.cached_cwd.is_some() {
-            (item.session_id.clone(), item.cached_cwd.clone())
-        } else {
-            read_rollout_header_meta(&item.path)
-        };
-        if header_id.as_ref().is_some_and(|id| {
-            !item.related_ids.contains(id) && header_registered(home, id, &jsonl_all_ids)
-        }) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&item.path) else {
-            continue;
-        };
-        let session_id = item
-            .session_id
-            .or(header_id)
-            .unwrap_or_else(|| "未知会话标识".to_string());
-        let last_active_ms = meta
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-        audit.orphan_rollouts.push(OrphanRolloutRecord {
-            session_id,
-            project: header_cwd,
-            last_active_ms,
-            file_path: item.path,
-            archived: item.archived,
-            size_bytes: meta.len(),
-        });
-    }
-
-    audit.missing_rollout_index_entries = jsonl_index_ids
-        .into_iter()
-        .filter(|id| !rollout_ids.contains(id) && !sqlite_known_ids.contains(id))
-        .count();
-
-    Ok(audit)
 }
 
 #[cfg(test)]
@@ -1157,9 +737,9 @@ mod tests {
                 .unwrap();
             }
             drop(db);
-            // A newer or externally located state database need not be among
-            // the known paths. An old catalog must not invalidate this history.
-            let newer = Connection::open(home.join("state_6.sqlite")).unwrap();
+            // 外部存放的数据库不在本机扫描范围内，旧目录不能据此证明历史已失效。
+            let external = tempfile::tempdir().unwrap();
+            let newer = Connection::open(external.path().join("state_6.sqlite")).unwrap();
             newer
                 .execute_batch(
                     "CREATE TABLE threads (id TEXT); INSERT INTO threads VALUES ('history-one');",
@@ -1201,6 +781,47 @@ mod tests {
 
         assert!(apply_cleanup_plan(home, plan, 0, false).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), appended);
+    }
+
+    #[test]
+    fn session_safety_segment_and_all_catalogs_preserve_live_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        fs::create_dir(home.join("sessions")).unwrap();
+        fs::create_dir(home.join("sqlite")).unwrap();
+        let parent = "019eacb3-52e5-7b92-bf68-1108f0b4154c";
+        let segment = "019eacb3-52e5-7b92-bf68-1108f0b4154d";
+        fs::write(
+            home.join(format!("sessions/rollout-{parent}_{segment}.jsonl")),
+            format!(r#"{{"type":"session_meta","payload":{{"id":"{segment}"}}}}"#),
+        )
+        .unwrap();
+        for (path, id) in [
+            ("state_5.sqlite", "old"),
+            ("state_7.sqlite", "NEW"),
+            ("sqlite/state_6.db", "nested"),
+        ] {
+            let db = Connection::open(home.join(path)).unwrap();
+            db.execute_batch("CREATE TABLE threads(id TEXT)").unwrap();
+            db.execute("INSERT INTO threads VALUES (?)", [id]).unwrap();
+        }
+        let index = home.join("session_index.jsonl");
+        let expected = [
+            &parent.to_ascii_uppercase(),
+            segment,
+            "old",
+            "new",
+            "NESTED",
+        ]
+        .map(|id| index_line(id, "keep"))
+        .join("\n");
+        fs::write(
+            &index,
+            format!("{expected}\n{}\n", index_line("gone", "drop")),
+        )
+        .unwrap();
+        assert_eq!(cleanup(home).unwrap().pruned_entries, 1);
+        assert_eq!(fs::read_to_string(index).unwrap(), format!("{expected}\n"));
     }
 
     #[test]

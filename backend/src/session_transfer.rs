@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -225,7 +225,7 @@ pub fn start_export_transfer(home: &Path, session_id: &str) -> Result<SessionExp
                 SESSION_TRANSFER_MAX_BYTES
                     .min(SESSION_TRANSFER_TOTAL_MAX_BYTES.saturating_sub(usage.bytes)),
             );
-            write_session_bundle(&mut writer, &source.thread, &source.rollout_path)?;
+            write_session_bundle(&mut writer, &source)?;
             writer
                 .flush()
                 .with_context(|| format!("刷新会话导出临时文件失败：{}", path.display()))?;
@@ -320,6 +320,7 @@ pub fn append_import_transfer_chunk(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .context("会话导入分块不是有效的 Base64")?;
+    anyhow::ensure!(!bytes.is_empty(), "会话导入分块不能为空");
     if bytes.len() > SESSION_TRANSFER_CHUNK_BYTES {
         anyhow::bail!("会话导入分块超过大小限制");
     }
@@ -813,11 +814,69 @@ fn insert_thread(
     Ok(())
 }
 
-fn write_session_bundle(
-    writer: &mut impl Write,
-    thread: &Map<String, Value>,
-    rollout_path: &Path,
-) -> Result<()> {
+#[derive(Default)]
+struct RolloutIdentity {
+    seen_owner: bool,
+    ancestors: HashSet<String>,
+}
+
+impl RolloutIdentity {
+    // 分支会先写本会话头部，再重放已声明的祖先记录，最后可能再次写本会话头部。
+    fn observe(&mut self, record: &Value, owner: &str) -> Result<bool> {
+        if record["type"] != "session_meta" {
+            self.require_owner()?;
+            return Ok(false);
+        }
+        let payload = &record["payload"];
+        let id = payload
+            .get("id")
+            .or_else(|| payload.get("session_id"))
+            .and_then(Value::as_str)
+            .context("会话元数据缺少 ID")?;
+        anyhow::ensure!(
+            id == owner || self.ancestors.contains(id),
+            "会话元数据 ID 与索引不一致"
+        );
+        if let Some(thread) = payload.get("thread_id") {
+            anyhow::ensure!(thread.as_str() == Some(id), "会话元数据身份字段不一致");
+        }
+        let parent = payload.get("parent_thread_id").filter(|v| !v.is_null());
+        let spawn = payload
+            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+            .filter(|v| !v.is_null());
+        if let Some(session) = payload.get("session_id")
+            && session.as_str() != Some(id)
+        {
+            // 子代理的 session_id 可以指向父会话。
+            anyhow::ensure!(
+                parent.or(spawn) == Some(session) && spawn.is_none_or(|p| p == session),
+                "会话元数据身份字段不一致"
+            );
+        }
+        for value in [parent, spawn, payload.get("forked_from_id")]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_null())
+        {
+            let ancestor = value
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .context("无效的父会话 ID")?;
+            self.ancestors.insert(ancestor.to_owned());
+        }
+        self.seen_owner |= id == owner;
+        Ok(id == owner)
+    }
+
+    fn require_owner(&self) -> Result<()> {
+        anyhow::ensure!(self.seen_owner, "会话数据缺少本会话的 session_meta 记录");
+        Ok(())
+    }
+}
+
+fn write_session_bundle(writer: &mut impl Write, source: &SessionExportSource) -> Result<()> {
+    let thread = &source.thread;
+    let rollout_path = &source.rollout_path;
     writer.write_all(b"{\"format\":")?;
     serde_json::to_writer(&mut *writer, SESSION_BUNDLE_FORMAT)?;
     write!(
@@ -833,8 +892,7 @@ fn write_session_bundle(
     let mut reader = BufReader::new(file.take(SESSION_TRANSFER_MAX_BYTES + 1));
     let mut total = 0_u64;
     let mut line = String::new();
-    let mut found_session_meta = false;
-    let mut records = 0usize;
+    let mut identity = RolloutIdentity::default();
     loop {
         line.clear();
         if reader
@@ -849,12 +907,11 @@ fn write_session_bundle(
         if !line.trim().is_empty() {
             let value: Value =
                 serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-            found_session_meta |= value.get("type").and_then(Value::as_str) == Some("session_meta");
-            records += 1;
+            identity.observe(&value, &source.session_id)?;
         }
         write_json_string_content(writer, &line)?;
     }
-    validate_rollout_summary(records, found_session_meta)?;
+    identity.require_owner()?;
     writer.write_all(b"\"}")?;
     Ok(())
 }
@@ -936,8 +993,7 @@ fn rewrite_rollout_reader_to(
     project_path: &str,
     provider_id: &str,
 ) -> Result<()> {
-    let mut found_session_meta = false;
-    let mut records = 0usize;
+    let mut identity = RolloutIdentity::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -959,22 +1015,26 @@ fn rewrite_rollout_reader_to(
         }
         let mut value: Value =
             serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-        replace_exact_string(&mut value, original_id, session_id);
-        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            found_session_meta = true;
-            if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-                payload.insert("cwd".to_string(), Value::String(project_path.to_string()));
-                payload.insert(
-                    "model_provider".to_string(),
-                    Value::String(provider_id.to_string()),
-                );
+        let current = identity.observe(&value, original_id)?;
+        if current || value["type"] != "session_meta" {
+            // 消息和工具输出可能恰好等于原会话 ID，只更新记录自身的身份字段。
+            for field in ["thread_id", "session_id"] {
+                if value["payload"][field].as_str() == Some(original_id) {
+                    value["payload"][field] = Value::String(session_id.to_string());
+                }
             }
         }
-        records += 1;
+        if current {
+            if value["payload"].get("id").is_some() {
+                value["payload"]["id"] = Value::String(session_id.to_string());
+            }
+            value["payload"]["cwd"] = Value::String(project_path.to_string());
+            value["payload"]["model_provider"] = Value::String(provider_id.to_string());
+        }
         serde_json::to_writer(&mut *writer, &value)?;
         writer.write_all(b"\n")?;
     }
-    validate_rollout_summary(records, found_session_meta)
+    identity.require_owner()
 }
 
 fn read_session_bundle_metadata<R: BufRead>(reader: &mut R) -> Result<SessionBundleMetadata> {
@@ -1192,33 +1252,6 @@ impl<R: Read> Read for JsonStringReader<R> {
 
 fn invalid_json_string(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-}
-
-fn replace_exact_string(value: &mut Value, old: &str, new: &str) {
-    match value {
-        Value::String(current) if current == old => *current = new.to_string(),
-        Value::Array(items) => {
-            for item in items {
-                replace_exact_string(item, old, new);
-            }
-        }
-        Value::Object(object) => {
-            for child in object.values_mut() {
-                replace_exact_string(child, old, new);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn validate_rollout_summary(records: usize, found_session_meta: bool) -> Result<()> {
-    if records == 0 {
-        anyhow::bail!("会话数据为空");
-    }
-    if !found_session_meta {
-        anyhow::bail!("会话数据缺少 session_meta 记录");
-    }
-    Ok(())
 }
 
 fn import_transfer_lock(transfer_id: &str) -> Result<Arc<Mutex<()>>> {
@@ -2245,20 +2278,119 @@ mod tests {
     }
 
     #[test]
-    fn session_meta_record_with_a_non_object_payload_remains_valid() {
+    fn session_safety_export_checks_identity() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        create_thread_db(home, "child", home, "测试");
+        let plain = home.join("sessions/rollout-child.jsonl");
+        let packed = plain.with_extension("jsonl.zst");
+        let owner =
+            json!({"type":"session_meta","payload":{"id":"child","forked_from_id":"parent"}});
+        let other = json!({"type":"session_meta","payload":{"id":"other"}});
+        for data in [
+            other.to_string(),
+            format!("{owner}\n{other}"),
+            json!({"type":"session_meta","payload":{"id":"child","session_id":"other"}})
+                .to_string(),
+        ] {
+            fs::write(&plain, &data).unwrap();
+            assert!(start_export_transfer(home, "child").is_err());
+            fs::remove_file(&plain).unwrap();
+            fs::write(&packed, zstd::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
+            assert!(start_export_transfer(home, "child").is_err());
+            fs::remove_file(&packed).unwrap();
+            assert_eq!(
+                fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn session_safety_legacy_header_checks_session_id() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        create_thread_db(home, "old", home, "测试");
+        let path = home.join("sessions/rollout-old.jsonl");
+        let data = json!({"type":"session_meta","payload":{"session_id":"old"}}).to_string();
+        fs::write(&path, &data).unwrap();
+        export_via_chunks(home, "old");
+        let mut out = vec![];
+        rewrite_rollout_to(&mut out, &data, "old", "copy", "/project", "relay").unwrap();
+        let meta: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(meta["payload"]["session_id"], "copy");
+        assert!(rewrite_rollout_to(&mut out, &data, "other", "copy", "/project", "relay").is_err());
+    }
+
+    #[test]
+    fn session_safety_import_preserves_ancestors() {
+        let owner = json!({"type":"session_meta","payload":{
+            "id":"child","thread_id":"child","session_id":"parent",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}
+        }});
+        let parent = json!({"type":"session_meta","payload":{
+            "id":"parent","forked_from_id":"root","model_provider":"original","cwd":"/parent"
+        }});
+        let root = json!({"type":"session_meta","payload":{"id":"root","cwd":"/root"}});
+        let history = json!({"type":"event_msg","payload":{"type":"user_message","message":"child","thread_id":"root"}});
         let mut output = Vec::new();
         rewrite_rollout_to(
             &mut output,
-            "{\"type\":\"session_meta\",\"payload\":null}\n",
-            "old-session",
-            "new-session",
-            "/tmp/project",
-            "provider",
+            &format!("{owner}\n{parent}\n{root}\n{history}\n{owner}\n"),
+            "child",
+            "copy",
+            "/project",
+            "relay",
         )
         .unwrap();
+        let records = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records[1], parent);
+        assert_eq!(records[2], root);
+        assert_eq!(records[3], history);
+        for record in [&records[0], &records[4]] {
+            let payload = &record["payload"];
+            assert_eq!(payload["id"], "copy");
+            assert_eq!(payload["thread_id"], "copy");
+            assert_eq!(payload["session_id"], "parent");
+            assert_eq!(payload["source"], owner["payload"]["source"]);
+            assert_eq!(payload["model_provider"], "relay");
+            assert_eq!(payload["cwd"], "/project");
+        }
+    }
+
+    #[test]
+    fn session_safety_empty_chunk_is_rejected() {
+        let dir = tempdir().unwrap();
+        let transfer = start_import_transfer(dir.path()).unwrap();
+        assert!(append_import_transfer_chunk(dir.path(), &transfer.transfer_id, 0, "").is_err());
         assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "{\"type\":\"session_meta\",\"payload\":null}\n"
+            append_import_transfer_chunk(dir.path(), &transfer.transfer_id, 0, "YQ==")
+                .unwrap()
+                .next_offset,
+            1
+        );
+        abort_import_transfer(dir.path(), &transfer.transfer_id).unwrap();
+    }
+
+    #[test]
+    fn session_safety_import_requires_identity() {
+        let mut output = Vec::new();
+        assert!(
+            rewrite_rollout_to(
+                &mut output,
+                "{\"type\":\"session_meta\",\"payload\":null}\n",
+                "old-session",
+                "new-session",
+                "/tmp/project",
+                "provider",
+            )
+            .is_err()
         );
     }
 
