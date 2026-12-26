@@ -12,8 +12,9 @@ use super::webhooks::{
     start_waiting_webhook_watcher, stop_waiting_webhook_watcher, webhook_watcher_should_run,
 };
 use super::{
-    AppState, RestartInProgressGuard, ScheduledRestart, make_bridge_handler,
-    prepare_routes_for_current_launch, runtime_requires_restart, sync_provider_models_for_launch,
+    AppState, RestartInProgressGuard, ScheduledRestart, has_saved_third_party_model_list,
+    make_bridge_handler, prepare_routes_for_current_launch, runtime_requires_restart,
+    spawn_background_startup_model_sync, sync_provider_models_for_launch,
 };
 use crate::channel_launch_choice::{self, Choice, Conflict};
 use crate::codex_config::codex_home;
@@ -535,9 +536,13 @@ async fn launch_codey_inner_locked_with_channel_choice(
         .await
         .map_err(anyhow::Error::msg)?;
     let routes_ms = routes_started.elapsed().as_millis() as u64;
-    // 每次启动都向 API Key provider 拉取模型清单，新模型随启动出现；失败或超时沿用已保存的清单。
+    // 已有本地清单的第三方 provider 先启动再后台同步；尚无本地清单时启动前拉取。
     super::ensure_default_route_imported(state).await;
-    let config = sync_provider_models_for_launch(state, true).await;
+    let defer_third_party_model_sync = {
+        let current = state.config.read().await;
+        has_saved_third_party_model_list(&current)
+    };
+    let config = sync_provider_models_for_launch(state, !defer_third_party_model_sync).await;
     let model_sync_ms = routes_started.elapsed().as_millis() as u64 - routes_ms;
     let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
         "launcher.prelaunch_timings",
@@ -546,6 +551,7 @@ async fn launch_codey_inner_locked_with_channel_choice(
             "restorePreparationMs": restore_preparation_ms,
             "prepareRoutesMs": routes_ms,
             "modelSyncMs": model_sync_ms,
+            "modelSyncDeferred": defer_third_party_model_sync,
             "totalMs": launch_started.elapsed().as_millis() as u64,
         }),
     );
@@ -637,6 +643,9 @@ async fn launch_codey_inner_locked_with_channel_choice(
     ));
     *state.startup_error.write().await = None;
     super::config_apply::confirm_launch(state, &config).await;
+    if defer_third_party_model_sync {
+        spawn_background_startup_model_sync(Arc::clone(state), runtime_generation);
+    }
     Ok(json!({"status":"running"}))
 }
 

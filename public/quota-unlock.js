@@ -167,9 +167,11 @@
       const origSend = ws.send.bind(ws);
       ws.send = function (data) {
         try {
-          if (typeof data === "string" && data.includes('"method"')) {
+          if (typeof data === "string" && data.includes("account/rateLimits/read")) {
             const m = nativeParse(data);
-            if (m && typeof m === "object" && m.method && m.id != null) pending.set(m.id, m.method);
+            if (m && typeof m === "object" && m.method === "account/rateLimits/read" && m.id != null) {
+              pending.set(m.id, m.method);
+            }
           }
         } catch {}
         return origSend(data);

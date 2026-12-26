@@ -75,6 +75,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// 同时在页面里改写的资产数：每份改写都要在内存里持有数倍于 bundle 的副本。
 const MAX_CONCURRENT_PATCHES: usize = 2;
+const SESSION_DETACHED_ERROR: &str = "session detached";
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 static SERVICE: OnceLock<Mutex<Option<ServiceHandle>>> = OnceLock::new();
 
@@ -455,6 +456,13 @@ impl ServiceContext {
             .map(|page| page.stats)
     }
 
+    fn has_session(&self, session_id: &str) -> bool {
+        self.pages
+            .lock()
+            .expect("patch page registry poisoned")
+            .contains_key(session_id)
+    }
+
     fn patch_object_slot(
         &self,
         session_id: &str,
@@ -750,7 +758,11 @@ fn named_asset_name(name: &str, prefixes: &[&str]) -> bool {
 }
 
 type CommandResult = Result<Value, String>;
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<CommandResult>>>>;
+struct PendingCommand {
+    session_id: Option<String>,
+    respond: oneshot::Sender<CommandResult>,
+}
+type Pending = Arc<Mutex<HashMap<u64, PendingCommand>>>;
 
 /// 浏览器端点上的命令通道；会话级命令带扁平化 sessionId。
 #[derive(Clone)]
@@ -818,7 +830,13 @@ impl BrowserConnection {
         self.pending
             .lock()
             .expect("patch command registry poisoned")
-            .insert(id, respond);
+            .insert(
+                id,
+                PendingCommand {
+                    session_id: session_id.map(str::to_string),
+                    respond,
+                },
+            );
         if self
             .outgoing
             .send(Self::frame(id, method, params, session_id))
@@ -841,6 +859,29 @@ impl BrowserConnection {
                     .remove(&id);
                 bail!("CDP command {method} timed out")
             }
+        }
+    }
+
+    /// 会话已断开时立即失败其全部在途命令，避免死会话占满并发名额直到命令超时。
+    fn fail_session(&self, session_id: &str) {
+        let detached: Vec<PendingCommand> = {
+            let mut pending = self
+                .pending
+                .lock()
+                .expect("patch command registry poisoned");
+            let ids: Vec<u64> = pending
+                .iter()
+                .filter(|(_, command)| command.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id))
+                .collect()
+        };
+        for command in detached {
+            let _ = command
+                .respond
+                .send(Err(SESSION_DETACHED_ERROR.to_string()));
         }
     }
 
@@ -954,13 +995,13 @@ where
                     continue;
                 };
                 if let Some(id) = payload.get("id").and_then(Value::as_u64) {
-                    let respond = connection
+                    let command = connection
                         .pending
                         .lock()
                         .expect("patch command registry poisoned")
                         .remove(&id);
-                    if let Some(respond) = respond {
-                        let _ = respond.send(match payload.get("error") {
+                    if let Some(command) = command {
+                        let _ = command.respond.send(match payload.get("error") {
                             Some(error) => Err(error.to_string()),
                             None => Ok(payload),
                         });
@@ -977,8 +1018,10 @@ where
         .lock()
         .expect("patch command registry poisoned")
         .drain()
-        .for_each(|(_, respond)| {
-            let _ = respond.send(Err("patch service closed".to_string()));
+        .for_each(|(_, command)| {
+            let _ = command
+                .respond
+                .send(Err("patch service closed".to_string()));
         });
     tasks.shutdown().await;
     drop(connection);
@@ -1077,6 +1120,7 @@ fn dispatch_event(
                     .lock()
                     .expect("patch page registry poisoned")
                     .remove(session_id);
+                connection.fail_session(session_id);
             }
         }
         "Fetch.requestPaused" => {
@@ -1215,7 +1259,9 @@ async fn on_request_paused(
             .await
         {
             log_patch_skip(url, format!("startup asset: {error:#}"));
-            pass_through();
+            if context.has_session(&session_id) {
+                pass_through();
+            }
         }
         return;
     }
@@ -1253,6 +1299,9 @@ async fn on_request_paused(
             pass_through();
             return;
         };
+        if !context.has_session(&session_id) {
+            return;
+        }
         match context.cache.load(url).await {
             Some(CachedAsset::Patched(asset)) => {
                 let mut params = json!({
@@ -1274,7 +1323,9 @@ async fn on_request_paused(
                     Err(error) => {
                         log_patch_skip(url, format!("fulfill cached: {error:#}"));
                         context.update_page(&session_id, |stats| stats.skipped += 1);
-                        pass_through();
+                        if context.has_session(&session_id) {
+                            pass_through();
+                        }
                     }
                 }
             }
@@ -1295,7 +1346,9 @@ async fn on_request_paused(
                 if let Err(error) = intercept {
                     log_patch_skip(url, format!("interceptResponse: {error:#}"));
                     context.update_page(&session_id, |stats| stats.skipped += 1);
-                    pass_through();
+                    if context.has_session(&session_id) {
+                        pass_through();
+                    }
                 }
             }
         }
@@ -1310,6 +1363,9 @@ async fn on_request_paused(
         pass_through();
         return;
     };
+    if !context.has_session(&session_id) {
+        return;
+    }
     let headers = fresh_response_headers(
         params["responseHeaders"]
             .as_array()
@@ -1333,7 +1389,9 @@ async fn on_request_paused(
             if let Err(error) = fulfilled {
                 log_patch_skip(url, format!("fulfillRequest: {error:#}"));
                 context.update_page(&session_id, |stats| stats.skipped += 1);
-                pass_through();
+                if context.has_session(&session_id) {
+                    pass_through();
+                }
                 return;
             }
             context.update_page(&session_id, |stats| stats.patched += 1);
@@ -1367,7 +1425,9 @@ async fn on_request_paused(
             drop(permit);
             log_patch_skip(url, format!("{error:#}"));
             context.update_page(&session_id, |stats| stats.skipped += 1);
-            pass_through();
+            if context.has_session(&session_id) {
+                pass_through();
+            }
         }
     }
 }
@@ -1457,6 +1517,26 @@ fn parse_patch_outcome(mut response: Value) -> Result<PatchOutcome> {
     serde_json::from_value(outcome_value).context("补丁求值结果格式无效")
 }
 
+fn should_retry_reused_patch(
+    context: &ServiceContext,
+    session_id: &str,
+    first_result: &Result<PatchOutcome>,
+) -> bool {
+    if !context.has_session(session_id) {
+        return false;
+    }
+    match first_result {
+        Ok(outcome) => !outcome.installed,
+        Err(error) => {
+            let message = format!("{error:#}");
+            !message.contains(SESSION_DETACHED_ERROR)
+                && !message.contains("timed out")
+                && !message.contains("补丁服务连接已关闭")
+                && !message.contains("patch service closed")
+        }
+    }
+}
+
 /// 读取暂停响应的正文并在请求它的页面里跑补丁入口。`Ok(None)` 表示补丁确认
 /// 不需要改写；页面里没装上入口或求值失败返回错误，结果不进缓存。
 async fn patch_response(
@@ -1495,7 +1575,7 @@ async fn patch_response(
         .and_then(parse_patch_outcome);
     let outcome = match first_attempt {
         Ok(outcome) if outcome.installed => outcome,
-        first_result if reused => {
+        first_result if reused && should_retry_reused_patch(context, session_id, &first_result) => {
             // 页面重载或执行上下文切换后缓存的 objectId 可能失效，重装入口后重试一次。
             let stale = call_params["objectId"].as_str().map(str::to_string);
             let (fresh_id, _) =

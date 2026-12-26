@@ -59,7 +59,6 @@ const STATE_ERROR_GRACE_MILLIS: u64 = 10 * 60 * 1000;
 const UNAVAILABLE_STATUS_GRACE_MILLIS: u64 = 30 * 1000;
 const UNAVAILABLE_STATUS_SINCE_FILE: &str = "unavailable-status-since.state";
 const PENDING_INIT_OBSERVED_FILE: &str = "pending-init-observed.state";
-const CHILD_TOOL_IN_FLIGHT_PREFIX: &str = "child-tool-in-flight-";
 const STATE_ERROR_SINCE_FILE: &str = "state-error-since.state";
 const PROTOCOL_HEALTH_FILE: &str = "protocol-health.json";
 const PROTOCOL_HEALTH_SCHEMA_VERSION: u32 = 1;
@@ -121,12 +120,15 @@ struct RuntimeSubagentAttestation {
     role: String,
     model: String,
     reasoning_effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transcript_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ObservedRuntimeSubagentSelection {
     model: String,
     reasoning_effort: String,
+    transcript_path: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -369,12 +371,6 @@ fn handle_hook_for_runtime_at(
                 )?;
                 if should_remove {
                     remove_active_marker(state_root, runtime_id, &input.session_id, agent_id)?;
-                    clear_child_tool_in_flight(
-                        state_root,
-                        runtime_id,
-                        &input.session_id,
-                        agent_id,
-                    )?;
                     if active_agent_count_for_runtime(state_root, runtime_id, &input.session_id)?
                         == 0
                     {
@@ -713,6 +709,7 @@ fn runtime_subagent_attestation_denial(
         role: role.to_string(),
         model: observed.model,
         reasoning_effort: observed.reasoning_effort,
+        transcript_path: Some(observed.transcript_path),
     };
     let bytes = serde_json::to_vec(&attestation).context("序列化子代理运行配置证明失败")?;
     crate::fs_util::atomic_write_private_with_parent(&attestation_path, &bytes)
@@ -740,16 +737,23 @@ fn cached_runtime_subagent_attestation_matches(
     )
 }
 
+fn runtime_subagent_attestation_path_from_hash(
+    session_dir: &Path,
+    runtime_id: &str,
+    agent_id_hash: &str,
+) -> PathBuf {
+    session_dir.join(format!(
+        "{}{RUNTIME_SUBAGENT_ATTESTATION_PREFIX}{agent_id_hash}.json",
+        runtime_marker_prefix(runtime_id)
+    ))
+}
+
 fn runtime_subagent_attestation_path(
     session_dir: &Path,
     runtime_id: &str,
     agent_id: &str,
 ) -> PathBuf {
-    session_dir.join(format!(
-        "{}{RUNTIME_SUBAGENT_ATTESTATION_PREFIX}{}.json",
-        runtime_marker_prefix(runtime_id),
-        hash_component(agent_id)
-    ))
+    runtime_subagent_attestation_path_from_hash(session_dir, runtime_id, &hash_component(agent_id))
 }
 
 fn observed_runtime_subagent_selection(
@@ -823,6 +827,7 @@ fn observed_runtime_subagent_selection(
         let candidate = ObservedRuntimeSubagentSelection {
             model,
             reasoning_effort: reasoning_effort.to_ascii_lowercase(),
+            transcript_path: canonical_transcript.clone(),
         };
         if observed
             .as_ref()
@@ -985,7 +990,6 @@ fn pre_tool_use_output(
             )? {
                 return Ok(pre_tool_reason_denial(&reason));
             }
-            note_allowed_child_tool(state_root, runtime_id, &input.session_id, agent_id, now_ms)?;
             return Ok(json!({}));
         }
         return Ok(subagent_identity_missing_denial());
@@ -1227,11 +1231,6 @@ fn post_tool_use_output(
     now_ms: u64,
 ) -> Result<Value> {
     if input_has_subagent_context(input) {
-        if input.tool_name.is_some()
-            && let Some(agent_id) = nonempty(input.agent_id.as_deref())
-        {
-            clear_child_tool_in_flight(state_root, runtime_id, &input.session_id, agent_id)?;
-        }
         return Ok(json!({}));
     }
     let Some(tool_name) = input.tool_name.as_deref() else {
@@ -1522,73 +1521,103 @@ fn stop_output(
     Ok(stop_continuation(active, protocol_issue.as_deref()))
 }
 
-fn note_allowed_child_tool(
-    state_root: &Path,
-    runtime_id: &str,
-    session_id: &str,
-    agent_id: &str,
-    now_ms: u64,
-) -> Result<()> {
-    let session_dir = session_state_dir(state_root, session_id);
-    let path = session_auxiliary_path(
-        &session_dir,
-        runtime_id,
-        &child_tool_in_flight_file_name(agent_id),
-    );
-    write_observation_timestamp(&session_dir, &path, now_ms)
-}
-
-fn clear_child_tool_in_flight(
-    state_root: &Path,
-    runtime_id: &str,
-    session_id: &str,
-    agent_id: &str,
-) -> Result<()> {
-    remove_session_auxiliary_file(
-        state_root,
-        runtime_id,
-        session_id,
-        &child_tool_in_flight_file_name(agent_id),
-    )
-}
-
-fn child_tool_in_flight_file_name(agent_id: &str) -> String {
-    format!(
-        "{CHILD_TOOL_IN_FLIGHT_PREFIX}{}.state",
-        hash_component(agent_id)
-    )
-}
-
 fn any_child_tool_in_flight(state_root: &Path, runtime_id: &str, session_id: &str) -> Result<bool> {
     let session_dir = session_state_dir(state_root, session_id);
-    let prefix = format!(
-        "{}{CHILD_TOOL_IN_FLIGHT_PREFIX}",
-        runtime_marker_prefix(runtime_id)
-    );
-    let entries = match fs::read_dir(&session_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "读取 Codex 子代理门禁会话状态失败：{}",
-                    session_dir.display()
-                )
-            });
+    let active_hashes = active_marker_hashes_for_runtime(state_root, runtime_id, session_id)?;
+    let expected_runtime_hash = hash_component(runtime_id);
+    for agent_id_hash in active_hashes {
+        let attestation_path =
+            runtime_subagent_attestation_path_from_hash(&session_dir, runtime_id, &agent_id_hash);
+        let bytes = match read_optional_runtime_policy_file(&attestation_path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => return Ok(true),
+        };
+        let Ok(attestation) = serde_json::from_slice::<RuntimeSubagentAttestation>(&bytes) else {
+            return Ok(true);
+        };
+        if attestation.schema_version != RUNTIME_SUBAGENT_ATTESTATION_SCHEMA_VERSION
+            || attestation.runtime_id_hash != expected_runtime_hash
+            || attestation.agent_id_hash != agent_id_hash
+        {
+            return Ok(true);
         }
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "读取 Codex 子代理门禁会话状态失败：{}",
-                session_dir.display()
-            )
-        })?;
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let Some(transcript_path) = attestation.transcript_path.as_deref() else {
+            return Ok(true);
+        };
+        if child_rollout_has_in_flight_tool(transcript_path) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn child_rollout_has_in_flight_tool(transcript_path: &Path) -> bool {
+    let Ok(resolved) = crate::rollout_file::resolve(transcript_path) else {
+        return true;
+    };
+    let Ok(window) =
+        crate::rollout_file::read_window(&resolved, 0, MAX_RUNTIME_ATTESTATION_TRANSCRIPT_BYTES)
+    else {
+        return true;
+    };
+    rollout_tail_has_in_flight_tool(window.tail_records())
+}
+
+fn rollout_tail_has_in_flight_tool(records: &[u8]) -> bool {
+    let mut saw_record = false;
+    let mut in_flight_calls = std::collections::HashSet::<String>::new();
+    for line in records.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            return true;
+        };
+        saw_record = true;
+        let Some(payload) = record.get("payload").and_then(Value::as_object) else {
+            continue;
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("response_item") => match payload.get("type").and_then(Value::as_str) {
+                Some("function_call" | "custom_tool_call") => {
+                    let Some(call_id) = json_nonempty_string(payload, &["call_id"]) else {
+                        return true;
+                    };
+                    in_flight_calls.insert(call_id);
+                }
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    if let Some(call_id) = json_nonempty_string(payload, &["call_id"]) {
+                        in_flight_calls.remove(&call_id);
+                    }
+                }
+                Some("local_shell_call") => {
+                    let Some(call_id) = json_nonempty_string(payload, &["call_id", "id"]) else {
+                        return true;
+                    };
+                    if matches!(
+                        payload.get("status").and_then(Value::as_str),
+                        Some("completed" | "incomplete")
+                    ) {
+                        in_flight_calls.remove(&call_id);
+                    } else {
+                        in_flight_calls.insert(call_id);
+                    }
+                }
+                _ => {}
+            },
+            Some("event_msg")
+                if matches!(
+                    payload.get("type").and_then(Value::as_str),
+                    Some("task_complete" | "turn_aborted")
+                ) =>
+            {
+                in_flight_calls.clear();
+            }
+            _ => {}
+        }
+    }
+    !saw_record || !in_flight_calls.is_empty()
 }
 
 // Recover only observed initialization or collaboration failures. Elapsed task
@@ -1646,7 +1675,7 @@ fn recover_root_active_state(
             PENDING_INIT_GRACE_MILLIS,
         )?;
     // An unavailable status tool does not stop an already-running child tool.
-    let child_tool_running = any_child_tool_in_flight(state_root, runtime_id, &input.session_id)?;
+    // Only read active child rollout tails once a recovery grace has elapsed.
     let status_unavailable = observation_elapsed_if_present(
         state_root,
         runtime_id,
@@ -1655,7 +1684,9 @@ fn recover_root_active_state(
         now_ms,
         UNAVAILABLE_STATUS_GRACE_MILLIS,
     )?;
-    if !child_tool_running && (status_unavailable || legacy_pending_init_elapsed) {
+    if (status_unavailable || legacy_pending_init_elapsed)
+        && !any_child_tool_in_flight(state_root, runtime_id, &input.session_id)?
+    {
         crate::subagent_orchestrator::recover_active_reservations(
             state_root,
             runtime_id,

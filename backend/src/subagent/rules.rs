@@ -536,6 +536,17 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClass {
     }
 }
 
+const COLLABORATION_NAMESPACES: &[&str] = &["agents", "collaboration"];
+const COLLABORATION_SEPARATORS: &[&str] = &[".", "/", "::", "__", ""];
+#[cfg(test)]
+const POST_TOOL_USE_COLLABORATION_TOOLS: &[&str] = &[
+    "spawn_agent",
+    "wait_agent",
+    "list_agents",
+    "agent_status",
+    "followup_task",
+    "interrupt_agent",
+];
 const COLLABORATION_TOOLS: &[&str] = &[
     "agent",
     "spawn_agent",
@@ -546,14 +557,23 @@ const COLLABORATION_TOOLS: &[&str] = &[
     "followup_task",
     "interrupt_agent",
 ];
+const WAIT_FUNCTION_ALIASES: &[&str] = &[
+    "functions.wait",
+    "functions/wait",
+    "functions:wait",
+    "functions__wait",
+    "functions_wait",
+];
+
+pub(crate) const POST_TOOL_HOOK_MATCHER: &str = r"^(?i:(?:(?:agents|collaboration)(?:\.|/|::|__)?)?(?:spawn_agent|wait_agent|list_agents|agent_status|followup_task|interrupt_agent)|functions(?:\.|/|:|__|_)wait)$";
 
 /// Codey 配置的 `agents` 与 Codex 固定的 `collaboration` 命名空间都归一到协作工具短名。
 fn collaboration_tool_name(normalized: &str) -> Option<&'static str> {
-    let bare = ["agents", "collaboration"]
+    let bare = COLLABORATION_NAMESPACES
         .iter()
         .find_map(|namespace| {
             let rest = normalized.strip_prefix(namespace)?;
-            [".", "/", "::", "__", ""]
+            COLLABORATION_SEPARATORS
                 .iter()
                 .find_map(|separator| rest.strip_prefix(separator))
                 .filter(|rest| COLLABORATION_TOOLS.contains(rest))
@@ -570,9 +590,10 @@ pub(crate) fn normalize_tool_name(tool_name: &str) -> String {
     if let Some(tool) = collaboration_tool_name(&normalized) {
         return tool.to_string();
     }
+    if WAIT_FUNCTION_ALIASES.contains(&normalized.as_str()) {
+        return "wait_agent".to_string();
+    }
     let canonical = match normalized.as_str() {
-        "functions.wait" | "functions/wait" | "functions:wait" | "functions__wait"
-        | "functions_wait" => Some("wait_agent"),
         "apply_patch" | "functions.apply_patch" => Some("apply_patch"),
         "replace" | "mcp__codey_fastctx__replace" => Some("replace"),
         "write_file" => Some("write_file"),
@@ -996,5 +1017,49 @@ mod tests {
                 "{tool}"
             );
         }
+    }
+
+    #[test]
+    fn post_tool_hook_matcher_matches_shared_collaboration_constants() {
+        assert!(!POST_TOOL_USE_COLLABORATION_TOOLS.contains(&"agent"));
+        assert!(!POST_TOOL_USE_COLLABORATION_TOOLS.contains(&"send_message"));
+        for tool in POST_TOOL_USE_COLLABORATION_TOOLS {
+            assert!(COLLABORATION_TOOLS.contains(tool), "{tool}");
+            for namespace in COLLABORATION_NAMESPACES {
+                for separator in COLLABORATION_SEPARATORS {
+                    assert_eq!(
+                        normalize_tool_name(&format!("{namespace}{separator}{tool}")),
+                        *tool
+                    );
+                }
+            }
+        }
+        assert!(COLLABORATION_SEPARATORS.contains(&""));
+        let non_empty_separators = COLLABORATION_SEPARATORS
+            .iter()
+            .filter(|separator| !separator.is_empty())
+            .map(|separator| separator.replace('.', r"\."))
+            .collect::<Vec<_>>()
+            .join("|");
+        let wait_separators = WAIT_FUNCTION_ALIASES
+            .iter()
+            .map(|alias| {
+                assert_eq!(normalize_tool_name(alias), "wait_agent", "{alias}");
+                alias
+                    .strip_prefix("functions")
+                    .and_then(|rest| rest.strip_suffix("wait"))
+                    .expect("wait alias must match functions<sep>wait")
+                    .replace('.', r"\.")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let expected = format!(
+            "^(?i:(?:(?:{})(?:{})?)?(?:{})|functions(?:{})wait)$",
+            COLLABORATION_NAMESPACES.join("|"),
+            non_empty_separators,
+            POST_TOOL_USE_COLLABORATION_TOOLS.join("|"),
+            wait_separators,
+        );
+        assert_eq!(POST_TOOL_HOOK_MATCHER, expected);
     }
 }

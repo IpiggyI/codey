@@ -1604,3 +1604,160 @@ fn prune_preserves_in_flight_temp_files_for_current_tag_only() {
         .collect();
     assert_eq!(left, [fresh_temp]);
 }
+
+#[tokio::test]
+async fn detaching_a_session_immediately_fails_in_flight_patch_and_releases_slots_for_next_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start(temp.path()).await;
+    service.answer_startup(json!([])).await;
+    service.attach_page("s1", "main", "", true).await;
+    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
+    service.attach_page("s2", "next", "", true).await;
+    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
+
+    let url1 = "app://-/assets/async/101010.aaaaaaaa.js";
+    let url2 = "app://-/assets/async/202020.bbbbbbbb.js";
+    let url_next = "app://-/assets/async/303030.cccccccc.js";
+    service.send(paused("s1", "r1", url1, true)).await;
+    let body1 = service.expect("Fetch.getResponseBody").await;
+    assert_eq!(body1["sessionId"], "s1");
+    service.send(paused("s1", "r2", url2, true)).await;
+    let _body2 = service.expect("Fetch.getResponseBody").await;
+    // 第一个响应进入 Runtime.evaluate 后悬停，第二个停在 Fetch.getResponseBody。
+    service
+        .reply(&body1, json!({ "body": "old.sendMessageFromView" }))
+        .await;
+    let eval1 = service.expect("Runtime.evaluate").await;
+    assert_eq!(eval1["sessionId"], "s1");
+
+    service.send(paused("s2", "r-next", url_next, true)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), service.recv())
+            .await
+            .is_err(),
+        "s2 should wait while s1 holds both patch permits"
+    );
+
+    service
+        .send(json!({
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "s1" }
+        }))
+        .await;
+
+    let body_next = service.expect("Fetch.getResponseBody").await;
+    assert_eq!(body_next["sessionId"], "s2");
+    assert_eq!(body_next["params"]["requestId"], "r-next");
+    service
+        .reply(&body_next, json!({ "body": "old.sendMessageFromView" }))
+        .await;
+    let eval_next = service.expect("Runtime.evaluate").await;
+    assert_eq!(eval_next["sessionId"], "s2");
+    service
+        .reply(
+            &eval_next,
+            json!({ "result": { "type": "object", "objectId": "obj-next" } }),
+        )
+        .await;
+    let call_next = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(call_next["sessionId"], "s2");
+    service
+        .reply(
+            &call_next,
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "next()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill_next = service.expect("Fetch.fulfillRequest").await;
+    assert_eq!(fulfill_next["sessionId"], "s2");
+    service.reply(&fulfill_next, json!({})).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(service.context.page_stats("next").unwrap().patched, 1);
+    service.finish().await;
+}
+
+#[tokio::test]
+async fn reused_patch_entry_does_not_retry_after_detached_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start(temp.path()).await;
+    service.answer_startup(json!([])).await;
+    service.attach_page("s1", "main", "", true).await;
+    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
+    service.attach_page("s2", "next", "", true).await;
+    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
+
+    let body_text = "old.sendMessageFromView";
+    let url1 = "app://-/assets/async/111111.aaaaaaaa.js";
+    service.send(paused("s1", "r1", url1, true)).await;
+    let b1 = service.expect("Fetch.getResponseBody").await;
+    service.reply(&b1, json!({ "body": body_text })).await;
+    let eval1 = service.expect("Runtime.evaluate").await;
+    service
+        .reply(
+            &eval1,
+            json!({ "result": { "type": "object", "objectId": "obj-1" } }),
+        )
+        .await;
+    let call1 = service.expect("Runtime.callFunctionOn").await;
+    service
+        .reply(
+            &call1,
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p1()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill1 = service.expect("Fetch.fulfillRequest").await;
+    service.reply(&fulfill1, json!({})).await;
+
+    let url2 = "app://-/assets/async/222222.bbbbbbbb.js";
+    let url3 = "app://-/assets/async/333333.cccccccc.js";
+    let url_next = "app://-/assets/async/444444.dddddddd.js";
+    service.send(paused("s1", "r2", url2, true)).await;
+    let b2 = service.expect("Fetch.getResponseBody").await;
+    service.reply(&b2, json!({ "body": body_text })).await;
+    let reused_call = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(reused_call["sessionId"], "s1");
+    assert_eq!(reused_call["params"]["objectId"], "obj-1");
+    service.send(paused("s1", "r3", url3, true)).await;
+    let _b3 = service.expect("Fetch.getResponseBody").await;
+
+    service.send(paused("s2", "r-next", url_next, true)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), service.recv())
+            .await
+            .is_err(),
+        "s2 should wait while s1 holds both patch permits"
+    );
+
+    service
+        .send(json!({
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "s1" }
+        }))
+        .await;
+
+    let body_next = service.expect("Fetch.getResponseBody").await;
+    assert_eq!(body_next["sessionId"], "s2");
+    assert_eq!(body_next["params"]["requestId"], "r-next");
+    service
+        .reply(&body_next, json!({ "body": body_text }))
+        .await;
+    let eval_next = service.expect("Runtime.evaluate").await;
+    assert_eq!(eval_next["sessionId"], "s2");
+    service
+        .reply(
+            &eval_next,
+            json!({ "result": { "type": "object", "objectId": "obj-next" } }),
+        )
+        .await;
+    let call_next = service.expect("Runtime.callFunctionOn").await;
+    assert_eq!(call_next["sessionId"], "s2");
+    service
+        .reply(
+            &call_next,
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "next()", "logs": [] } } }),
+        )
+        .await;
+    let fulfill_next = service.expect("Fetch.fulfillRequest").await;
+    assert_eq!(fulfill_next["sessionId"], "s2");
+    service.reply(&fulfill_next, json!({})).await;
+    service.finish().await;
+}

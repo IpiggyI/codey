@@ -836,7 +836,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "66");
+  assert.equal(patch.version, "67");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -5447,4 +5447,222 @@ test("seeding an offline anonymous Statsig client keeps the GPT prefix gate over
   assert.equal(delayed.writes.length, 1);
   assert.equal(gateValue(delayed), true);
   delayedRuntime.patch.dispose();
+});
+
+function createTextNode(value, parentElement = null) {
+  const node = {
+    nodeType: 3,
+    nodeValue: value,
+    parentElement,
+    parentNode: parentElement,
+    isConnected: true,
+    children: [],
+    childNodes: [],
+    closest(selector) {
+      return this.parentElement?.closest?.(selector) || null;
+    },
+  };
+  return node;
+}
+
+function appendText(parent, value) {
+  const node = createTextNode(value, parent);
+  parent.childNodes ||= [];
+  parent.childNodes.push(node);
+  return node;
+}
+
+function attachTextNodeElement(tagName, attributes = {}) {
+  const el = new FakeElementCore(tagName, { attributes, connected: true });
+  el.nodeType = 1;
+  el.childNodes = [];
+  const origAppendChild = el.appendChild.bind(el);
+  el.appendChild = (child) => {
+    const result = origAppendChild(child);
+    child.parentNode = el;
+    el.childNodes.push(child);
+    return result;
+  };
+  return el;
+}
+
+function installTreeWalker(document, calls) {
+  document.createTreeWalker = (root, whatToShow) => {
+    calls.push({ root, whatToShow });
+    const nodes = [];
+    const visit = (node) => {
+      for (const child of node.childNodes || node.children || []) {
+        if (child.nodeType === 3) {
+          if (whatToShow === 4) nodes.push(child);
+        } else {
+          visit(child);
+        }
+      }
+    };
+    visit(root);
+    let index = 0;
+    return {
+      nextNode() {
+        return index < nodes.length ? nodes[index++] : null;
+      },
+    };
+  };
+}
+
+function displayTextCatalog(model, displayName) {
+  return {
+    status: "ok",
+    models: [model],
+    default_model: model,
+    model_metadata: [
+      {
+        model,
+        display_name: displayName,
+        provider_id: "codey_router",
+        route_provider_id: "relay",
+        source_model: "gpt-6-sol",
+        supported_reasoning_efforts: [],
+      },
+    ],
+  };
+}
+
+test("native model display text scans document.body once per catalog revision and skips empty maps", async () => {
+  const body = attachTextNodeElement("body");
+  const label = attachTextNodeElement("span");
+  body.appendChild(label);
+  const labelText = appendText(label, "relay/gpt-6-sol");
+  const walkerCalls = [];
+  const runtime = await loadPatch(
+    displayTextCatalog("relay/gpt-6-sol", "[中转] gpt-6-sol"),
+    [statsigClient()],
+    {
+      documentBody: body,
+      beforeInstall({ document }) {
+        installTreeWalker(document, walkerCalls);
+      },
+    },
+  );
+  await runtime.runTimers(0);
+  assert.deepEqual(walkerCalls.map((call) => call.root), [body]);
+  assert.equal(labelText.nodeValue, "[中转] gpt-6-sol");
+
+  // 首次对已有 route 调用 normalizedCatalog 会把旧路由写入 legacyAliases，先完成一次稳定。
+  await runtime.patch.setCatalog(displayTextCatalog("relay/gpt-6-sol", "[中转] gpt-6-sol"));
+  await runtime.runTimers(0);
+
+  // 目录未变化时再次交付不应重扫整页。
+  walkerCalls.length = 0;
+  await runtime.patch.setCatalog(displayTextCatalog("relay/gpt-6-sol", "[中转] gpt-6-sol"));
+  await runtime.runTimers(0);
+  assert.equal(walkerCalls.length, 0);
+
+  // 目录显示名更新时推进 catalogRevision，应刷新缓存并只扫描一次 document.body。
+  labelText.nodeValue = "relay/gpt-6-sol";
+  await runtime.patch.setCatalog(displayTextCatalog("relay/gpt-6-sol", "[新中转] gpt-6-sol"));
+  await runtime.runTimers(0);
+  assert.deepEqual(walkerCalls.map((call) => call.root), [body]);
+  assert.equal(labelText.nodeValue, "[新中转] gpt-6-sol");
+
+  // 所有模型 displayName === modelName 时不应排扫描定时器或调用 createTreeWalker。
+  walkerCalls.length = 0;
+  const plainText = appendText(label, "plain-model");
+  await runtime.patch.setCatalog({
+    status: "ok",
+    models: ["plain-model"],
+    default_model: "plain-model",
+    model_metadata: [
+      {
+        model: "plain-model",
+        display_name: "plain-model",
+        supported_reasoning_efforts: [],
+      },
+    ],
+  });
+  await runtime.runTimers(0);
+  assert.equal(walkerCalls.length, 0);
+  assert.equal(plainText.nodeValue, "plain-model");
+  runtime.patch.dispose();
+});
+
+test("native model display text incrementally scans only relevant addedNodes and skips turns, attributes and form controls", async () => {
+  const body = attachTextNodeElement("body");
+  const turn = attachTextNodeElement("div", { "data-turn-key": "t-1" });
+  body.appendChild(turn);
+  const walkerCalls = [];
+  const runtime = await loadPatch(
+    displayTextCatalog("relay/gpt-6-sol", "[中转] gpt-6-sol"),
+    [statsigClient()],
+    {
+      documentBody: body,
+      beforeInstall({ document }) {
+        installTreeWalker(document, walkerCalls);
+      },
+    },
+  );
+  await runtime.runTimers(0);
+  walkerCalls.length = 0;
+
+  // turn 内普通流式变更不应调用 createTreeWalker。
+  const streamNode = attachTextNodeElement("p");
+  const streamText = appendText(streamNode, "relay/gpt-6-sol");
+  turn.appendChild(streamNode);
+  runtime.dispatchObserverMutations(body, [{
+    type: "childList", target: turn, addedNodes: [streamNode], removedNodes: [],
+  }]);
+  await runtime.runTimers(0);
+  assert.equal(walkerCalls.length, 0);
+  assert.equal(streamText.nodeValue, "relay/gpt-6-sol");
+
+  // 非 turn 区域纯 class/role 属性变更不应调用 createTreeWalker。
+  const panel = attachTextNodeElement("div");
+  body.appendChild(panel);
+  runtime.dispatchObserverMutations(body, [
+    { type: "attributes", attributeName: "class", target: panel, addedNodes: [], removedNodes: [] },
+    { type: "attributes", attributeName: "role", target: panel, addedNodes: [], removedNodes: [] },
+  ]);
+  await runtime.runTimers(0);
+  assert.equal(walkerCalls.length, 0);
+
+  // 非 turn childList：嵌套根去重，跳过 script/style/textarea/input，不扫 document.body。
+  const outer = attachTextNodeElement("div");
+  const inner = attachTextNodeElement("span");
+  const innerText = appendText(inner, "  relay/gpt-6-sol  ");
+  outer.appendChild(inner);
+  const skippedTexts = [];
+  for (const tag of ["script", "style", "textarea", "input"]) {
+    const control = attachTextNodeElement(tag);
+    skippedTexts.push(appendText(control, "relay/gpt-6-sol"));
+    outer.appendChild(control);
+  }
+  const directTextHost = attachTextNodeElement("div");
+  body.appendChild(outer);
+  body.appendChild(directTextHost);
+  const directText = appendText(directTextHost, "relay/gpt-6-sol");
+  runtime.dispatchObserverMutations(body, [{
+    type: "childList",
+    target: body,
+    addedNodes: [outer, inner, directText],
+    removedNodes: [],
+  }]);
+  await runtime.runTimers(0);
+  assert.deepEqual(walkerCalls.map((call) => call.root), [outer]);
+  assert.equal(innerText.nodeValue, "  [中转] gpt-6-sol  ");
+  assert.equal(directText.nodeValue, "[中转] gpt-6-sol");
+  for (const skipped of skippedTexts) {
+    assert.equal(skipped.nodeValue, "relay/gpt-6-sol");
+  }
+
+  // dispose() 应清理待执行的显示名定时器与队列。
+  walkerCalls.length = 0;
+  const late = attachTextNodeElement("div");
+  const lateText = appendText(late, "relay/gpt-6-sol");
+  body.appendChild(late);
+  runtime.dispatchObserverMutations(body, [{
+    type: "childList", target: body, addedNodes: [late], removedNodes: [],
+  }]);
+  runtime.patch.dispose();
+  await runtime.runTimers(0);
+  assert.equal(walkerCalls.length, 0);
+  assert.equal(lateText.nodeValue, "relay/gpt-6-sol");
 });

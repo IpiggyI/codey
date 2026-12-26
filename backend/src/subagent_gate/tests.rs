@@ -72,6 +72,7 @@ fn attest_test_child(input: &HookInput, state_root: &Path, runtime_id: &str) {
             role: role.to_string(),
             model: expected.model.clone(),
             reasoning_effort: expected.reasoning_effort.clone(),
+            transcript_path: None,
         })
         .unwrap(),
     )

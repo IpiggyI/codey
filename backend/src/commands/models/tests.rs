@@ -1211,7 +1211,7 @@ async fn startup_model_sync_does_not_publish_memory_when_persistence_fails() {
 }
 
 #[tokio::test]
-async fn disabled_local_router_discards_a_stale_startup_model_sync_commit() {
+async fn startup_model_sync_persists_models_without_local_router() {
     let directory = tempfile::tempdir().unwrap();
     let latest = CodeyConfig {
         local_router_enabled: false,
@@ -1220,18 +1220,71 @@ async fn disabled_local_router_discards_a_stale_startup_model_sync_commit() {
     let mut next = latest.clone();
     let provider_id = next.current_provider_id().unwrap().to_string();
     next.upstream_models_by_provider
-        .insert(provider_id, vec!["must-not-persist".into()]);
+        .insert(provider_id.clone(), vec!["persisted-model".into()]);
     let state = Arc::new(AppState {
         store: crate::config::ConfigStore::new(directory.path().join("config.json")),
         config: tokio::sync::RwLock::new(latest.clone()),
         ..AppState::default()
     });
 
-    let committed = commit_startup_model_sync(&state, latest.clone(), next, true).await;
+    let committed = commit_startup_model_sync(&state, latest, next.clone(), true).await;
 
-    assert_eq!(committed, latest);
-    assert_eq!(*state.config.read().await, latest);
-    assert!(!state.store.path().exists());
+    assert_eq!(committed, next);
+    assert_eq!(*state.config.read().await, next);
+    let reloaded = state.store.load().unwrap();
+    assert_eq!(
+        reloaded.upstream_models_by_provider.get(&provider_id),
+        Some(&vec!["persisted-model".to_string()])
+    );
+}
+
+#[test]
+fn has_saved_third_party_model_list_checks_provider_and_saved_models() {
+    let official_snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "openai",
+        "https://chatgpt.com/backend-api/codex",
+        "responses",
+        true,
+    );
+    let mut official = CodeyConfig::default();
+    official.attach_current_provider_snapshot(official_snapshot.clone());
+    official.upstream_models_by_provider.insert(
+        official_snapshot.ownership_key.clone(),
+        vec!["gpt-6".into()],
+    );
+    official
+        .selected_models_by_provider
+        .insert(official_snapshot.ownership_key, vec!["gpt-6".into()]);
+    assert!(!has_saved_third_party_model_list(&official));
+
+    let relay_snapshot = crate::model_ownership::CurrentProviderSnapshot::from_parts(
+        "relay",
+        "https://relay.example/v1",
+        "responses",
+        false,
+    );
+    let key = relay_snapshot.ownership_key.clone();
+    let mut empty_third_party = CodeyConfig::default();
+    empty_third_party.attach_current_provider_snapshot(relay_snapshot.clone());
+    assert!(!has_saved_third_party_model_list(&empty_third_party));
+    empty_third_party
+        .upstream_models_by_provider
+        .insert(key.clone(), Vec::new());
+    assert!(!has_saved_third_party_model_list(&empty_third_party));
+
+    let mut upstream_only = CodeyConfig::default();
+    upstream_only.attach_current_provider_snapshot(relay_snapshot.clone());
+    upstream_only
+        .upstream_models_by_provider
+        .insert(key.clone(), vec!["model-a".into()]);
+    assert!(has_saved_third_party_model_list(&upstream_only));
+
+    let mut selected_only = CodeyConfig::default();
+    selected_only.attach_current_provider_snapshot(relay_snapshot);
+    selected_only
+        .selected_models_by_provider
+        .insert(key, vec!["model-b".into()]);
+    assert!(has_saved_third_party_model_list(&selected_only));
 }
 
 #[test]

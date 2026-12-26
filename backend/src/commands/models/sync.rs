@@ -335,10 +335,59 @@ pub(crate) fn preserve_declared_official_models(
     }
 }
 
+pub(crate) fn has_saved_third_party_model_list(config: &CodeyConfig) -> bool {
+    config.current_provider_is_third_party()
+        && (config
+            .upstream_models_snapshot()
+            .is_some_and(|models| !models.is_empty())
+            || !config.selected_models().is_empty())
+}
+
+pub(crate) fn spawn_background_startup_model_sync(state: Arc<AppState>, expected_generation: u64) {
+    tokio::spawn(async move {
+        let changed = {
+            let _sync = state.provider_model_sync_lock.lock().await;
+            if state.is_shutting_down()
+                || state
+                    .runtime_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_generation
+            {
+                return;
+            }
+            let (_, changed) = sync_provider_models_for_launch_outcome(&state, true).await;
+            changed
+        };
+        if !changed
+            || state.is_shutting_down()
+            || state
+                .runtime_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != expected_generation
+        {
+            return;
+        }
+        // 同步锁已释放后再热更新页面，保持 runtime_operation -> model_delivery_lock 的锁序。
+        let delivery = hot_reload_runtime_models(&state).await;
+        if let Some(error) = delivery.error {
+            eprintln!("启动后后台同步模型清单热更新失败：{error}");
+        }
+    });
+}
+
 pub(crate) async fn sync_provider_models_for_launch(
     state: &Arc<AppState>,
     allow_third_party_sync: bool,
 ) -> CodeyConfig {
+    sync_provider_models_for_launch_outcome(state, allow_third_party_sync)
+        .await
+        .0
+}
+
+async fn sync_provider_models_for_launch_outcome(
+    state: &Arc<AppState>,
+    allow_third_party_sync: bool,
+) -> (CodeyConfig, bool) {
     let config = state.config.read().await.clone();
     let home = codex_home().to_path_buf();
     let channel_config = config.clone();
@@ -354,35 +403,32 @@ pub(crate) async fn sync_provider_models_for_launch(
             );
             return reconcile_current_subagent_defaults(state, None)
                 .await
-                .map(|(config, _)| config)
                 .unwrap_or_else(|error| {
                     eprintln!("启动时刷新已保存第三方线路模型目录失败，沿用当前设置：{error}");
-                    config
+                    (config, false)
                 });
         }
         Err(error) => {
             eprintln!(
                 "启动时解析当前 provider 模型同步配置任务异常退出，沿用已保存的模型支持配置：{error}"
             );
-            return config;
+            return (config, false);
         }
     };
     if sync.snapshot.uses_official_account_auth {
         return reconcile_current_subagent_defaults(state, None)
             .await
-            .map(|(config, _)| config)
             .unwrap_or_else(|error| {
                 eprintln!("启动时刷新官方线路模型目录失败，沿用当前设置：{error}");
-                config
+                (config, false)
             });
     }
     if !allow_third_party_sync {
         return reconcile_current_subagent_defaults(state, None)
             .await
-            .map(|(config, _)| config)
             .unwrap_or_else(|error| {
                 eprintln!("启动时刷新已保存第三方线路模型目录失败，沿用当前设置：{error}");
-                config
+                (config, false)
             });
     }
     let ownership_key = sync.snapshot.ownership_key.clone();
@@ -447,24 +493,31 @@ pub(crate) async fn sync_provider_models_for_launch(
         }
     };
     let _config_write_guard = state.config_write_lock.lock().await;
+    if state.is_shutting_down() {
+        return (state.config.read().await.clone(), false);
+    }
     let mut latest = state.config.read().await.clone();
     if latest.current_provider_snapshot.is_none() {
         latest.attach_current_provider_snapshot(sync.snapshot.clone());
     }
     if latest.current_model_list_key() != Some(ownership_key.as_str()) {
         eprintln!("启动时同步模型期间当前 provider 已变化，忽略旧的同步结果");
-        return latest;
+        return (latest, false);
     }
     let persistence_base = (!synced).then(|| latest.clone());
     let next = config_with_current_provider_model_sync(&latest, models, synced, codex_home());
-    let committed = commit_startup_model_sync(state, latest, next, synced).await;
+    let committed = commit_startup_model_sync(state, latest.clone(), next, synced).await;
+    let sync_changed = committed != latest;
     drop(_config_write_guard);
+    if state.is_shutting_down() {
+        return (committed, sync_changed);
+    }
     reconcile_current_subagent_defaults(state, persistence_base.as_ref())
         .await
-        .map(|(config, _)| config)
+        .map(|(config, subagent_changed)| (config, sync_changed || subagent_changed))
         .unwrap_or_else(|error| {
             eprintln!("启动时刷新第三方线路模型目录失败，沿用当前设置：{error}");
-            committed
+            (committed, sync_changed)
         })
 }
 
@@ -474,7 +527,7 @@ pub(crate) async fn commit_startup_model_sync(
     next: CodeyConfig,
     synced: bool,
 ) -> CodeyConfig {
-    if !latest.local_router_enabled {
+    if next == latest {
         return latest;
     }
     if synced && let Err(error) = save_config_to_store(state, &next).await {

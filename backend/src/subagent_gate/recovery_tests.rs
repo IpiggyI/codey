@@ -515,55 +515,161 @@ fn single_target_status_rejects_mismatched_or_mixed_response_identities() {
     }
 }
 
-fn reader_tool(session: &str, event: &str) -> HookInput {
-    let mut child = input(event, session);
-    child.agent_id = Some("/root/reader".into());
-    child.agent_type = Some("codey_explorer".into());
-    child.turn_id = Some("child-turn-a".into());
-    child.tool_name = Some("mcp__codey_fastctx__inspect_local_file".into());
-    child
+fn write_child_rollout(
+    path: &Path,
+    session: &str,
+    agent_id: &str,
+    task_name: &str,
+    extra: &[Value],
+) {
+    let roles = crate::config::default_subagent_roles();
+    let expected = &roles["codey_explorer"];
+    let mut records = vec![
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": agent_id,
+                "parent_thread_id": session,
+                "agent_path": format!("/root/{task_name}"),
+                "agent_role": "codey_explorer"
+            }
+        }),
+        json!({
+            "type": "turn_context",
+            "payload": {
+                "turn_id": "child-turn-a",
+                "model": expected.model,
+                "effort": expected.reasoning_effort
+            }
+        }),
+    ];
+    records.extend(extra.iter().cloned());
+    fs::write(
+        path,
+        records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
 }
 
-fn child_tool_in_flight_exists(root: &Path, session: &str) -> bool {
-    fs::read_dir(session_state_dir(root, session))
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .contains("child-tool-in-flight-")
-        })
+fn start_attested_child_with_rollout(
+    home: &Path,
+    session: &str,
+    task_name: &str,
+    agent_id: &str,
+    extra: &[Value],
+) -> PathBuf {
+    let root = home.join(STATE_DIRECTORY);
+    let sessions = home.join("sessions/2026/12/26");
+    fs::create_dir_all(&sessions).unwrap();
+    write_test_runtime_policy(&root);
+
+    let mut spawn = input("PreToolUse", session);
+    spawn.cwd = Some(format!("/repo-{task_name}"));
+    spawn.turn_id = Some("root-turn-a".into());
+    spawn.tool_name = Some("agents.spawn_agent".into());
+    spawn.tool_input = Some(json!({
+        "task_name": task_name, "agent_type": "codey_explorer", "message": "Read the source"
+    }));
+    assert_eq!(
+        handle_hook_for_runtime_at(&spawn, &root, "runtime-a", 10).unwrap(),
+        json!({})
+    );
+    spawn.hook_event_name = "PostToolUse".into();
+    spawn.tool_response = Some(json!({"agent_id": format!("/root/{task_name}")}));
+    handle_hook_for_runtime_at(&spawn, &root, "runtime-a", 11).unwrap();
+
+    let transcript = sessions.join(format!("rollout-2026-12-26T00-00-00-{agent_id}.jsonl"));
+    write_child_rollout(&transcript, session, agent_id, task_name, extra);
+
+    let mut start = input("SubagentStart", session);
+    start.agent_id = Some(agent_id.to_string());
+    start.agent_type = Some("codey_explorer".into());
+    start.transcript_path = Some(transcript.to_string_lossy().into_owned());
+    handle_hook_for_runtime_at(&start, &root, "runtime-a", 12).unwrap();
+
+    let mut child = input("PreToolUse", session);
+    child.agent_id = Some(agent_id.to_string());
+    child.agent_type = Some("codey_explorer".into());
+    child.turn_id = Some("child-turn-a".into());
+    child.transcript_path = Some(transcript.to_string_lossy().into_owned());
+    child.tool_name = Some("mcp__codey_fastctx__inspect_local_file".into());
+    assert_eq!(
+        handle_hook_for_runtime_at(&child, &root, "runtime-a", 20).unwrap(),
+        json!({})
+    );
+    let attestation_path = runtime_subagent_attestation_path(
+        &session_state_dir(&root, session),
+        "runtime-a",
+        agent_id,
+    );
+    let attestation: RuntimeSubagentAttestation =
+        serde_json::from_slice(&fs::read(attestation_path).unwrap()).unwrap();
+    assert_eq!(
+        attestation.transcript_path,
+        Some(fs::canonicalize(&transcript).unwrap())
+    );
+    assert!(
+        !fs::read_dir(session_state_dir(&root, session))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("child-tool-in-flight-")
+            })
+    );
+    transcript
 }
 
 #[test]
 fn stopping_a_child_clears_its_in_flight_tool_before_status_failure_recovery() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = temp.path().join(STATE_DIRECTORY);
     let session = "stop-clears-in-flight";
-    start_recovery_child(root, session);
-    start_recovery_child_named(root, session, "sibling");
-    handle_hook_for_runtime_at(&root_command(session), root, "runtime-a", 1_000).unwrap();
+    let reader_id = "01a01f94-0000-7000-8000-000000000011";
+    start_attested_child_with_rollout(
+        temp.path(),
+        session,
+        "reader",
+        reader_id,
+        &[
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "call-1"}}),
+        ],
+    );
+    start_recovery_child_named(&root, session, "sibling");
+    handle_hook_for_runtime_at(&unavailable_wait(session), &root, "runtime-a", 2_000).unwrap();
 
-    let child = reader_tool(session, "PreToolUse");
-    attest_test_child(&child, root, "runtime-a");
-    handle_hook_for_runtime_at(&child, root, "runtime-a", 2_000).unwrap();
-    assert!(child_tool_in_flight_exists(root, session));
-    handle_hook_for_runtime_at(&unavailable_wait(session), root, "runtime-a", 2_000).unwrap();
+    assert_eq!(
+        handle_hook_for_runtime_at(
+            &root_command(session),
+            &root,
+            "runtime-a",
+            2_000 + UNAVAILABLE_STATUS_GRACE_MILLIS
+        )
+        .unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    assert_eq!(
+        active_agent_count_for_runtime(&root, "runtime-a", session).unwrap(),
+        2
+    );
 
     let mut stopped = input("SubagentStop", session);
-    stopped.agent_id = Some("/root/reader".into());
+    stopped.agent_id = Some(reader_id.into());
     stopped.agent_type = Some("codey_explorer".into());
-    handle_hook_for_runtime_at(&stopped, root, "runtime-a", 3_000).unwrap();
-    assert!(!child_tool_in_flight_exists(root, session));
+    handle_hook_for_runtime_at(&stopped, &root, "runtime-a", 3_000).unwrap();
     assert_eq!(
-        active_agent_count_for_runtime(root, "runtime-a", session).unwrap(),
+        active_agent_count_for_runtime(&root, "runtime-a", session).unwrap(),
         1
     );
     assert_eq!(
         handle_hook_for_runtime_at(
             &root_command(session),
-            root,
+            &root,
             "runtime-a",
             2_000 + UNAVAILABLE_STATUS_GRACE_MILLIS - 1
         )
@@ -573,7 +679,7 @@ fn stopping_a_child_clears_its_in_flight_tool_before_status_failure_recovery() {
     assert_eq!(
         handle_hook_for_runtime_at(
             &root_command(session),
-            root,
+            &root,
             "runtime-a",
             2_000 + UNAVAILABLE_STATUS_GRACE_MILLIS
         )
@@ -581,9 +687,138 @@ fn stopping_a_child_clears_its_in_flight_tool_before_status_failure_recovery() {
         json!({})
     );
     assert_eq!(
-        active_agent_count_for_runtime(root, "runtime-a", session).unwrap(),
+        active_agent_count_for_runtime(&root, "runtime-a", session).unwrap(),
         0
     );
+}
+
+#[test]
+fn in_flight_rollout_tool_blocks_status_failure_recovery_until_output_arrives() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(STATE_DIRECTORY);
+    let session = "rollout-in-flight";
+    let agent_id = "01a01f94-0000-7000-8000-000000000012";
+    let transcript = start_attested_child_with_rollout(
+        temp.path(),
+        session,
+        "reader",
+        agent_id,
+        &[
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "call-1"}}),
+            json!({"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "shell-1", "status": "in_progress"}}),
+        ],
+    );
+    handle_hook_for_runtime_at(&unavailable_wait(session), &root, "runtime-a", 1_000).unwrap();
+
+    let grace_end = 1_000 + UNAVAILABLE_STATUS_GRACE_MILLIS;
+    assert_eq!(
+        handle_hook_for_runtime_at(&root_command(session), &root, "runtime-a", grace_end).unwrap()
+            ["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    // 只补齐 function_call_output 时，未完成的 local_shell_call 仍应阻断恢复。
+    write_child_rollout(
+        &transcript,
+        session,
+        agent_id,
+        "reader",
+        &[
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "call-1"}}),
+            json!({"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "shell-1", "status": "in_progress"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": "done"}}),
+        ],
+    );
+    assert_eq!(
+        handle_hook_for_runtime_at(&root_command(session), &root, "runtime-a", grace_end + 1)
+            .unwrap()["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+    write_child_rollout(
+        &transcript,
+        session,
+        agent_id,
+        "reader",
+        &[
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "call-1"}}),
+            json!({"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "shell-1", "status": "in_progress"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": "done"}}),
+            json!({"type": "response_item", "payload": {"type": "local_shell_call", "call_id": "shell-1", "status": "completed"}}),
+        ],
+    );
+    assert_eq!(
+        handle_hook_for_runtime_at(&root_command(session), &root, "runtime-a", grace_end + 2)
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        active_agent_count_for_runtime(&root, "runtime-a", session).unwrap(),
+        0
+    );
+
+    // task_complete 也应清空未配对的在途工具记录。
+    assert!(!rollout_tail_has_in_flight_tool(
+        format!(
+            "{}\n{}\n",
+            json!({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c-1"}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "child-turn-a"}}),
+        )
+        .as_bytes()
+    ));
+}
+
+#[test]
+fn unreadable_or_truncated_child_rollout_fails_closed_during_recovery() {
+    for case in [
+        "missing_rollout",
+        "empty_rollout",
+        "truncated_json",
+        "missing_transcript_path",
+        "corrupt_attestation",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(STATE_DIRECTORY);
+        let session = format!("fail-closed-{case}");
+        let agent_id = "01a01f94-0000-7000-8000-000000000013";
+        let transcript =
+            start_attested_child_with_rollout(temp.path(), &session, "reader", agent_id, &[]);
+        let attestation_path = runtime_subagent_attestation_path(
+            &session_state_dir(&root, &session),
+            "runtime-a",
+            agent_id,
+        );
+        match case {
+            "missing_rollout" => fs::remove_file(&transcript).unwrap(),
+            "empty_rollout" => fs::write(&transcript, b"   \n").unwrap(),
+            "truncated_json" => {
+                fs::write(&transcript, br#"{"type":"response_item","payload":"#).unwrap()
+            }
+            "missing_transcript_path" => {
+                let mut attestation: RuntimeSubagentAttestation =
+                    serde_json::from_slice(&fs::read(&attestation_path).unwrap()).unwrap();
+                attestation.transcript_path = None;
+                fs::write(&attestation_path, serde_json::to_vec(&attestation).unwrap()).unwrap();
+            }
+            "corrupt_attestation" => fs::write(&attestation_path, b"{broken").unwrap(),
+            _ => unreachable!(),
+        }
+        handle_hook_for_runtime_at(&unavailable_wait(&session), &root, "runtime-a", 1_000).unwrap();
+        assert_eq!(
+            handle_hook_for_runtime_at(
+                &root_command(&session),
+                &root,
+                "runtime-a",
+                1_000 + UNAVAILABLE_STATUS_GRACE_MILLIS
+            )
+            .unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "{case}"
+        );
+        assert_eq!(
+            active_agent_count_for_runtime(&root, "runtime-a", &session).unwrap(),
+            1,
+            "{case}"
+        );
+    }
 }
 
 #[test]

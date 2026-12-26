@@ -35,9 +35,10 @@ use models::{
     validate_deleted_third_party_models, validate_manual_model_selection,
 };
 use models::{
-    current_model_state_async, native_web_search_capability_requires_restart,
-    official_route_snapshots, remote_compaction_transport_requires_restart,
-    runtime_supports_current_routes_for_hot_reload, sync_current_third_party_provider_state,
+    current_model_state_async, has_saved_third_party_model_list,
+    native_web_search_capability_requires_restart, official_route_snapshots,
+    remote_compaction_transport_requires_restart, runtime_supports_current_routes_for_hot_reload,
+    spawn_background_startup_model_sync, sync_current_third_party_provider_state,
     sync_provider_models_for_launch, websocket_transport_requires_restart,
 };
 pub use models::{

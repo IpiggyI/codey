@@ -26,7 +26,7 @@ use contract::*;
 pub(crate) use identity::resolve_verified_subagent_transcript;
 use identity::*;
 
-pub(crate) const POST_TOOL_HOOK_MATCHER: &str = "*";
+pub(crate) use crate::subagent::rules::POST_TOOL_HOOK_MATCHER;
 
 const LEDGER_SCHEMA_VERSION: u32 = 19;
 // v14 already carries attempt identity and runtime fencing. Older formats lack

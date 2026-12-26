@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "66";
+  const patchVersion = "67";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -105,6 +105,11 @@
   let groupedMenuObserver = null;
   const groupedMenuTextObservers = new Map();
   let modelDisplayTextTimer = 0;
+  let pendingFullModelDisplayTextScan = false;
+  const pendingModelDisplayTextRoots = new Set();
+  let cachedModelDisplayNamesRevision = -1;
+  let cachedModelDisplayNames = new Map();
+  let lastFullModelDisplayTextScanRevision = -1;
   const subagentModelLabels = new Map();
   const patchedProviderKey = Symbol("codeyPatchedModelProvider");
   const patchedRouteKey = Symbol("codeyPatchedRoute");
@@ -1454,38 +1459,105 @@
     return false;
   };
 
+  const getModelDisplayNamesMap = () => {
+    if (cachedModelDisplayNamesRevision === catalogRevision) {
+      return cachedModelDisplayNames;
+    }
+    const next = new Map();
+    for (const modelName of catalog.models) {
+      const raw = cleanText(modelName);
+      const displayName = cleanText(modelPresentation(modelName).displayName);
+      if (raw && displayName && displayName !== raw && !next.has(raw)) {
+        next.set(raw, displayName);
+      }
+    }
+    cachedModelDisplayNamesRevision = catalogRevision;
+    cachedModelDisplayNames = next;
+    return next;
+  };
+
+  const isModelDisplayTextRoot = (node) => (
+    Boolean(node)
+    && node.isConnected !== false
+    && (node.nodeType === 3 || node.nodeType === 1 || typeof node.matches === "function")
+  );
+
+  const updateModelDisplayTextNode = (textNode, displayNames) => {
+    const parent = textNode?.parentElement;
+    if (!parent || parent.closest?.("script,style,textarea,input")) return;
+    const text = textNode.nodeValue || "";
+    const trimmed = cleanText(text);
+    if (!trimmed) return;
+    const displayName = displayNames.get(trimmed);
+    if (!displayName) return;
+    const start = text.indexOf(trimmed);
+    textNode.nodeValue = start >= 0
+      ? `${text.slice(0, start)}${displayName}${text.slice(start + trimmed.length)}`
+      : displayName;
+  };
+
   const replaceNativeModelDisplayText = () => {
     modelDisplayTextTimer = 0;
-    if (disposed || !catalog.loaded || typeof document.createTreeWalker !== "function") return;
-    const entries = catalog.models
-      .map((modelName) => ({
-        modelName,
-        displayName: cleanText(modelPresentation(modelName).displayName),
-      }))
-      .filter(({ modelName, displayName }) => displayName && displayName !== cleanText(modelName))
-      .sort((left, right) => cleanText(right.modelName).length - cleanText(left.modelName).length);
-    if (!entries.length || !document.body) return;
-    const walker = document.createTreeWalker(document.body, 4);
-    const textNodes = [];
-    let node = walker.nextNode();
-    while (node) {
-      const parent = node.parentElement;
-      if (parent && !parent.closest?.("script,style,textarea,input")) textNodes.push(node);
-      node = walker.nextNode();
+    const scanEverything = pendingFullModelDisplayTextScan;
+    const queuedRoots = [...pendingModelDisplayTextRoots];
+    pendingFullModelDisplayTextScan = false;
+    pendingModelDisplayTextRoots.clear();
+    if (disposed || !catalog.loaded) return;
+    const displayNames = getModelDisplayNamesMap();
+    if (displayNames.size === 0) return;
+    if (scanEverything) {
+      if (!document.body || typeof document.createTreeWalker !== "function") return;
+      const walker = document.createTreeWalker(document.body, 4);
+      let node = walker.nextNode();
+      while (node) {
+        updateModelDisplayTextNode(node, displayNames);
+        node = walker.nextNode();
+      }
+      lastFullModelDisplayTextScanRevision = catalogRevision;
+      return;
     }
-    for (const textNode of textNodes) {
-      const text = textNode.nodeValue || "";
-      const trimmed = cleanText(text);
-      if (!trimmed) continue;
-      const entry = entries.find(({ modelName }) => cleanText(modelName) === trimmed);
-      if (!entry) continue;
-      const start = text.indexOf(trimmed);
-      textNode.nodeValue = `${text.slice(0, start)}${entry.displayName}${text.slice(start + trimmed.length)}`;
+    const activeRoots = new Set(queuedRoots.filter(isModelDisplayTextRoot));
+    for (const root of activeRoots) {
+      let ancestor = root.parentElement ?? root.parentNode;
+      let coveredByAncestor = false;
+      while (ancestor) {
+        if (activeRoots.has(ancestor)) {
+          coveredByAncestor = true;
+          break;
+        }
+        ancestor = ancestor.parentElement ?? ancestor.parentNode;
+      }
+      if (coveredByAncestor) continue;
+      if (root.nodeType === 3) {
+        updateModelDisplayTextNode(root, displayNames);
+        continue;
+      }
+      if (root.closest?.("script,style,textarea,input")) continue;
+      if (typeof document.createTreeWalker !== "function") continue;
+      const walker = document.createTreeWalker(root, 4);
+      let node = walker.nextNode();
+      while (node) {
+        updateModelDisplayTextNode(node, displayNames);
+        node = walker.nextNode();
+      }
     }
   };
 
-  const scheduleNativeModelDisplayText = () => {
-    if (disposed || modelDisplayTextTimer || !catalog.loaded) return;
+  const scheduleNativeModelDisplayText = (roots = null) => {
+    if (disposed || !catalog.loaded || getModelDisplayNamesMap().size === 0) return;
+    if (roots == null) {
+      pendingFullModelDisplayTextScan = true;
+      pendingModelDisplayTextRoots.clear();
+    } else if (!pendingFullModelDisplayTextScan) {
+      let added = false;
+      for (const root of roots) {
+        if (!isModelDisplayTextRoot(root)) continue;
+        pendingModelDisplayTextRoots.add(root);
+        added = true;
+      }
+      if (!added && pendingModelDisplayTextRoots.size === 0) return;
+    }
+    if (modelDisplayTextTimer) return;
     modelDisplayTextTimer = window.setTimeout(replaceNativeModelDisplayText, 0);
   };
 
@@ -1906,6 +1978,7 @@
   const handleGroupedMenuMutationsImpl = (mutations) => {
     if (disposed) return;
     const discoveredMenus = [];
+    const displayTextRoots = [];
     let relevant = false;
     for (const mutation of mutations) {
       const target = groupedMenuElement(mutation.target);
@@ -1914,6 +1987,9 @@
       if (isStreamingMutationInsideTurn(mutation, target, targetTurn)) {
         if (turnProbe?.hasContext) {
           relevant = true;
+          for (const node of mutation.addedNodes || []) {
+            displayTextRoots.push(node);
+          }
           if (!nativeSelectionOnly && turnProbe.menuContext) {
             discoveredMenus.push(...turnProbe.menus);
           }
@@ -1927,9 +2003,10 @@
         relevant = true;
         discoveredMenus.push(targetMenu);
       }
-      if (mutation.type === "characterData") continue;
+      if (mutation.type !== "childList") continue;
       const addedNodes = mutation.addedNodes || [];
       for (const node of addedNodes) {
+        displayTextRoots.push(node);
         discoverSubagentModelLabels(node);
         const menus = nativeSelectionOnly ? [] : menusWithin(node);
         if (menus.length === 0) continue;
@@ -1943,7 +2020,7 @@
       }
     }
     if (discoveredMenus.length) syncGroupedMenuTextObservers(discoveredMenus);
-    scheduleNativeModelDisplayText();
+    if (displayTextRoots.length > 0) scheduleNativeModelDisplayText(displayTextRoots);
     for (const container of [...groupedMenuTextObservers.keys()]) {
       if (container.isConnected === false) stopGroupedMenuTextObserver(container);
     }
@@ -2290,7 +2367,9 @@
     }, revision);
     scheduleGroupedModelMenuEnhancement();
     refreshSubagentModelLabels();
-    scheduleNativeModelDisplayText();
+    if (invalidate || lastFullModelDisplayTextScanRevision !== revision) {
+      scheduleNativeModelDisplayText();
+    }
     return true;
   };
 
@@ -3396,6 +3475,13 @@
       refreshTimer = 0;
       window.clearTimeout(groupedMenuTimer);
       groupedMenuTimer = 0;
+      window.clearTimeout(modelDisplayTextTimer);
+      modelDisplayTextTimer = 0;
+      pendingFullModelDisplayTextScan = false;
+      pendingModelDisplayTextRoots.clear();
+      cachedModelDisplayNamesRevision = -1;
+      cachedModelDisplayNames.clear();
+      lastFullModelDisplayTextScanRevision = -1;
       window.clearTimeout(interactionDeliveryTimer);
       interactionDeliveryTimer = 0;
       interactionDiscoveryPending = false;

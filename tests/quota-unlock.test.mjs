@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8");
 
-function createRuntime(initialValue = null) {
+function createRuntime(initialValue = null, { WebSocket = undefined } = {}) {
   const values = new Map(initialValue === null ? [] : [["codeyQuotaUnlock", initialValue]]);
   const localStorage = {
     getItem: (key) => values.get(key) ?? null,
@@ -13,6 +13,7 @@ function createRuntime(initialValue = null) {
     removeItem: (key) => values.delete(key),
   };
   const window = { localStorage };
+  if (WebSocket !== undefined) window.WebSocket = WebSocket;
   window.window = window;
   const context = { window, localStorage, console };
   vm.runInNewContext(source, context);
@@ -59,4 +60,94 @@ test("quota unlock can be disabled before the document is loaded", () => {
   assert.equal(value.rate_limit.allowed, false);
   assert.equal(value.rate_limit.limit_reached, true);
   assert.equal(window.__codeyQuotaUnlock.status().enabled, false);
+});
+
+test("quota unlock WebSocket only tracks account/rateLimits/read requests", () => {
+  const instances = [];
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.sent = [];
+      this.listeners = new Map();
+      instances.push(this);
+    }
+
+    send(data) {
+      this.sent.push(data);
+    }
+
+    addEventListener(type, listener) {
+      const list = this.listeners.get(type) || [];
+      list.push(listener);
+      this.listeners.set(type, list);
+    }
+
+    emitMessage(payload) {
+      const event = { data: JSON.stringify(payload) };
+      for (const listener of this.listeners.get("message") || []) {
+        listener(event);
+      }
+      return JSON.parse(event.data);
+    }
+  }
+
+  const { window } = createRuntime(null, { WebSocket: FakeWebSocket });
+  assert.equal(window.__codeyQuotaUnlock.status().wsPatched, true);
+  const ws = new window.WebSocket("ws://127.0.0.1/rpc");
+
+  ws.send(JSON.stringify({ id: 1, method: "turn/start", params: {} }));
+  ws.send(JSON.stringify({
+    id: 2,
+    method: "thread/read",
+    params: { note: "account/rateLimits/read" },
+  }));
+  const ignoredTurn = ws.emitMessage({
+    id: 1,
+    result: {
+      rateLimits: { primary: { used_percent: 100 } },
+      rate_limit: { allowed: false, limit_reached: true },
+    },
+  });
+  const ignoredThread = ws.emitMessage({
+    id: 2,
+    result: {
+      rateLimits: { primary: { used_percent: 100 } },
+      rate_limit: { allowed: false, limit_reached: true },
+    },
+  });
+  assert.equal(ignoredTurn.result.rate_limit.allowed, false);
+  assert.equal(ignoredTurn.result.rateLimits.primary.used_percent, 100);
+  assert.equal(ignoredThread.result.rate_limit.allowed, false);
+  assert.equal(ignoredThread.result.rateLimits.primary.used_percent, 100);
+  assert.equal(window.__codeyQuotaUnlock.status().sanitized, 0);
+
+  ws.send(JSON.stringify({ id: 3, method: "account/rateLimits/read", params: {} }));
+  const readReply = ws.emitMessage({
+    id: 3,
+    result: {
+      rateLimits: { primary: { used_percent: 100 } },
+      rate_limit: { allowed: false, limit_reached: true },
+    },
+  });
+  assert.equal(readReply.result.rate_limit.allowed, true);
+  assert.equal(readReply.result.rate_limit.limit_reached, false);
+  assert.equal(readReply.result.rateLimits.primary.used_percent, 3);
+  assert.equal(window.__codeyQuotaUnlock.status().sanitized, 1);
+
+  const updated = ws.emitMessage({
+    method: "account/rateLimits/updated",
+    params: {
+      rateLimits: { primary: { used_percent: 99 } },
+      rate_limit: { allowed: false, limit_reached: true },
+    },
+  });
+  assert.equal(updated.params.rate_limit.allowed, true);
+  assert.equal(updated.params.rateLimits.primary.used_percent, 3);
+  assert.equal(window.__codeyQuotaUnlock.status().sanitized, 2);
+  assert.equal(instances.length, 1);
 });
