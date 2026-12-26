@@ -19,6 +19,7 @@ import {
   AUTO_REVIEW_MODEL,
   includesModelId,
   modelKey,
+  modelSetting,
   moveModelId,
   orderModelIds,
   partitionModelIdsByKey,
@@ -77,9 +78,9 @@ export function useModelSelection({
   const updateDraftModelContext = useCallback((model: string, policy: ModelContextConfig | undefined) => {
     setDraftModelContexts((current) => {
       const next = { ...current };
-      for (const key of Object.keys(next)) if (modelKey(key) === modelKey(model)) delete next[key];
-      if (policy) next[model] = policy;
-      return next;
+      const target = modelKey(model);
+      for (const key of Object.keys(next)) if (modelKey(key) === target) delete next[key];
+      return policy ? { ...next, [model]: policy } : next;
     });
   }, []);
   const draft1MModelSet = useMemo(() => new Set(draft1MModels.map(modelKey)), [draft1MModels]);
@@ -178,15 +179,15 @@ export function useModelSelection({
       routeId ||
       currentProviderSnapshot?.id ||
       "";
-    const mode = config?.modelOrderModeByProvider?.[providerId] ?? "official";
+    const mode = modelSetting(config?.modelOrderModeByProvider, providerId) ?? "official";
     const order = mode === "manual" ? state.thirdPartyModels : (state.officialModelOrder ?? []);
     const options = state.officialModelOrder?.length || mode === "manual"
       ? [...state.upstreamModels, ...state.thirdPartyModels]
       : [...state.thirdPartyModels, ...state.upstreamModels];
     setDraftModelOrder(orderModelIds(options, order, mode === "official"));
     setDraftModelOrderMode(mode);
-    setDraft1MModels(config?.supports1MContextByProvider?.[providerId] || []);
-    setDraftModelContexts(config?.modelContextByProvider?.[currentProviderSnapshot?.id || providerId] || {});
+    setDraft1MModels(modelSetting(config?.supports1MContextByProvider, providerId) || []);
+    setDraftModelContexts(modelSetting(config?.modelContextByProvider, currentProviderSnapshot?.id || providerId) || {});
     setDraftManualThirdPartyModels(state.manualThirdPartyModels);
     setDeletedThirdPartyModels([]);
     setCustomModelInput("");
@@ -417,7 +418,7 @@ export function useModelSelection({
       if (!key || !config) throw new Error("当前没有可用的模型清单");
       const result = await invoke<{ config: Config; modelState: ModelState } & ModelRuntimeUpdate>("save_selected_models", {
         officialModels: [], thirdPartyModels: models,
-        manualThirdPartyModels: config.manualThirdPartyModelsByProvider[key] ?? [],
+        manualThirdPartyModels: modelSetting(config.manualThirdPartyModelsByProvider, key) ?? [],
         modelOrderMode: mode,
       });
       if (!applyConfigResult(result)) return;

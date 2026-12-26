@@ -1,6 +1,13 @@
 export const AUTO_REVIEW_MODEL = "codex-auto-review";
 
-export const modelKey = (model: string) => model.trim().toLowerCase();
+// 后端只折叠 ASCII 大小写，保留其余模型 ID 字符。
+export const modelKey = (model: string) =>
+  model.trim().replace(/[A-Z]+/g, (ascii) => ascii.toLowerCase());
+
+// 渠道 ID 可以是 constructor 或 __proto__，只读取配置本身的属性。
+export function modelSetting<T>(settings: Record<string, T> | undefined, key: string): T | undefined {
+  return settings && Object.prototype.hasOwnProperty.call(settings, key) ? settings[key] : undefined;
+}
 
 export const modelIdsEqual = (left: string, right: string) =>
   modelKey(left) === modelKey(right);

@@ -63,3 +63,12 @@ test("model IDs compare case-insensitively while preserving first spelling", asy
     },
   );
 });
+
+test("model keys fold only ASCII case and settings ignore inherited properties", async () => {
+  const { modelKey, modelSetting } = await loadModelIdHelpers();
+  assert.equal(modelKey(" Model-\u212A "), "model-\u212A");
+  assert.equal(modelKey("ÄBC"), "Äbc");
+  assert.equal(modelSetting({}, "constructor"), undefined);
+  assert.equal(modelSetting(undefined, "a"), undefined);
+  assert.deepEqual(modelSetting({ constructor: ["a"] }, "constructor"), ["a"]);
+});

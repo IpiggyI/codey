@@ -34,7 +34,7 @@ import {
 import { ChannelSection } from "./ChannelSection";
 import { ModelOrderEditor } from "./components/ModelOrderEditor";
 import { OfficialAccountsPanel } from "./OfficialAccountsPanel";
-import { modelIdsEqual, modelKey, uniqueModelIds } from "./modelIds";
+import { modelIdsEqual, modelKey, modelSetting, uniqueModelIds } from "./modelIds";
 import { globalDefaultForProvider } from "./modelRoutes";
 import { SETTINGS_OVERLAY_Z_INDEX } from "./overlay.constants";
 import { SettingsPageHeader } from "./SettingsPageHeader";
@@ -186,12 +186,12 @@ function ModelSectionComponent({
     const official = currentProviderSnapshot.usesOfficialAccountAuth;
     if (official && !officialAccountAvailable) return [];
     const listKey = currentProviderSnapshot.ownershipKey;
-    const configuredModels = config.selectedModelsByProvider[listKey] || [];
+    const configuredModels = modelSetting(config.selectedModelsByProvider, listKey) || [];
     const models = official
       ? modelState.officialModels.filter((model) => model.supported).map((model) => model.slug)
       : uniqueModelIds([
           ...configuredModels,
-          ...(config.declaredOfficialModelsByProvider[listKey] || []),
+          ...(modelSetting(config.declaredOfficialModelsByProvider, listKey) || []),
         ]);
     return [
       {
@@ -219,7 +219,7 @@ function ModelSectionComponent({
       modelState.officialModels.filter((model) => model.supported).map((model) => model.slug),
     );
     setOfficialCatalogDraft(officialCatalog);
-    setOfficialModelContextDraft(config.modelContextByProvider?.[currentProviderSnapshot.id] || {});
+    setOfficialModelContextDraft(modelSetting(config.modelContextByProvider, currentProviderSnapshot.id) || {});
     setOfficialEditorOpen(true);
   };
 
@@ -497,7 +497,7 @@ function ModelSectionComponent({
                       <ModelOrderEditor key={currentProviderSnapshot?.ownershipKey}
                         models={group.models} officialOrder={modelState.officialModelOrder ?? []}
                         sourceOrder={modelState.upstreamModels}
-                        mode={config.modelOrderModeByProvider?.[currentProviderSnapshot?.ownershipKey ?? ""]}
+                        mode={modelSetting(config.modelOrderModeByProvider, currentProviderSnapshot?.ownershipKey ?? "")}
                         disabled={isBusy || dirty} readOnly={group.official} onSave={onSaveModelOrder}>
                         {(model) => {
                           const isDefault = modelIdsEqual(group.defaultModel, model);

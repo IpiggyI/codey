@@ -36,7 +36,7 @@ import {
   type ChannelOutcome,
   type SwitchTarget,
 } from "./channels";
-import { modelIdsEqual, uniqueModelIds } from "./modelIds";
+import { modelIdsEqual, modelSetting, uniqueModelIds } from "./modelIds";
 import { globalDefaultForProvider } from "./modelRoutes";
 import { PinnedAnnouncementBanner } from "./PinnedAnnouncementBanner";
 import { pinnedAnnouncementFor } from "./pinnedAnnouncement";
@@ -116,8 +116,8 @@ function currentProviderModelState(
 ): ModelState {
   const providerId = snapshot.ownershipKey;
   const selectedModels = uniqueModelIds([
-    ...(config.selectedModelsByProvider[providerId] || []),
-    ...(config.declaredOfficialModelsByProvider[providerId] || []),
+    ...(modelSetting(config.selectedModelsByProvider, providerId) || []),
+    ...(modelSetting(config.declaredOfficialModelsByProvider, providerId) || []),
   ]);
   return {
     officialModels: [],
@@ -126,9 +126,9 @@ function currentProviderModelState(
     thirdPartyModels: selectedModels,
     thirdPartyModelMetadata: catalog.thirdPartyModelMetadata,
     manualThirdPartyModels:
-      config.manualThirdPartyModelsByProvider[providerId] || [],
+      modelSetting(config.manualThirdPartyModelsByProvider, providerId) || [],
     upstreamModels: uniqueModelIds([
-      ...(config.upstreamModelsByProvider[providerId] || []),
+      ...(modelSetting(config.upstreamModelsByProvider, providerId) || []),
       ...selectedModels,
     ]),
     defaultModel: globalDefaultForProvider(config, selectedModels),
@@ -901,14 +901,14 @@ export function App({
       setNotice({ tone: "error", text: `模型 ${model} 不属于当前 provider` });
       return;
     }
-    const configuredOfficialModels = config.selectedModelsByProvider[providerId] || [];
+    const configuredOfficialModels = modelSetting(config.selectedModelsByProvider, providerId) || [];
     const enabledModels = currentProviderSnapshot.usesOfficialAccountAuth
       ? configuredOfficialModels.length > 0
         ? configuredOfficialModels
         : modelState.officialModelIds
       : [
-          ...(config.selectedModelsByProvider[providerId] || []),
-          ...(config.declaredOfficialModelsByProvider[providerId] || []),
+          ...(modelSetting(config.selectedModelsByProvider, providerId) || []),
+          ...(modelSetting(config.declaredOfficialModelsByProvider, providerId) || []),
         ];
     if (!enabledModels.some((candidate) => modelIdsEqual(candidate, model))) {
       setNotice({ tone: "error", text: `模型 ${model} 不属于当前 provider` });

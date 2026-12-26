@@ -1,5 +1,5 @@
 import type { Config, CurrentProviderSnapshot, ModelState } from "./App.types";
-import { modelKey, uniqueModelIds } from "./modelIds";
+import { modelKey, modelSetting, uniqueModelIds } from "./modelIds";
 import { stripRouteAlias } from "./modelRoutes";
 
 const THIRD_PARTY_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
@@ -96,7 +96,7 @@ export function buildCurrentProviderSubagentModelOptions(
   if (official && !officialAccountAvailable) return [];
 
   const listKey = snapshot.ownershipKey;
-  const configuredModels = config.selectedModelsByProvider[listKey] || [];
+  const configuredModels = modelSetting(config.selectedModelsByProvider, listKey) || [];
   const officialCatalog = uniqueModelIds([
     ...modelState.officialModelIds,
     ...modelState.officialModels.map((model) => model.slug),
@@ -107,7 +107,7 @@ export function buildCurrentProviderSubagentModelOptions(
       : officialCatalog
     : uniqueModelIds([
       ...configuredModels,
-      ...(config.declaredOfficialModelsByProvider[listKey] || []),
+      ...(modelSetting(config.declaredOfficialModelsByProvider, listKey) || []),
     ]);
 
   const officialMetadata = new Map(
