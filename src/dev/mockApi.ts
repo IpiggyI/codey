@@ -205,6 +205,7 @@ if (import.meta.env.DEV) {
       new URLSearchParams(window.location.search).get("platform") === "windows"
         ? "windows"
         : "macos";
+    const previewLaunchId = `preview-${Date.now()}`;
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
     const channelFallbackPreview = new URLSearchParams(window.location.search).get("channelFallback") === "1";
     // ?officialSwitchDisabled=1 预览 Codex 凭据存储不是 file 模式时禁用导入当前登录与切换。
@@ -822,6 +823,7 @@ if (import.meta.env.DEV) {
           configApply,
           running: true,
           appVersion: "0.2.0",
+          codeyLaunchId: previewLaunchId,
           codexAppVersion: "26.601.21317",
           clientPlatform: previewClientPlatform,
           restartRequired: channelRestartRequired(),

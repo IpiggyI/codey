@@ -148,6 +148,7 @@ export type RuntimeStatus = {
   configApply?: ConfigApplyStatus | null;
   running: boolean;
   appVersion?: string;
+  codeyLaunchId?: string;
   codexAppVersion?: string;
   clientPlatform?: string;
   restartRequired?: boolean;

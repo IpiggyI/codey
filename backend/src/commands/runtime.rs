@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -27,6 +27,16 @@ mod crash_recovery;
 pub(super) use crash_recovery::CrashRecoveryBudget;
 
 const CODEX_APP_VERSION_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn codey_launch_id() -> &'static str {
+    static LAUNCH_ID: OnceLock<String> = OnceLock::new();
+    LAUNCH_ID.get_or_init(|| {
+        let started_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        format!("{}-{started_ms}", std::process::id())
+    })
+}
 
 pub(super) fn current_update_platform() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -147,6 +157,7 @@ async fn runtime_status_at(
         "configApply": apply_status,
         "running": runtime.is_some(),
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "codeyLaunchId": codey_launch_id(),
         "clientPlatform": current_update_platform(),
         "activeProviderId": active_provider_id,
         "channelNotice": channel_notice,
@@ -1020,6 +1031,26 @@ mod tests {
         store.save(&config).unwrap();
         let state = AppState::with_store(store);
         (home, state)
+    }
+
+    #[tokio::test]
+    async fn runtime_status_keeps_one_launch_id_per_codey_process() {
+        let first = super::runtime_status(&Arc::new(AppState::default()))
+            .await
+            .unwrap()["codeyLaunchId"]
+            .clone();
+        assert!(
+            first
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{}-", std::process::id()))
+        );
+        assert_eq!(
+            super::runtime_status(&Arc::new(AppState::default()))
+                .await
+                .unwrap()["codeyLaunchId"],
+            first
+        );
     }
 
     #[tokio::test]

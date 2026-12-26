@@ -38,6 +38,8 @@ import {
 } from "./channels";
 import { modelIdsEqual, uniqueModelIds } from "./modelIds";
 import { globalDefaultForProvider } from "./modelRoutes";
+import { PinnedAnnouncementBanner } from "./PinnedAnnouncementBanner";
+import { pinnedAnnouncementFor } from "./pinnedAnnouncement";
 import { CodeyBrandMark, SettingsModalShell } from "./SettingsModalShell";
 import { SettingsLayout, type SettingsPageId } from "./SettingsLayout";
 import { CodexExtensionsPage, type ExtensionTransport } from "./features/codex-extensions";
@@ -1307,6 +1309,8 @@ export function App({
       </Button>
     </div>
   );
+  const pinnedAnnouncement = pinnedAnnouncementFor(status.codexAppVersion);
+
   const brand = (
     <div className="sidebar-brand">
       <CodeyBrandMark />
@@ -1423,6 +1427,9 @@ export function App({
       <SettingsLayout
         active={overlayActive}
         brand={brand}
+        contentHeader={
+          <PinnedAnnouncementBanner announcement={pinnedAnnouncement} launchId={status.codeyLaunchId} />
+        }
         contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
         navigationRequest={navRequest}
