@@ -4,7 +4,7 @@
 // stats.lastModelRequest 中与通知对上的请求时间为锚点。会话 id 取自可见 composer。
 (() => {
   const PROBE_KEY = "__codeyConversationStats";
-  const VERSION = 5;
+  const VERSION = 6;
   const previous = window[PROBE_KEY];
   if (previous?.installed && (previous.version === VERSION || !previous.dispose)) return;
   previous?.dispose?.();
@@ -14,6 +14,7 @@
   const overlayId = `${barId}-overlay`;
   const styleScope = `:is(#${barId}, #${overlayId})`;
   const conversationAttribute = "data-above-composer-conversation-id";
+  const composerRootAttribute = "data-codex-composer-root";
   // 与 codey-inject.js 的会话识别保持同一优先级：先看可见 composer，再看
   // 会话元素属性、活动侧边栏项，最后退回 URL。
   const sessionIdAttributes = [
@@ -28,6 +29,7 @@
   const conversationTurnSelector = "[data-turn-key]";
   const contextAttributes = [
     ...sessionIdAttributes,
+    composerRootAttribute,
     "data-app-action-sidebar-thread-active",
     "data-app-action-sidebar-thread-id",
     "hidden",
@@ -69,7 +71,6 @@
 
   let statsElement = null;
   let composerHost = null;
-  let observedHost = null;
   let hostResizeObserver = null;
   let barPositionedForHost = null;
   let barGeometryDirty = true;
@@ -214,7 +215,7 @@
     String(value || "").trim().replace(/^local:/, "").trim()
   );
 
-  const resolveSessionId = (anchor = findVisibleComposerAnchor()) => {
+  const resolveSessionId = (anchor) => {
     // 可见输入框的空标识表示会话尚未建立，不从旧 URL 或侧边栏取回旧会话。
     if (anchor) return normalizeSessionId(anchor.getAttribute(conversationAttribute));
     // 一次查询取回全部后备属性的候选，再按属性优先级挑选可见元素。
@@ -253,19 +254,19 @@
     return true;
   };
 
-  // DOM 与窗口状态未变动时复用已确认的可见 composer 锚点，避免 1.1s 轮询
-  // 反复扫描全页并触发 getBoundingClientRect；sessionId 仍实时从属性读取。
+  // ChatGPT 普通和工作对话都使用相同的会话标记，只有 Codex 输入框为统计条预留空间。
+  const isCodexAnchor = (anchor) => Boolean(anchor?.parentElement?.hasAttribute(composerRootAttribute));
+
+  // 复用已确认可见的输入框，避免每次轮询都触发布局测量。
   const resolveSessionContext = (force = false) => {
-    if (!force && !contextDirty && cachedAnchorStillValid(cachedAnchor)) {
-      return {
-        anchor: cachedAnchor,
-        sessionId: normalizeSessionId(cachedAnchor.getAttribute(conversationAttribute)),
-      };
+    if (force || contextDirty || !cachedAnchorStillValid(cachedAnchor)) {
+      cachedAnchor = findVisibleComposerAnchor();
+      syncHostObserver(cachedAnchor?.parentElement);
+      contextDirty = false;
     }
-    const anchor = findVisibleComposerAnchor();
-    cachedAnchor = anchor;
-    contextDirty = false;
-    return { anchor, sessionId: resolveSessionId(anchor) };
+    // ChatGPT 输入框可见时也不能从侧栏或旧地址恢复 Codex 会话。
+    if (cachedAnchor && !isCodexAnchor(cachedAnchor)) return { anchor: null, sessionId: "" };
+    return { anchor: cachedAnchor, sessionId: resolveSessionId(cachedAnchor) };
   };
 
   const ensureStyle = () => {
@@ -274,7 +275,7 @@
     style.id = styleId;
     const reducedMotion = `${styleScope} .codey-cs-details { animation: none; }`;
     style.textContent = `
-      [data-codex-composer-root] > [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
+      [${composerRootAttribute}] > [${conversationAttribute}] ~ :last-child { margin-bottom: 34px !important; }
       ${styleScope} { --cs-text: var(--text-primary, CanvasText); --cs-muted: color-mix(in srgb, var(--cs-text) 60%, transparent); --cs-line: color-mix(in srgb, var(--cs-text) 11%, transparent); --cs-surface: color-mix(in srgb, var(--bg-primary, Canvas) 97%, var(--cs-text)); -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; box-sizing: border-box; width: 100%; min-width: 0; padding: 5px 4px 0; color: var(--cs-text); font: 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; font-variant-numeric: tabular-nums; }
       #${barId} { position: fixed; left: 0; bottom: 10px; z-index: 20; pointer-events: none !important; }
       ${styleScope} *, ${styleScope} *::before { box-sizing: border-box; }
@@ -334,20 +335,26 @@
   // 输入区宽度变化不一定伴随窗口 resize（侧栏拖拽、右侧面板开合），
   // 所以对当前 composer 容器挂一个尺寸观察器。
   const syncHostObserver = (host) => {
-    const nextHost = host?.isConnected !== false ? host || null : null;
-    if (observedHost === nextHost) return;
-    if (observedHost && hostResizeObserver) hostResizeObserver.unobserve?.(observedHost);
-    observedHost = nextHost;
-    if (!observedHost) return;
+    if (composerHost === host) return;
+    if (composerHost) hostResizeObserver?.unobserve(composerHost);
+    composerHost = host;
+    if (!host) return;
     const Observer = typeof ResizeObserver === "function" ? ResizeObserver : window.ResizeObserver;
     if (typeof Observer !== "function") return;
-    hostResizeObserver ||= new Observer(() => {
-      if (disposed || !statsElement || statsElement.hidden) return;
+    hostResizeObserver ||= new Observer((entries) => {
+      if (disposed) return;
+      // 客户端可用 display:none 切换已挂载的页面，两个方向都要重新识别可见输入框。
+      if (entries.some(entry => entry.target === composerHost && entry.contentRect.width === 0)) {
+        hideBar();
+        scheduleRescan();
+        return;
+      }
+      if (!statsElement || statsElement.hidden) return;
       barGeometryDirty = true;
       resizePending = true;
       schedulePanelPosition();
     });
-    hostResizeObserver.observe(observedHost);
+    hostResizeObserver.observe(host);
   };
 
   const setStyle = (element, name, value) => {
@@ -390,19 +397,13 @@
   // 状态条常驻挂载在 body 并固定在会话底部，避免随会话切换反复从旧
   // composer 容器卸载并重新插入新容器；水平范围跟随当前可见 composer。
   // 返回档位是否变化，由调用方决定是否重写摘要文字。
-  const positionBar = (
-    host = composerHost?.isConnected ? composerHost : findVisibleComposerAnchor()?.parentElement,
-    anchor = null,
-    force = false,
-  ) => {
+  const positionBar = (anchor, force = false) => {
+    const host = anchor?.parentElement;
     if (!statsElement || !host) {
-      syncHostObserver(null);
       barPositionedForHost = null;
       barGeometryDirty = true;
       return false;
     }
-    composerHost = host;
-    syncHostObserver(host);
     if (
       !force
       && !barGeometryDirty
@@ -446,10 +447,8 @@
     return densityChanged;
   };
 
-  const ensureBar = (anchor = findVisibleComposerAnchor()) => {
-    const host = anchor?.parentElement;
-    if (!host) return null;
-    composerHost = host;
+  const ensureBar = (anchor) => {
+    if (!anchor) return null;
     const root = document.body || document.documentElement;
     let bar = document.getElementById(barId) || statsElement;
     if (!bar?.__codeyCs) {
@@ -569,7 +568,7 @@
       root.appendChild(overlay);
     }
     statsElement = bar;
-    positionBar(host, anchor, needsMeasure);
+    positionBar(anchor, needsMeasure);
     return bar;
   };
 
@@ -614,7 +613,7 @@
   const positionPanel = (anchor, onlyIfMoved = false) => {
     const refs = statsElement?.__codeyCs;
     if (!refs?.active) return;
-    if (!statsElement.isConnected || !(anchor === undefined ? findVisibleComposerAnchor() : anchor)) { setExpanded(false); return; }
+    if (!statsElement.isConnected || !isCodexAnchor(anchor === undefined ? findVisibleComposerAnchor() : anchor)) { setExpanded(false); return; }
     syncPanelTheme();
     const panel = refs.panels[refs.active];
     const rect = refs.buttons[refs.active].getBoundingClientRect();
@@ -638,7 +637,7 @@
     const shouldPositionBar = resizePending;
     resizePending = false;
     if (disposed) return;
-    const densityChanged = shouldPositionBar ? positionBar(undefined, null, true) : false;
+    const densityChanged = shouldPositionBar ? positionBar(resolveSessionContext().anchor, true) : false;
     if (densityChanged && statsElement && !clearTimer) syncSummaryText(statsElement);
     if (fitPending) {
       fitPending = false;
@@ -718,7 +717,7 @@
     barGeometryDirty = true;
     if (hadStats && sessionId && anchor && statsElement) {
       setHidden(statsElement, false);
-      positionBar(anchor.parentElement, anchor, true);
+      positionBar(anchor, true);
       clearTimer = setTimeout(() => {
         clearTimer = 0;
         if (!disposed && !fetchAttempted) render();
@@ -938,18 +937,16 @@
     return { contextLabel: `上下文占用 ${contextKnown ? contextText : "未知"}`, cost: costText };
   };
 
-  const render = (anchor) => {
+  const hideBar = () => {
+    barPositionedForHost = null;
+    barGeometryDirty = true;
+    if (statsElement) { setHidden(statsElement, true); setExpanded(false); }
+  };
+
+  const render = (anchor = resolveSessionContext(true).anchor) => {
     if (disposed) return;
     const bar = ensureBar(anchor);
-    if (!bar) {
-      syncHostObserver(null);
-      barPositionedForHost = null;
-      barGeometryDirty = true;
-      // 输入框不可见（例如离开会话页）时，若旧宿主仍在隐藏会话里，显式
-      // 隐藏状态条，避免恢复可见时短暂展示过期数据。
-      if (statsElement) { setHidden(statsElement, true); setExpanded(false); }
-      return;
-    }
+    if (!bar) return hideBar();
     const revision = contentRevision;
     setHidden(bar, false);
     const data = { ...stats };
@@ -1738,7 +1735,7 @@
       void loadAccountIdentity();
     });
     // 发送入口只看当前输入卡片：Enter 提交或点击卡片内按钮。误判只多一次轮询。
-    const activeComposerHost = () => !statsElement?.hidden && composerHost?.isConnected ? composerHost : null;
+    const activeComposerHost = () => statsElement?.hidden === false && composerHost?.isConnected ? composerHost : null;
     const inComposer = (target) => Boolean(target && !containsStats(target) && activeComposerHost()?.contains(target));
     listen(document, "keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && inComposer(event.target)) {
@@ -1769,7 +1766,7 @@
         const anchor = cacheAnchorByThread.get(currentSessionId);
         return {
           sessionId: currentSessionId,
-          anchorFound: Boolean(findVisibleComposerAnchor()),
+          anchorFound: isCodexAnchor(findVisibleComposerAnchor()),
           mounted: statsElement?.isConnected === true,
           hidden: statsElement?.hidden !== false,
           density: currentDensity,
@@ -1800,7 +1797,6 @@
         setExpanded(false);
         hostResizeObserver?.disconnect?.();
         hostResizeObserver = null;
-        observedHost = null;
         releaseNotifications();
         window.__codeyConversationStatsObserver?.disconnect?.();
         delete window.__codeyConversationStatsObserver;
