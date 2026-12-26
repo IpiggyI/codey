@@ -1028,12 +1028,11 @@ pub(super) async fn terminate_unix_codex_processes(
     ];
     let mut poll_index = 0usize;
     let remaining = loop {
-        let currently_owned = owned_unix_codex_process_ids(
+        // 只追踪已确认身份的旧进程及其子进程；更新器可能已从同一路径启动新版。
+        let currently_owned = crate::process_tree::process_ids_with_descendants(
             &processes,
-            app_dir,
-            process_id,
-            process_group_id,
-            launch_marker,
+            crate::process_tree::matching_process_ids(&processes, &known_processes),
+            std::process::id(),
         );
         let newly_discovered = currently_owned
             .into_iter()
