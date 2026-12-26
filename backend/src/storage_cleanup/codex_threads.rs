@@ -207,18 +207,28 @@ fn subagent_parent_id(source: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// 每个会话文件声明的一组会话 ID；会话目录含链接或头部不可读时返回错误。
+fn session_file_ids(codex_home: &Path) -> Result<Vec<Vec<String>>, String> {
+    complete_session_files(codex_home)
+        .map_err(|e| format!("{e:#}"))?
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !crate::rollout_file::is_rollout(&name) {
+                return Ok(uuids_in(&name));
+            }
+            read_rollout_header_meta(&path)
+                .map(|header| header.related_ids)
+                .map_err(|e| format!("无法确认会话身份 {}：{e:#}", path.display()))
+        })
+        .collect()
+}
+
 fn load_external_live_ids(codex_home: &Path, dbs: &[PathBuf]) -> Result<HashSet<String>, String> {
-    let mut ids = HashSet::new();
-    for path in complete_session_files(codex_home).map_err(|e| format!("{e:#}"))? {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if crate::rollout_file::is_rollout(&name) {
-            let header = read_rollout_header_meta(&path)
-                .map_err(|e| format!("无法确认会话身份 {}：{e:#}", path.display()))?;
-            ids.extend(header.related_ids);
-        } else {
-            ids.extend(uuids_in(&name));
-        }
-    }
+    let mut ids: HashSet<_> = session_file_ids(codex_home)?
+        .into_iter()
+        .flatten()
+        .collect();
     ids.extend(session_index_ids(codex_home)?);
 
     for db in dbs {
@@ -413,11 +423,32 @@ impl KnownThreads {
         Ok(Self { ids: live_ids })
     }
 
-    /// 只包含 Codex 数据库与会话索引中登记的会话，不包含仅凭正文文件名识别的会话。
+    /// Codex 数据库与会话索引中登记的会话，以及与它们有父子或分叉关系的会话；
+    /// 不包含仅凭正文文件识别的会话。
     pub(super) fn load_registered(codex_home: &Path) -> Result<Self, String> {
         let mut registered = Self::registered_database_ids(codex_home)?;
-        registered.ids.extend(session_index_ids(codex_home)?);
+        registered.extend_ids(session_index_ids(codex_home)?);
+        registered.extend_related(&session_file_ids(codex_home)?);
         Ok(registered)
+    }
+
+    pub(super) fn extend_ids(&mut self, ids: Vec<String>) {
+        self.ids.extend(ids);
+    }
+
+    /// 沿会话头部声明的关系扩展，直到不再出现新的关联会话。
+    pub(super) fn extend_related(&mut self, groups: &[Vec<String>]) {
+        loop {
+            let before = self.ids.len();
+            for group in groups {
+                if group.iter().any(|id| self.contains(id)) {
+                    self.ids.extend(group.iter().cloned());
+                }
+            }
+            if self.ids.len() == before {
+                return;
+            }
+        }
     }
 
     pub(super) fn registered_database_ids(codex_home: &Path) -> Result<Self, String> {
@@ -427,6 +458,14 @@ impl KnownThreads {
                 for &(table, column) in SESSION_REFERENCE_COLUMNS {
                     collect_column(connection, table, column, &mut ids)?;
                 }
+                collect_column(connection, "threads", "attached_thread_parent_id", &mut ids)?;
+                let mut sources = HashSet::new();
+                collect_column(connection, "threads", "source", &mut sources)?;
+                ids.extend(
+                    sources
+                        .iter()
+                        .filter_map(|source| subagent_parent_id(source)),
+                );
                 Ok(())
             })
             .map_err(|error| format!("无法读取 {} 中的会话记录：{error}", db.display()))?;

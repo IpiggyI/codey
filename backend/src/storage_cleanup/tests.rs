@@ -997,6 +997,97 @@ fn session_safety_registered_after_preview_keeps_segment() {
     }
 }
 
+/// 父会话只被登记的子会话引用：预览不列出；预览后才出现引用时，强制删除也要保留。
+#[test]
+fn session_safety_parent_of_registered_session_is_kept() {
+    let parent = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let middle = "01a1f7b8-a83f-7462-93c9-d58ac785d38e";
+    let child = "01a1f7b8-a83f-7462-93c9-d58ac785d39f";
+    let write = |home: &Path, id: &str, payload: serde_json::Value| {
+        let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+        fs::write(
+            &path,
+            json!({"type":"session_meta","payload":payload}).to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let register = |home: &Path, attached: Option<&str>, source: Option<String>| {
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT, attached_thread_parent_id TEXT, source TEXT)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3)",
+            rusqlite::params![child, attached, source],
+        )
+        .unwrap();
+    };
+    let subagent = json!({"subagent":{"thread_spawn":{"parent_thread_id":parent}}}).to_string();
+    let add_reference = |home: &Path, name: &str| match name {
+        "attached" => register(home, Some(parent), None),
+        "source" => register(home, None, Some(subagent.clone())),
+        _ => {
+            write(home, middle, json!({"id":middle,"forked_from_id":parent}));
+            write(home, child, json!({"id":child,"forked_from_id":middle}));
+            register(home, None, None);
+        }
+    };
+    for name in ["attached", "source", "headers"] {
+        let sb = TestSandbox::new();
+        let home = &sb.roots.codex_home;
+        fs::create_dir(home.join("sessions")).unwrap();
+        let path = write(home, parent, json!({"id":parent}));
+        let scan =
+            || scan_storage_cleanup("parent".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+        let (report, snapshot) = scan();
+        let item = report
+            .protected
+            .iter()
+            .find(|item| item.session_meta.is_some())
+            .unwrap();
+        add_reference(home, name);
+        let exec =
+            execute_storage_cleanup_with_options(snapshot, std::slice::from_ref(&item.id), true);
+        assert!(path.exists(), "{name}");
+        assert!(exec.cleaned.is_empty(), "{name}");
+        assert!(
+            scan()
+                .0
+                .protected
+                .iter()
+                .all(|item| item.session_meta.is_none()),
+            "{name}"
+        );
+    }
+}
+
+/// 有会话头部不可读时，无法排除它引用了目标会话，强制删除必须停止。
+#[test]
+fn session_safety_unreadable_header_blocks_force_delete() {
+    let sb = TestSandbox::new();
+    let home = &sb.roots.codex_home;
+    fs::create_dir(home.join("sessions")).unwrap();
+    let id = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+    fs::write(
+        &path,
+        json!({"type":"session_meta","payload":{"id":id}}).to_string(),
+    )
+    .unwrap();
+    fs::write(home.join("sessions/rollout-broken.jsonl"), "{").unwrap();
+    let (report, snapshot) =
+        scan_storage_cleanup("broken".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let item = report
+        .protected
+        .iter()
+        .find(|item| item.session_meta.is_some())
+        .unwrap();
+    execute_storage_cleanup_with_options(snapshot, std::slice::from_ref(&item.id), true);
+    assert!(path.exists());
+}
+
 #[test]
 fn session_safety_external_ids_include_header() {
     let sb = TestSandbox::new();

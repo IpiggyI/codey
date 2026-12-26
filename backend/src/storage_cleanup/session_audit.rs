@@ -35,10 +35,11 @@ pub(super) fn inspect_sessions_readonly(
     cancelled: &AtomicBool,
 ) -> Result<ReadonlySessionAudit> {
     let mut audit = ReadonlySessionAudit::default();
-    let registered = KnownThreads::registered_database_ids(home).map_err(anyhow::Error::msg)?;
+    let mut registered = KnownThreads::registered_database_ids(home).map_err(anyhow::Error::msg)?;
     let index = session_index_ids(home).map_err(anyhow::Error::msg)?;
     let indexed: HashSet<_> = index.iter().collect();
     let mut present = HashSet::new();
+    let mut groups = Vec::new();
     for path in session_files(home, Some(cancelled), &mut audit.linked_session_paths)? {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(audit);
@@ -57,6 +58,7 @@ pub(super) fn inspect_sessions_readonly(
             }
         };
         present.extend(header.related_ids.iter().cloned());
+        groups.push(header.related_ids.clone());
         // 压缩记录参与存活核对，保持在强制删除范围之外。
         if rollout_file::compressed(&path)
             || header
@@ -87,5 +89,11 @@ pub(super) fn inspect_sessions_readonly(
             .filter(|id| !registered.contains(id) && !present.contains(*id))
             .count();
     }
+    // 登记会话的父会话和分叉来源可能只在对方头部中留有记录，读完全部头部后再排除。
+    registered.extend_ids(index);
+    registered.extend_related(&groups);
+    audit
+        .orphan_rollouts
+        .retain(|orphan| !orphan.related_ids.iter().any(|id| registered.contains(id)));
     Ok(audit)
 }
