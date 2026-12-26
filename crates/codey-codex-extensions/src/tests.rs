@@ -1876,3 +1876,30 @@ fn inventory_read_cache_does_not_charge_repeated_reads() {
     }
     cache.ensure_complete().unwrap();
 }
+
+#[test]
+fn ambiguous_skill_identity_cannot_pass_preview_or_installation() {
+    let f = Fixture::new("");
+    for manifest in [
+        "---\nname: original\ndescription: fine\n'name': replacement\n---\n",
+        "---\nname: original\ndescription: fine\nmetadata: {\"version\": 1, \"version\": 2}\n---\n",
+    ] {
+        fs::write(f.source.join("SKILL.md"), manifest).unwrap();
+        let preview = f
+            .service
+            .dispatch(json!({"action":"preview_skill_install","sourcePath":f.source}));
+        let install = f.mutate(json!({"action":"install_skill","sourcePath":f.source}));
+        for result in [preview, install] {
+            let detail = result.unwrap_err().to_string();
+            assert!(
+                detail.contains("SKILL.md") && detail.contains("duplicate"),
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(f.source.join("SKILL.md")).unwrap(),
+            manifest
+        );
+    }
+    assert!(!f.home.join("skills/replacement").exists());
+}
