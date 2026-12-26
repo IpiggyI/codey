@@ -193,7 +193,10 @@ test("26.1215 transport applies catalog hooks only to local requests and keeps a
   const patched = patch(source);
   assert.ok(patched);
   assert.equal(patch(patched), null);
-  const Client = Function(`${patched};return C`)();
+  const authorized = patch(source.replace("{request:t,hostId:",
+    "{...this.isBrowserSubmission(e,n)?{isUserSubmission:!0}:{},...null==n.authorizeDispatch?{}:{authorizeDispatch:n.authorizeDispatch},request:t,hostId:"));
+  assert.match(authorized, /let __codeyRoute=/);
+  assert.equal(patch(authorized), null);
   const calls = [];
   globalThis.__codeyModelWhitelistPatch = {
     rewriteOutgoingMessage({ request }) {
@@ -203,8 +206,10 @@ test("26.1215 transport applies catalog hooks only to local requests and keeps a
     trackOutgoingMessage: ({ request }) => calls.push(request.id),
     rewriteIncomingResult: (method, value) => { calls.push(method); return value + 1; },
   };
-  for (const hostId of ["remote", "local"]) {
+  for (const [code, hostId] of [[patched, "remote"], [patched, "local"], [authorized, "remote"], [authorized, "local"]]) {
+    const Client = Function(`${code};return C`)();
     const client = new Client();
+    client.isBrowserSubmission = () => true;
     client.hostId = hostId;
     const dispatched = [];
     client.transport = { request: payload => dispatched.push(payload) };
@@ -212,7 +217,12 @@ test("26.1215 transport applies catalog hooks only to local requests and keeps a
     await assert.rejects(client.enqueueRequest("model/list", {}, {}, undefined, null, { aborted: true }), /aborted/);
     assert.equal(dispatched.length, 0);
     calls.length = 0;
-    assert.equal(await client.sendRequest("model/list", { modelProvider: "user" }, {}), "mcp_request_enqueued");
+    const authorizeDispatch = () => false;
+    assert.equal(await client.sendRequest("model/list", { modelProvider: "user" }, { authorizeDispatch }), "mcp_request_enqueued");
+    if (code === authorized) {
+      assert.equal(dispatched[0].authorizeDispatch, authorizeDispatch);
+      assert.equal(dispatched[0].isUserSubmission, true);
+    }
     assert.equal(dispatched[0].hostId, hostId);
     assert.equal(dispatched[0].request.params.modelProvider, "user");
     assert.equal(dispatched[0].request.params.includeHidden, hostId === "local" ? true : undefined);
@@ -395,6 +405,16 @@ test("rspack performance gates cap pierre workers and skip orbit preload, route 
   const pierreCfg = Function(`${patchedPierre};return render()`)();
   assert.equal(pierreCfg.poolSize, 1);
   assert.equal(pierreCfg.totalASTLRUCacheSize, 32);
+  for (const cacheSize of [100, 16]) {
+    const extended = pierreSource.replace("CacheSize:100", `CacheSize:${cacheSize},mainThreadMaxCharacters:1e5`);
+    const patched = patch(extended, pierreUrl);
+    assert.ok(patched?.includes("/*codey-pierre-pool-size*/"));
+    const config = Function(`${patched};return render()`)();
+    assert.equal(config.poolSize, 1);
+    assert.equal(config.totalASTLRUCacheSize, Math.min(32, cacheSize));
+    assert.equal(config.mainThreadMaxCharacters, 100000);
+    assert.equal(patch(patched, pierreUrl), null);
+  }
   for (const cacheSize of [100, 32]) {
     const singleWorker = pierreSource.replace("poolSize:2", "poolSize:1").replace("Size:100", `Size:${cacheSize}`);
     const patchedSingleWorker = patch(singleWorker, pierreUrl);
@@ -925,12 +945,19 @@ test("Codex 26.1117 manager registry and reconciliation use history attachment a
   const modern = patch(executionStateOnly);
   assert.match(modern, /async codeyReconcileCompletedConversation\(/);
   assert.equal(patch(modern), null);
-  for (const code of [patched, modern]) {
+  const delegated = patch(executionStateOnly.replace(
+    "return null==n?null:{originator:n.originator,inProgress:el(n),activeTurnId:n.activeTurnId??null}",
+    "return eK.U(n,null==t?null:X.h(n,t,this.history.turnMergePolicy),this.history.turnMergePolicy)",
+  ) + "const eK={U:n=>({inProgress:el(n),activeTurnId:n.activeTurnId})}");
+  assert.match(delegated, /async codeyReconcileCompletedConversation\(/);
+  assert.equal(patch(delegated), null);
+  for (const code of [patched, modern, delegated]) {
     const Manager = Function("el", `${code};return M`)((conversation) => conversation.running === true);
     const create = ({ attached = true, activeTurnId = "turn-1" } = {}) => {
       const conversation = { running: true, activeTurnId, cwd: "/work" };
       const instance = new Manager();
       Object.assign(instance, {
+        history: { turnMergePolicy: {} },
         threadStore: { getConversation: () => conversation },
         streamState: { hasLocalHistorySubscription: () => attached },
         inactiveThreadUnsubscriber: { clearConversationStreamOwnership: () => { instance.cleared = true; } },
@@ -947,6 +974,18 @@ test("Codex 26.1117 manager registry and reconciliation use history attachment a
     assert.equal(owned.instance.cleared, true);
     assert.equal(owned.conversation.resumeState, "needs_resume");
     assert.deepEqual(owned.instance.resumed.map((params) => params.workspaceRoots), [["/work"]]);
+    const pending = create();
+    pending.conversation.unconfirmedTurnSubmissions = [{ terminal: false }];
+    assert.equal(await pending.instance.codeyReconcileCompletedConversation({ conversationId: "thread-1" }), false);
+    assert.equal(pending.instance.reads.length, 2);
+    const changed = create();
+    changed.instance.sendRequest = async () => {
+      if (changed.instance.reads.length === 1) changed.conversation.activeTurnId = "turn-2";
+      return changed.instance.reads.shift();
+    };
+    assert.equal(await changed.instance.codeyReconcileCompletedConversation({ conversationId: "thread-1" }), false);
+    assert.equal(changed.instance.reads.length, 0);
+    assert.equal(changed.instance.cleared, undefined);
     for (const options of [{ attached: false }, { activeTurnId: null }]) {
       const skipped = create(options);
       assert.equal(await skipped.instance.codeyReconcileCompletedConversation({ conversationId: "thread-1" }), false);
@@ -2014,9 +2053,17 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     'let connect=(t,n,r)=>{let account={hostId:t,rpc:O.account};let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,directPortGeneration:r,supportsTranscriptToolUpdates:!0,asyncSnapshots:!1};return W};',
     'return{dup:()=>O.dup(),connect,disconnect:N}}',
   ].join("");
+  const spread = hosted.replace(
+    "let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,directPortGeneration:r,supportsTranscriptToolUpdates:!0,asyncSnapshots:!1}",
+    "let a={directPortGeneration:r,supportsTranscriptToolUpdates:!0,supportsRemoteFirstSendAdmission:!0};let W={hostId:t,rpc:n,cloudThreadDeletion:O.cloudThreadDeletion,...a,asyncSnapshots:null!=r}",
+  );
   const hostedPatched = patch(hosted);
   assert.ok(hostedPatched?.includes("globalThis.__codeyAppServerManagerHosted=true;"));
-  assert.ok(hostedPatched?.includes("__codeyAppServerRequestClients"));
+  assert.ok(hostedPatched?.includes("/*codey-hosted-client-register*/"));
+  const spreadPatched = patch(spread);
+  assert.ok(spreadPatched?.includes("/*codey-hosted-client-register*/"));
+  assert.ok(patch(spread.replace("directPortGeneration:r,", ""))?.includes("/*codey-hosted-client-register*/"));
+  assert.equal(patch(spreadPatched), null);
   assert.equal(patch(hostedPatched), null, "hosted manager patch is idempotent");
   delete globalThis.__codeyAppServerManagerHosted;
   delete globalThis.__codeyAppServerRequestClients;
@@ -2033,8 +2080,12 @@ test("rspack hosted manager marker registers/cleans up RPC clients and follows r
     const connected = mgr.connect("local", rpc, 1);
     assert.equal(connected.supportsTranscriptToolUpdates, true);
     assert.equal(connected.directPortGeneration, 1);
+    const current = Function("v", `${spreadPatched};return E`)({ appServices: { appServerManagers: {} } })(new Map());
     const remote = { sendRequest() {} };
-    mgr.connect("remote", remote, 2);
+    const connection = current.connect("remote", remote, 2);
+    assert.equal(connection.directPortGeneration, 2);
+    assert.equal(connection.supportsRemoteFirstSendAdmission, true);
+    assert.equal(connection.asyncSnapshots, true);
     assert.equal(globalThis.__codeyAppServerRequestClients?.get("remote"), remote);
     assert.equal(globalThis.__codeyAppServerRequestClients?.get("local"), rpc);
     mgr.disconnect("local", { connection: { client: {}, stop() {} } }, "replaced");
@@ -2416,13 +2467,21 @@ test("26.1215 turn diff analytics stop before capture and leave review available
     'async complete(r){let a=Z.get(r);if(null==a)return;let[u,d]=await Promise.all([a.capture,a.visualizationSnapshot]);if(null==u)return;await drop(u)},',
     'review(){return git.request({method:"turn-diff-capture-start",params:{operationSource:"review_model"}})},size(){return Z.size}}}',
   ].join("");
+  const current = turnDiffSource.replace(
+    'en=t=>X&&enabled()&&"last-turn-only"!==s.mode,',
+    'b=s.host(s),en=()=>{if(!X||!enabled()||"last-turn-only"===s.get(s.mode))return null;let n=s.account(s,b,"turn_diff");return null!=n&&s.flag(s,"586515394")?n:null},',
+  ).replace("if(!en(n))return;", "let i=en();if(null==i||null==s.get(s.events).submitCodexAnalyticsEvent)return;");
   const patchedTurnDiff = patch(turnDiffSource, chunkUrl);
   assert.ok(patchedTurnDiff?.includes("/*codey-turn-diff-analytics-skip*/"));
   assert.equal(patch(patchedTurnDiff, chunkUrl), null);
   const runTurnDiff = async (source) => {
     const calls = [];
     const diff = Function(`${source};return makeDiff`)()(
-      { getTurnDiffContext: async () => calls.push("context") },
+      {
+        getTurnDiffContext: async () => calls.push("context"),
+        host: () => "local", get: () => ({ submitCodexAnalyticsEvent() {} }),
+        account: () => { calls.push("account"); return {}; }, flag: () => true,
+      },
       { request: async ({ method, params }) => calls.push([method, params.operationSource]) },
       async () => calls.push("visualization"),
       () => true,
@@ -2439,6 +2498,11 @@ test("26.1215 turn diff analytics stop before capture and leave review available
     size: 1,
   });
   assert.deepEqual(await runTurnDiff(patchedTurnDiff), { calls: [review], size: 0 });
+  const currentPatched = patch(current);
+  assert.ok(currentPatched?.includes("/*codey-turn-diff-analytics-skip*/"));
+  assert.equal(patch(currentPatched), null);
+  assert.equal((await runTurnDiff(current)).calls[0], "account");
+  assert.deepEqual(await runTurnDiff(currentPatched), { calls: [review], size: 0 });
   assert.deepEqual(logs, []);
 });
 
@@ -2738,7 +2802,7 @@ test("26.1215 active conversations mark new replies read", async () => {
     "function createMarkReadEffect(o,a,c,u,d,h,X){",
     'const PIN_ERR=Symbol("pin and history disagree");',
     "function check(t,e,q,z,w){let p=z.current_node??t(d.Od,e);if(z.async_status!==X.Y.UNREAD||z.history_revision!==w)return q;let k=t(d.r4,e);return[PIN_ERR,p,k]}",
-    "return function mount(y,f,v){",
+    "return function mount(y,f,v){let X=[f,v,y];",
     "let marker={isTranscriptVisible:v,dismiss:()=>y.get(h.m)?.dismissCurrent()};",
     "if(!v)return()=>{};",
     'let e=y.watch(e=>{let{get:t}=e,n=!0===t(o.$O);if(d.q(y,f,n),!n)return;let r=!1;return y.watch(e=>{let{get:t}=e;if(r)return;let n=t(d.jS,f);null!=n&&"tpp"!==t(d.uh,f)&&null!=t(c.chatGptConversationQueryById$,n).data&&(r=!0,null==y.get(a.sx,f)&&u.L4(y,n).catch(()=>{r=!1}))})});',
@@ -2878,6 +2942,9 @@ test("26.1215 active conversations mark new replies read", async () => {
   tppScope.set("asyncStatus", "tpp-1", "unread");
   await flushMicrotasks();
   assert.deepEqual(markReadCalls, ["tpp-1"], "unread tpp conversation clears unread status via convId");
+  tppScope.set("convQuery", "srv-tpp-1", { data: { async_status: XMod.Y.UNREAD } });
+  await flushMicrotasks();
+  assert.deepEqual(markReadCalls, ["tpp-1", "tpp-1"], "server unread uses the module enum too");
   unmountTpp();
   assert.deepEqual(logs, []);
 });
@@ -3037,6 +3104,43 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
   );
 });
 
+test("file contents copy keeps the native cache, remote hosts and cloud workspaces separate", async () => {
+  const { logs, patch } = await installPatch();
+  const source = [
+    'const action="workspace-file-copy-contents",o={P:args=>({queryKey:args})},s={D:{FIVE_SECONDS:5000}};',
+    'function copy(e,{hostId:t,environmentId:n,executorAccess:u,path:c}){if(n)return "cloud";',
+    'let d=o.P({hostId:t,path:c}),p=e.getQueryData(d.queryKey);return null!=p?l.E(p.contents):l.l(e.fetchQuery({...d,gcTime:s.D.FIVE_SECONDS}).then(({contents:e})=>e))}',
+  ].join("");
+  const patched = patch(source);
+  assert.ok(patched?.includes("/*codey-file-copy*/"));
+  assert.equal(patch(patched), null);
+  assert.deepEqual(logs, []);
+  const calls = [];
+  const runtime = {
+    copyLocalFileContents(path, copy) {
+      calls.push(path);
+      return path === "video.mp4" ? false : copy();
+    },
+  };
+  const copy = vm.runInNewContext(`${patched};copy`, {
+    __codeySharedRuntime: runtime, l: { E: text => text, l: promise => promise },
+  });
+  const client = {
+    getQueryData: ({ path }) => path === "cached" ? { contents: "cached text" } : null,
+    async fetchQuery({ queryKey, gcTime }) {
+      assert.equal(gcTime, 5000);
+      calls.push(`read:${queryKey.path}`);
+      return { contents: "file text" };
+    },
+  };
+  assert.equal(await copy(client, { hostId: "local", path: "video.mp4" }), false);
+  assert.equal(await copy(client, { path: "cached" }), "cached text");
+  assert.equal(await copy(client, { hostId: "local", path: "file" }), "file text");
+  assert.equal(await copy(client, { hostId: "ssh", path: "remote" }), "file text");
+  assert.equal(await copy(client, { environmentId: "cloud", path: "video.mp4" }), "cloud");
+  assert.deepEqual(calls, ["video.mp4", "cached", "file", "read:file", "read:remote"]);
+});
+
 test("large single-line Pierre files use plain text and horizontal scroll without changing edits (#68919)", async () => {
   const { logs, patch } = await installPatch();
   const source = [
@@ -3048,6 +3152,9 @@ test("large single-line Pierre files use plain text and horizontal scroll withou
   assert.ok(patched?.includes("/*codey-long-line-editor*/"));
   assert.equal(patch(patched), null);
   assert.equal(patch(source.replace("disableWorkerPool:!0", "disableWorkerPool:!1")), null);
+  const current = patch(source.replace("searchOptions:{disableShortcuts:!0},", ""));
+  assert.ok(current?.includes("/*codey-long-line-editor*/"));
+  assert.equal(patch(current), null);
   const render = Function(`${patched};return editor`)();
   const onEdit = () => {};
   const base = Object.freeze({ overflow: "wrap", tokenizeMaxLength: 100000, theme: "light" });
@@ -3056,6 +3163,10 @@ test("large single-line Pierre files use plain text and horizontal scroll withou
   );
   const contents = JSON.stringify({ value: "x".repeat(4_145_729) });
   const file = Object.freeze({ contents });
+  const currentEditor = Function(`${current};return editor`)()({ file }, { fileOptions: {}, onEdit }, base, "split", "json");
+  assert.equal(currentEditor.options.overflow, "scroll");
+  assert.equal(currentEditor.options.tokenizeMaxLength, 0);
+  assert.equal(currentEditor.onItemEditChange, onEdit);
   const large = renderFile(file);
   assert.equal(large.options.overflow, "scroll");
   assert.equal(large.options.tokenizeMaxLength, 0);

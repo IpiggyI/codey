@@ -849,6 +849,11 @@ mod tests {
                 "directPortGeneration:",
             ),
             (
+                "local workspace file copy",
+                "workspace-file-copy-contents .getQueryData( .FIVE_SECONDS",
+                ".contents)",
+            ),
+            (
                 "thread speed comparison",
                 ".tierUnavailable(",
                 ".serviceTiers?.find(",
