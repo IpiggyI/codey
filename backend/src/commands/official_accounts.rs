@@ -1096,6 +1096,7 @@ mod tests {
                     reset_credits: Some(account_usage::AccountResetCredits {
                         available_count: 2,
                         next_expires_at: Some(1_800_000_000),
+                        expires_at: vec![1_800_000_000, 1_800_600_000],
                     }),
                     additional_limits: vec![],
                     account_label: None,
@@ -1110,7 +1111,8 @@ mod tests {
             response["resetCredits"],
             json!({
                 "availableCount": 2,
-                "nextExpiresAt": 1_800_000_000
+                "nextExpiresAt": 1_800_000_000,
+                "expiresAt": [1_800_000_000, 1_800_600_000]
             })
         );
         assert!(!response.to_string().contains("secret"));

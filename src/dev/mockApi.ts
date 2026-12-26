@@ -1125,10 +1125,10 @@ if (import.meta.env.DEV) {
             primary: { usedPercent: used, windowMinutes: 300, resetsAt: now + 2 * 3600 },
             secondary: { usedPercent: used / 2, windowMinutes: 10080, resetsAt: now + 3 * 86400 },
           };
-          // 后端快照带官方重置次数；OfficialUsageSnapshot 暂不声明该字段，只在预览返回里附带。
           // plus 账号的最近过期时间落在 12 小时内，用来预览过期预警。
-          const resetCredits = { availableCount: 2, nextExpiresAt: now + (account.planType === "plus" ? 6 * 3600 : 5 * 86400) };
-          return { ...snapshot, resetCredits, status: "ok", authGeneration: previewUsageGeneration };
+          const expiresAt = [now + (account.planType === "plus" ? 6 * 3600 : 5 * 86400), now + 10 * 86400];
+          snapshot.resetCredits = { availableCount: 2, nextExpiresAt: expiresAt[0], expiresAt };
+          return { ...snapshot, status: "ok", authGeneration: previewUsageGeneration };
         }
         if (command === "query_official_account_subscription") {
           const account = previewAccounts.find((item) => item.id === args.accountId);

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -24,6 +26,10 @@ const USAGE_ENDPOINTS: [&str; 2] = [
 const ACCOUNT_USAGE_CACHE_TTL: Duration = Duration::from_secs(30);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+// 重置次数的过期明细是独立接口。单次的过期时间发放后不变，按账号缓存较久，
+// 避免每次刷新额度都多打一次明细请求；明细失败后较长时间不再重试。
+const RESET_CREDIT_DETAILS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const RESET_CREDIT_DETAILS_RETRY: Duration = Duration::from_secs(30 * 60);
 const ACCOUNT_USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ACCOUNT_USAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_JWT_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -148,6 +154,111 @@ pub struct AccountResetCredits {
     pub available_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_expires_at: Option<u64>,
+    /// 各次重置未过期的过期时间（升序）；明细不可用或没有过期时间时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expires_at: Vec<u64>,
+}
+
+/// 上次取得的重置次数明细。剩余次数减去其后已自然过期的条数仍等于当前次数时
+/// 直接复用；次数对不上（核销或新发放）或超过 TTL 才重新请求。
+#[derive(Debug, Clone)]
+struct ResetCreditDetails {
+    available_count: u64,
+    expires_at: Vec<u64>,
+    checked_at: Instant,
+    failed: bool,
+}
+
+impl ResetCreditDetails {
+    fn matches_count(&self, available_count: u64, now_unix: u64) -> bool {
+        let expired = self
+            .expires_at
+            .iter()
+            .filter(|expires| **expires <= now_unix)
+            .count() as u64;
+        self.available_count.saturating_sub(expired) == available_count
+    }
+
+    fn reusable_for(&self, available_count: u64, now_unix: u64, now: Instant) -> bool {
+        let age = now.saturating_duration_since(self.checked_at);
+        if self.failed {
+            return age < RESET_CREDIT_DETAILS_RETRY;
+        }
+        age < RESET_CREDIT_DETAILS_TTL && self.matches_count(available_count, now_unix)
+    }
+
+    fn apply(&self, credits: &mut AccountResetCredits, now_unix: u64) {
+        credits.expires_at = self
+            .expires_at
+            .iter()
+            .copied()
+            .filter(|expires| *expires > now_unix)
+            .collect();
+        credits.next_expires_at = credits.expires_at.first().copied();
+    }
+}
+
+/// 按 ChatGPT 账号保存的重置次数明细，页头与账号面板共用同一份。
+static RESET_CREDIT_DETAILS: LazyLock<Mutex<HashMap<String, ResetCreditDetails>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn reset_credit_details_store() -> MutexGuard<'static, HashMap<String, ResetCreditDetails>> {
+    RESET_CREDIT_DETAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 用量响应缺少过期明细且仍有剩余次数时，才按缓存规则补查明细接口。
+async fn resolve_reset_credit_details<F, Fut>(
+    credits: &mut AccountResetCredits,
+    cache: &mut Option<ResetCreditDetails>,
+    now: Instant,
+    now_unix: u64,
+    fetch: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u64>>>,
+{
+    if credits.available_count == 0 {
+        *cache = None;
+        return;
+    }
+    if !credits.expires_at.is_empty() {
+        *cache = Some(ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at: credits.expires_at.clone(),
+            checked_at: now,
+            failed: false,
+        });
+        return;
+    }
+    if let Some(details) = cache.as_ref()
+        && details.reusable_for(credits.available_count, now_unix, now)
+    {
+        details.apply(credits, now_unix);
+        return;
+    }
+    let details = match fetch().await {
+        Some(expires_at) => ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at,
+            checked_at: now,
+            failed: false,
+        },
+        // 失败时沿用仍与次数吻合的旧明细，重试间隔内不再请求。
+        None => ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at: cache
+                .as_ref()
+                .filter(|details| details.matches_count(credits.available_count, now_unix))
+                .map(|details| details.expires_at.clone())
+                .unwrap_or_default(),
+            checked_at: now,
+            failed: true,
+        },
+    };
+    details.apply(credits, now_unix);
+    *cache = Some(details);
 }
 
 #[derive(Debug, Default)]
@@ -398,11 +509,26 @@ pub(crate) async fn fetch_usage_for_auth(
             serde_json::from_slice::<Value>(&response).with_context(|| "官方额度响应格式无效")?;
         LAST_GOOD_USAGE_ENDPOINT.store(index, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = parse_account_usage(&payload, unix_timestamp())?;
-        if let Some(credits) = snapshot.reset_credits.as_mut()
-            && credits.available_count > 0
-            && credits.next_expires_at.is_none()
-        {
-            credits.next_expires_at = fetch_reset_credits_expiry(client, &auth, index).await;
+        if let Some(credits) = snapshot.reset_credits.as_mut() {
+            let mut details = auth
+                .account_id
+                .as_ref()
+                .and_then(|id| reset_credit_details_store().get(id).cloned());
+            resolve_reset_credit_details(
+                credits,
+                &mut details,
+                Instant::now(),
+                unix_timestamp(),
+                || fetch_reset_credit_expiries(client, &auth, index),
+            )
+            .await;
+            if let Some(id) = auth.account_id.clone() {
+                let mut store = reset_credit_details_store();
+                match details {
+                    Some(details) => store.insert(id, details),
+                    None => store.remove(&id),
+                };
+            }
         }
         snapshot.account_label = auth.account_label;
         return Ok(snapshot);
@@ -416,11 +542,11 @@ pub(crate) async fn fetch_usage_for_auth(
 
 /// 重置次数的过期明细只在剩余次数大于零时才补查；请求失败、超时或响应
 /// 格式不符都不影响额度快照本身。
-async fn fetch_reset_credits_expiry(
+async fn fetch_reset_credit_expiries(
     client: &Client,
     auth: &OfficialAuth,
     usage_endpoint_index: usize,
-) -> Option<u64> {
+) -> Option<Vec<u64>> {
     let log_failure = |kind: &str, error: String, status: Option<u16>| {
         let mut context = serde_json::json!({ "kind": kind });
         if let Some(status) = status {
@@ -428,7 +554,7 @@ async fn fetch_reset_credits_expiry(
         }
         crate::error_log::record_failure(
             "reset_credits_expiry_failed",
-            "fetch_reset_credits_expiry",
+            "fetch_reset_credit_expiries",
             error,
             context,
         );
@@ -476,11 +602,11 @@ async fn fetch_reset_credits_expiry(
         })
         .ok()?;
     let now = unix_timestamp();
-    reset_credits_next_expiry(&payload, now).or_else(|| {
+    reset_credit_expiries(&payload, now).or_else(|| {
         ["rate_limit_reset_credits", "rateLimitResetCredits"]
             .iter()
             .find_map(|key| payload.get(*key))
-            .and_then(|summary| reset_credits_next_expiry(summary, now))
+            .and_then(|summary| reset_credit_expiries(summary, now))
     })
 }
 
@@ -717,15 +843,18 @@ fn parse_reset_credits(value: &Value, fetched_at: u64) -> Option<AccountResetCre
         .iter()
         .find_map(|key| value.get(*key))?;
     let available_count = u64_field(summary, &["available_count", "availableCount"])?;
+    let expires_at = reset_credit_expiries(summary, fetched_at).unwrap_or_default();
     Some(AccountResetCredits {
         available_count,
-        next_expires_at: reset_credits_next_expiry(summary, fetched_at),
+        next_expires_at: expires_at.first().copied(),
+        expires_at,
     })
 }
 
-/// 明细行里取最近一次未过期的过期时间；已核销或状态不明的行不再参与计算。
-fn reset_credits_next_expiry(summary: &Value, now: u64) -> Option<u64> {
-    summary
+/// 明细行里所有未过期的过期时间，升序；已核销或状态不明的行不再参与计算。
+/// 没有明细数组时返回 None，表示需要另查明细接口。
+fn reset_credit_expiries(summary: &Value, now: u64) -> Option<Vec<u64>> {
+    let mut expires_at: Vec<u64> = summary
         .get("credits")
         .and_then(Value::as_array)?
         .iter()
@@ -742,7 +871,9 @@ fn reset_credits_next_expiry(summary: &Value, now: u64) -> Option<u64> {
                 .and_then(reset_credit_timestamp)
         })
         .filter(|expires_at| *expires_at > now)
-        .min()
+        .collect();
+    expires_at.sort_unstable();
+    Some(expires_at)
 }
 
 /// 官方明细接口的过期时间是 RFC3339 字符串，AppServer 明细行是 Unix 秒。
@@ -1610,6 +1741,7 @@ mod tests {
                     Some(AccountResetCredits {
                         available_count: 2,
                         next_expires_at: Some(now + 100),
+                        expires_at: vec![now + 100, now + 200],
                     })
                 );
                 let encoded = serde_json::to_value(snapshot).unwrap();
@@ -1617,7 +1749,7 @@ mod tests {
                     encoded,
                     serde_json::json!({
                         "primary": {"usedPercent": 15.0, "windowMinutes": 300},
-                        "resetCredits": {"availableCount": 2, "nextExpiresAt": now + 100},
+                        "resetCredits": {"availableCount": 2, "nextExpiresAt": now + 100, "expiresAt": [now + 100, now + 200]},
                         "fetchedAt": now
                     })
                 );
@@ -1710,6 +1842,123 @@ mod tests {
                 ]
             })
         );
+    }
+
+    fn reset_credits(available_count: u64) -> AccountResetCredits {
+        AccountResetCredits {
+            available_count,
+            next_expires_at: None,
+            expires_at: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_credit_details_are_fetched_once_while_the_count_matches() {
+        let fetches = std::cell::Cell::new(0);
+        let fetch = || {
+            fetches.set(fetches.get() + 1);
+            async { Some(vec![2_000, 3_000]) }
+        };
+        let started = Instant::now();
+        let mut cache = None;
+
+        let mut credits = reset_credits(2);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 1_000, fetch).await;
+        assert_eq!(credits.expires_at, vec![2_000, 3_000]);
+        assert_eq!(credits.next_expires_at, Some(2_000));
+
+        // 次数不变的后续轮询直接复用明细。
+        let mut credits = reset_credits(2);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 1_500, fetch).await;
+        assert_eq!(credits.expires_at, vec![2_000, 3_000]);
+
+        // 一次自然过期后次数减一，与缓存推算一致，仍不请求。
+        let mut credits = reset_credits(1);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 2_500, fetch).await;
+        assert_eq!(credits.expires_at, vec![3_000]);
+        assert_eq!(fetches.get(), 1);
+
+        // 次数对不上（核销或新发放）时重新请求。
+        let mut credits = reset_credits(3);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 2_500, fetch).await;
+        assert_eq!(fetches.get(), 2);
+
+        // 超过 TTL 也重新请求。
+        let mut credits = reset_credits(2);
+        resolve_reset_credit_details(
+            &mut credits,
+            &mut cache,
+            started + RESET_CREDIT_DETAILS_TTL,
+            1_000,
+            fetch,
+        )
+        .await;
+        assert_eq!(fetches.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_reset_credit_details_wait_before_retrying() {
+        let fetches = std::cell::Cell::new(0);
+        let fetch = || {
+            fetches.set(fetches.get() + 1);
+            async { None }
+        };
+        let checked_at = Instant::now();
+        let started = checked_at + RESET_CREDIT_DETAILS_TTL;
+        let mut cache = Some(ResetCreditDetails {
+            available_count: 2,
+            expires_at: vec![2_000, 3_000],
+            checked_at,
+            failed: false,
+        });
+
+        let mut credits = reset_credits(2);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 1_000, fetch).await;
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(
+            credits.expires_at,
+            vec![2_000, 3_000],
+            "keeps matching stale details"
+        );
+
+        let mut credits = reset_credits(5);
+        resolve_reset_credit_details(&mut credits, &mut cache, started, 1_000, fetch).await;
+        assert_eq!(fetches.get(), 1, "no retry inside the retry window");
+
+        let mut credits = reset_credits(5);
+        resolve_reset_credit_details(
+            &mut credits,
+            &mut cache,
+            started + RESET_CREDIT_DETAILS_RETRY,
+            1_000,
+            fetch,
+        )
+        .await;
+        assert_eq!(fetches.get(), 2);
+        assert!(credits.expires_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_credit_details_from_the_usage_response_skip_the_detail_request() {
+        let mut cache = None;
+        let mut credits = AccountResetCredits {
+            available_count: 1,
+            next_expires_at: Some(2_000),
+            expires_at: vec![2_000],
+        };
+        resolve_reset_credit_details(&mut credits, &mut cache, Instant::now(), 1_000, || async {
+            panic!("usage response already carries the expiries")
+        })
+        .await;
+        assert_eq!(cache.unwrap().expires_at, vec![2_000]);
+
+        let mut cache = None;
+        let mut credits = reset_credits(0);
+        resolve_reset_credit_details(&mut credits, &mut cache, Instant::now(), 1_000, || async {
+            panic!("no remaining credits need no details")
+        })
+        .await;
+        assert!(cache.is_none());
     }
 
     #[test]
