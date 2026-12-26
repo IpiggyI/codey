@@ -10,12 +10,13 @@ pub(super) async fn plugin_marketplace_status() -> Result<Value, String> {
     let home = codex_home();
     let result = tokio::task::spawn_blocking(move || {
         let mut status =
-            plugin_marketplace::marketplaces_status(home, &plugin_marketplace::data_root());
+            plugin_marketplace::marketplaces_status(home, &plugin_marketplace::data_root())?;
         decorate_plugin_marketplace_status(home, &mut status);
-        status
+        Ok::<_, anyhow::Error>(status)
     })
     .await
-    .map_err(|error| format!("插件市场状态任务异常退出：{error}"));
+    .map_err(|error| format!("插件市场状态任务异常退出：{error}"))
+    .and_then(|result| result.map_err(|error| error.to_string()));
     match result {
         Ok(status) => Ok(status),
         Err(error) => {
@@ -37,7 +38,7 @@ pub(super) async fn repair_plugin_marketplace() -> Result<Value, String> {
     let result = tokio::task::spawn_blocking(move || {
         let data_root = plugin_marketplace::data_root();
         let repair = plugin_marketplace::ensure_marketplaces(home, &data_root)?;
-        let mut status = plugin_marketplace::marketplaces_status(home, &data_root);
+        let mut status = plugin_marketplace::marketplaces_status(home, &data_root)?;
         if let Some(object) = status.as_object_mut() {
             for key in [
                 "initializedRemote",

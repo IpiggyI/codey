@@ -332,23 +332,27 @@ impl AppState {
     }
 }
 
-fn bridge_string(payload: &Value, name: &str) -> String {
-    payload
-        .get(name)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+fn bridge_string(payload: &Value, name: &str) -> Result<String, String> {
+    match payload.get(name) {
+        None => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(format!("{name} 必须是字符串")),
+    }
 }
 
-fn bridge_u64(payload: &Value, name: &str) -> Option<u64> {
-    payload.get(name).and_then(Value::as_u64)
+fn required_bridge_string(payload: &Value, name: &str) -> Result<String, String> {
+    let value = bridge_string(payload, name)?;
+    if value.trim().is_empty() {
+        return Err(format!("{name} 不能为空"));
+    }
+    Ok(value)
 }
 
 const MAX_BRIDGE_ID_BYTES: usize = 256;
 
 fn bridge_id(payload: &Value, name: &str) -> Result<String, String> {
     match payload.get(name) {
-        None | Some(Value::Null) => Ok(String::new()),
+        None => Ok(String::new()),
         Some(Value::String(value)) if value.len() <= MAX_BRIDGE_ID_BYTES => Ok(value.clone()),
         Some(Value::String(_)) => Err(format!("{name} 超过 {MAX_BRIDGE_ID_BYTES} 字节")),
         Some(_) => Err(format!("{name} 必须是字符串")),
@@ -357,7 +361,7 @@ fn bridge_id(payload: &Value, name: &str) -> Result<String, String> {
 
 fn bridge_string_array(payload: &Value, name: &str, limit: usize) -> Result<Vec<String>, String> {
     let items = match payload.get(name) {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
         Some(_) => return Err(format!("{name} 必须是字符串数组")),
     };
@@ -455,22 +459,28 @@ impl AppState {
                 })
                 .await
             }
+            _ => self
+                .session_bridge_request(&path, payload)
+                .await
+                .unwrap_or_else(invalid_bridge_argument),
+        }
+    }
+
+    async fn session_bridge_request(
+        self: &Arc<Self>,
+        path: &str,
+        payload: Value,
+    ) -> Result<Value, String> {
+        Ok(match path {
             "/session/wake-watcher" => {
                 self.session_scan_wake.notify_one();
                 json!({"status":"ok"})
             }
             "/session/completion-state" => {
-                let (session_id, turn_id) = match (
-                    bridge_id(&payload, "sessionId"),
-                    bridge_id(&payload, "turnId"),
-                ) {
-                    (Ok(session_id), Ok(turn_id)) => {
-                        (session_id.trim().to_owned(), turn_id.trim().to_owned())
-                    }
-                    (Err(error), _) | (_, Err(error)) => return invalid_bridge_argument(error),
-                };
+                let session_id = bridge_id(&payload, "sessionId")?.trim().to_owned();
+                let turn_id = bridge_id(&payload, "turnId")?.trim().to_owned();
                 if session_id.is_empty() || turn_id.is_empty() {
-                    return api_error_message("缺少会话或轮次 ID");
+                    return Err("缺少会话或轮次 ID".into());
                 }
                 match with_completion_probe_cache(self, session_id, turn_id).await {
                     Ok(result) => result,
@@ -481,14 +491,8 @@ impl AppState {
             "/session/stats" => conversation_stats(self, &payload).await,
             "/session/titles" => cache_session_titles(self, &payload).await,
             "/session/timestamps" => {
-                let session_ids = match bridge_string_array(
-                    &payload,
-                    "sessionIds",
-                    MAX_VISIBLE_SESSION_TIMESTAMPS,
-                ) {
-                    Ok(ids) => ids,
-                    Err(error) => return invalid_bridge_argument(error),
-                };
+                let session_ids =
+                    bridge_string_array(&payload, "sessionIds", MAX_VISIBLE_SESSION_TIMESTAMPS)?;
                 let home = codex_home();
                 match with_session_metadata_cache(
                     self,
@@ -502,14 +506,14 @@ impl AppState {
                 }
             }
             "/session/delete" => {
-                let session_id = bridge_string(&payload, "sessionId");
-                let title = bridge_string(&payload, "title");
+                let session_id = required_bridge_string(&payload, "sessionId")?;
+                let title = bridge_string(&payload, "title")?;
                 delete_session_record(self, session_id, title)
                     .await
                     .unwrap_or_else(api_error_message)
             }
             "/session/export/start" => {
-                let session_id = bridge_string(&payload, "sessionId");
+                let session_id = required_bridge_string(&payload, "sessionId")?;
                 let home = codex_home();
                 blocking_value("准备会话导出", move || {
                     session_transfer::start_export_transfer(home, &session_id)
@@ -517,10 +521,8 @@ impl AppState {
                 .await
             }
             "/session/export/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导出分块偏移");
-                };
+                let transfer_id = required_bridge_string(&payload, "transferId")?;
+                let offset = argument::<u64>(&payload, "offset")?;
                 let home = codex_home();
                 blocking_value("读取会话导出分块", move || {
                     session_transfer::read_export_transfer_chunk(home, &transfer_id, offset)
@@ -528,7 +530,7 @@ impl AppState {
                 .await
             }
             "/session/export/finish" | "/session/export/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = required_bridge_string(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导出", move || {
                     session_transfer::finish_export_transfer(home, &transfer_id)?;
@@ -544,11 +546,9 @@ impl AppState {
                 .await
             }
             "/session/import/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let data = bridge_string(&payload, "data");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导入分块偏移");
-                };
+                let transfer_id = required_bridge_string(&payload, "transferId")?;
+                let data = required_bridge_string(&payload, "data")?;
+                let offset = argument::<u64>(&payload, "offset")?;
                 let home = codex_home();
                 blocking_value("写入会话导入分块", move || {
                     session_transfer::append_import_transfer_chunk(
@@ -561,8 +561,8 @@ impl AppState {
                 .await
             }
             "/session/import/finish" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let project_path = bridge_string(&payload, "projectPath");
+                let transfer_id = required_bridge_string(&payload, "transferId")?;
+                let project_path = bridge_string(&payload, "projectPath")?;
                 let home = codex_home();
                 let config = self.config.read().await.clone();
                 blocking_value("完成会话导入", move || {
@@ -576,7 +576,7 @@ impl AppState {
                 .await
             }
             "/session/import/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = required_bridge_string(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导入", move || {
                     session_transfer::abort_import_transfer(home, &transfer_id)?;
@@ -585,6 +585,12 @@ impl AppState {
                 .await
             }
             "/session/delete-messages" => {
+                if payload
+                    .get("restartCodex")
+                    .is_some_and(|value| !value.is_boolean())
+                {
+                    return Err("restartCodex 必须是布尔值".into());
+                }
                 delete_selected_messages(codex_home().to_path_buf(), payload, || {
                     schedule_restart_codey_runtime(self)
                 })
@@ -592,7 +598,7 @@ impl AppState {
                 .unwrap_or_else(api_error_message)
             }
             _ => json!({"status":"failed","message":format!("未知 Codey 路由：{path}")}),
-        }
+        })
     }
 }
 
@@ -2310,30 +2316,49 @@ async fn conversation_stats(state: &Arc<AppState>, payload: &Value) -> Value {
 }
 
 async fn cache_session_titles(state: &Arc<AppState>, payload: &Value) -> Value {
+    const MAX_TITLES: usize = 4096;
     let Some(titles) = payload.get("titles").and_then(Value::as_array) else {
-        return api_error_message("会话标题同步缺少 titles");
+        return invalid_bridge_argument("titles 必须是数组");
     };
-    let mut cached = state.session_titles.write().await;
-    for title in titles {
-        let session_id = title
+    if titles.len() > MAX_TITLES {
+        return invalid_bridge_argument(format!("titles 一次最多同步 {MAX_TITLES} 条"));
+    }
+    let mut updates = HashMap::with_capacity(titles.len());
+    for (index, item) in titles.iter().enumerate() {
+        let Some(id) = item
             .get("sessionId")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches("local:");
-        let session_name = title
+            .map(crate::session_metadata::normalize_session_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return invalid_bridge_argument(format!("titles[{index}].sessionId 必须是非空字符串"));
+        };
+        let Some(title) = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if session_id.is_empty() || session_name.is_empty() {
-            continue;
-        }
-        if cached.len() >= 4096 && !cached.contains_key(session_id) {
-            cached.clear();
-        }
-        cached.insert(session_id.to_string(), session_name.to_string());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return invalid_bridge_argument(format!("titles[{index}].title 必须是非空字符串"));
+        };
+        updates.insert(id, title);
     }
+    let mut cached = state.session_titles.write().await;
+    if cached.len()
+        + updates
+            .keys()
+            .filter(|key| !cached.contains_key(**key))
+            .count()
+        > MAX_TITLES
+    {
+        cached.clear();
+    }
+    cached.extend(
+        updates
+            .into_iter()
+            .map(|(id, title)| (id.to_owned(), title.to_owned())),
+    );
     json!({"status":"ok"})
 }
 

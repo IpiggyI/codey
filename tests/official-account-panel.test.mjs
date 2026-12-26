@@ -108,6 +108,33 @@ test("账号卡片优先显示账号额度返回的当前套餐", () => {
   assert.ok(textContent(card(render(), "other@")).includes("Pro 100"), "查询失败时沿用账号记录的套餐");
 });
 
+test("账号卡片显示可重置次数和最近一次过期时间，没有该数据时不占位", () => {
+  const { render, card, hook, exports } = panel();
+  // textContent 不展开组件，额度栏需要逐层渲染后再取文字。
+  const usageText = (name) => {
+    const visit = (node) => {
+      const [line] = collectElements(node, (item) => ["UsageLine", "ResetCreditsCell"].includes(elementType(item)?.name));
+      return line ? visit(elementType(line)(elementProps(line))) : textContent(node);
+    };
+    return visit(card(render(), name));
+  };
+  const now = Math.floor(Date.now() / 1000);
+  const snapshot = (resetCredits) => ({ status: "ok", snapshot: {
+    fetchedAt: now, secondary: { usedPercent: 40, windowMinutes: 10080 }, resetCredits,
+  } });
+  hook.usages = { other: snapshot({ availableCount: 3, nextExpiresAt: now + 6 * 3600 + 60, expiresAt: [now + 5 * 86400 + 60, now + 6 * 3600 + 60] }) };
+  const text = usageText("other@");
+  assert.match(text, /重置次数3次/);
+  assert.match(text, /最近 6 小时后过期/);
+  assert.doesNotMatch(usageText("cur@"), /重置次数/);
+  hook.usages = { other: snapshot({ availableCount: 0 }) };
+  assert.match(usageText("other@"), /重置次数0次暂无可用/);
+  hook.usages = { other: snapshot(undefined) };
+  assert.doesNotMatch(usageText("other@"), /重置次数/);
+  assert.deepEqual(exports.resetCreditExpiries({ availableCount: 3, expiresAt: [30, 5, 20] }, 10_000), [20, 30]);
+  assert.deepEqual(exports.resetCreditExpiries({ availableCount: 1, nextExpiresAt: 20 }, 10_000), [20]);
+});
+
 test("只有有效的非当前账号可以切换，切换按钮带说明重启的悬浮提示", () => {
   const { render, buttons, card, exports } = panel({ view: viewOf([
     account("cur", { isDefault: true }), account("other"), account("bad", { invalid: true }),

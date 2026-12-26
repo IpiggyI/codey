@@ -56,56 +56,40 @@ pub fn ensure_openai_curated_remote_marketplace_available(
     })
 }
 
-pub fn openai_curated_marketplace_status(
-    home: &Path,
-    data_root: Option<&Path>,
-) -> MarketplaceStatus {
-    let marketplace_root = local_openai_curated_marketplace_root(home).ok().flatten();
-    let remote_marketplace_root = local_openai_curated_remote_marketplace_root(home)
-        .ok()
-        .flatten();
-    let snapshot = ConfigManager::for_home(home).load().ok();
-    let doc = snapshot.as_deref().map(|snapshot| snapshot.document());
-    let legacy_marketplace =
-        doc.and_then(|doc| legacy_marketplace_is_managed(doc, home, data_root));
-    let legacy_present = doc.is_some_and(|doc| {
-        managed_reserved_marketplace_in_doc(doc, home)
-            || managed_legacy_computer_use_in_doc(doc, legacy_marketplace)
-    }) || legacy_marketplace_roots(home, data_root)
-        .any(|root| is_owned_legacy_computer_use_dir(&root))
-        || (legacy_marketplace != Some(false)
-            && is_owned_legacy_computer_use_cache_dir(&legacy_cache_plugin_dir(home)));
-    let config_registered = !legacy_present
-        && remote_marketplace_root
-            .as_deref()
-            .map(|remote_root| {
-                snapshot.as_deref().is_some_and(|snapshot| {
-                    marketplace_doc_points_to_root(
-                        snapshot.document(),
-                        CODEY_CURATED_MARKETPLACE,
-                        remote_root,
-                    )
-                })
-            })
-            .unwrap_or(true);
-    MarketplaceStatus {
-        marketplace_root,
-        config_registered,
-    }
+pub struct CuratedMarketplaces {
+    pub official: MarketplaceStatus,
+    pub remote: MarketplaceStatus,
 }
 
-pub fn openai_curated_remote_marketplace_status(home: &Path) -> MarketplaceStatus {
-    let marketplace_root = local_openai_curated_remote_marketplace_root(home)
-        .ok()
-        .flatten();
-    let config_registered = marketplace_root
+/// 两个市场共享同一份配置和远端目录检查结果。读取失败时返回错误，不当作需要修复。
+pub fn curated_marketplaces_status(
+    home: &Path,
+    data_root: Option<&Path>,
+) -> anyhow::Result<CuratedMarketplaces> {
+    let snapshot = ConfigManager::for_home(home).load()?;
+    let doc = snapshot.document();
+    let official = local_openai_curated_marketplace_root(home)?;
+    let remote = local_openai_curated_remote_marketplace_root(home)?;
+    let registered = remote
         .as_deref()
-        .map(|root| marketplace_config_points_to_root(home, CODEY_CURATED_MARKETPLACE, root))
-        .unwrap_or(false);
-    MarketplaceStatus {
-        marketplace_root,
-        config_registered,
-    }
+        .is_some_and(|root| marketplace_doc_points_to_root(doc, CODEY_CURATED_MARKETPLACE, root));
+    let legacy_marketplace = legacy_marketplace_is_managed(doc, home, data_root);
+    let legacy_present = managed_reserved_marketplace_in_doc(doc, home)
+        || managed_legacy_computer_use_in_doc(doc, legacy_marketplace)
+        || legacy_marketplace_roots(home, data_root)
+            .any(|root| is_owned_legacy_computer_use_dir(&root))
+        || (legacy_marketplace != Some(false)
+            && is_owned_legacy_computer_use_cache_dir(&legacy_cache_plugin_dir(home)));
+    Ok(CuratedMarketplaces {
+        official: MarketplaceStatus {
+            marketplace_root: official,
+            config_registered: !legacy_present && (remote.is_none() || registered),
+        },
+        remote: MarketplaceStatus {
+            marketplace_root: remote,
+            config_registered: registered,
+        },
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,11 +123,14 @@ fn local_marketplace_root_from_root(
         .join(".agents")
         .join("plugins")
         .join("marketplace.json");
-    if !marketplace_path.is_file() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&marketplace_path)
-        .with_context(|| format!("failed to read {}", marketplace_path.display()))?;
+    let bytes = match std::fs::read(&marketplace_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("读取插件市场索引 {} 失败", marketplace_path.display()));
+        }
+    };
     let Ok(marketplace) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Ok(None);
     };
@@ -811,14 +798,6 @@ fn merge_marketplace_configs_into_text(
     Ok(ensure_trailing_newline(doc.to_string()))
 }
 
-fn marketplace_config_points_to_root(home: &Path, marketplace_name: &str, root: &Path) -> bool {
-    let manager = ConfigManager::for_home(home);
-    let Ok(snapshot) = manager.load() else {
-        return false;
-    };
-    marketplace_doc_points_to_root(snapshot.document(), marketplace_name, root)
-}
-
 fn marketplace_doc_points_to_root(doc: &DocumentMut, marketplace_name: &str, root: &Path) -> bool {
     let Some(table) = doc
         .get("marketplaces")
@@ -988,13 +967,23 @@ mod tests {
                 "missing-manifest" => std::fs::remove_file(manifest).unwrap(),
                 _ => std::fs::write(manifest, "{}").unwrap(),
             }
-            assert!(openai_curated_remote_marketplace_status(home).needs_repair());
+            assert!(
+                curated_marketplaces_status(home, None)
+                    .unwrap()
+                    .remote
+                    .needs_repair()
+            );
             assert!(
                 ensure_openai_curated_remote_marketplace_available(home)
                     .unwrap()
                     .initialized
             );
-            assert!(!openai_curated_remote_marketplace_status(home).needs_repair());
+            assert!(
+                !curated_marketplaces_status(home, None)
+                    .unwrap()
+                    .remote
+                    .needs_repair()
+            );
             let backups: Vec<_> = std::fs::read_dir(home.join(".tmp"))
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -1228,7 +1217,12 @@ source = {}
         )
         .unwrap();
 
-        assert!(!openai_curated_remote_marketplace_status(home).config_registered);
+        assert!(
+            !curated_marketplaces_status(home, None)
+                .unwrap()
+                .remote
+                .config_registered
+        );
         assert!(ensure_openai_curated_remote_marketplace_config(home).unwrap());
 
         let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
@@ -1278,7 +1272,12 @@ source = {}
         )
         .unwrap();
 
-        assert!(!openai_curated_marketplace_status(home, None).config_registered);
+        assert!(
+            !curated_marketplaces_status(home, None)
+                .unwrap()
+                .official
+                .config_registered
+        );
         assert!(retire_managed_legacy_computer_use(home, None).unwrap());
         assert!(!retire_managed_legacy_computer_use(home, None).unwrap());
         assert!(!home.join(".tmp/marketplaces/codey-local").exists());
@@ -1302,7 +1301,12 @@ source = {}
             parsed["plugins"]["sales@codey-curated"]["enabled"].as_bool(),
             Some(true)
         );
-        assert!(openai_curated_marketplace_status(home, None).config_registered);
+        assert!(
+            curated_marketplaces_status(home, None)
+                .unwrap()
+                .official
+                .config_registered
+        );
     }
 
     #[test]
@@ -1310,7 +1314,9 @@ source = {}
         let temp = tempfile::tempdir().unwrap();
         write_marketplace(temp.path());
 
-        let status = openai_curated_marketplace_status(temp.path(), None);
+        let status = curated_marketplaces_status(temp.path(), None)
+            .unwrap()
+            .official;
 
         assert!(status.marketplace_root.is_some());
         assert!(status.config_registered);
@@ -1326,7 +1332,7 @@ source = {}
         write_remote_marketplace(home);
         ensure_marketplace_configs(home, &[OPENAI_CURATED_MARKETPLACE], &root).unwrap();
 
-        let status = openai_curated_marketplace_status(home, None);
+        let status = curated_marketplaces_status(home, None).unwrap().official;
 
         assert!(status.marketplace_root.is_some());
         assert!(!status.config_registered);
@@ -1341,8 +1347,8 @@ source = {}
         write_remote_marketplace(home);
         ensure_openai_curated_marketplace_config(home).unwrap();
 
-        let official = openai_curated_marketplace_status(home, None);
-        let remote = openai_curated_remote_marketplace_status(home);
+        let CuratedMarketplaces { official, remote } =
+            curated_marketplaces_status(home, None).unwrap();
 
         assert!(official.marketplace_root.is_some());
         assert!(official.config_registered);
@@ -1358,7 +1364,7 @@ source = {}
         let home = temp.path();
         write_remote_marketplace(home);
 
-        let status = openai_curated_remote_marketplace_status(home);
+        let status = curated_marketplaces_status(home, None).unwrap().remote;
 
         assert_eq!(
             status.marketplace_root,

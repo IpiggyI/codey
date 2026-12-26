@@ -316,6 +316,10 @@ pub fn prepare_injection_scripts(
               if (window.__codeyRendererCoreLoaded !== true
                 || typeof window.__codeyRendererScan !== "function"
                 || typeof window.__codeyLoadSessionTools !== "function") return "";
+              // 只有接入桌面宿主的页面才登记 RPC 客户端。
+              if (window.__codeyAppServerManagerHosted === true
+                && !window.__codeySharedRuntime?.appServerRequestClient?.())
+                return { effective: false, detail: "渲染器控制已加载，等待本机 RPC 连接" };
               const locale = window.__codeyDefaultChineseLocale?.snapshot?.();
               return locale?.locale === "zh-CN"
                 ? `渲染器控制、默认中文与按需加载 API 可用（Statsig client ${locale.statsigClientsPatched} 个）`
@@ -1346,6 +1350,8 @@ fn injection_status_snapshot_script(descriptors: &[InjectionScriptDescriptor]) -
           entry.status = "effective";
         }} else if (inactive) {{
           entry.status = "inactive";
+        }} else if (structured) {{
+          entry.status = "executed";
         }}
         if (detail) entry.detail = String(detail);
       }} catch (error) {{
@@ -2505,6 +2511,55 @@ assert.equal(nextPage.window.attempts, 1);
                 .any(|descriptor| descriptor.id == "quota-unlock")
         );
         assert!(!disabled.scripts[0].contains("__codeyNativeJsonParse"));
+    }
+
+    #[test]
+    fn renderer_controls_require_live_rpc_only_for_hosted_managers() {
+        let prepared = prepare_injection_scripts(false, false, false, true, &[]);
+        let script = injection_status_snapshot_script(&prepared.descriptors);
+        let harness = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const controls = { status: 'executed' }, quota = { status: 'executed' };
+let client = null, enabled = true;
+const window = {
+  __codeyInjectionStatus: { 'renderer-controls': controls, 'quota-unlock': quota },
+  __codeyRendererCoreLoaded: true, __codeyRendererScan() {}, __codeyLoadSessionTools() {},
+  __codeyDefaultChineseLocale: { snapshot: () => ({ locale: 'zh-CN', statsigClientsPatched: 2 }) },
+  __codeySharedRuntime: { appServerRequestClient: () => client },
+  __codeyQuotaUnlock: { status: () => ({ enabled }) },
+};
+const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn => fn() });
+(async () => {
+  await check();
+  assert.equal(controls.status, 'effective');
+  assert.match(controls.detail, /默认中文/);
+  window.__codeyAppServerManagerHosted = true;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /RPC/);
+  client = { sendRequest() {} };
+  await check();
+  assert.equal(controls.status, 'effective');
+  assert.match(controls.detail, /默认中文/);
+  assert.equal(quota.status, 'effective');
+  client = null;
+  enabled = false;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /RPC/);
+  assert.equal(quota.status, 'inactive');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#;
+        let output = std::process::Command::new("node")
+            .args(["-e", harness, &script])
+            .output()
+            .expect("Node 应能执行注入状态探针");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

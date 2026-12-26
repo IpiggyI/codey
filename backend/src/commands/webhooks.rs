@@ -13,7 +13,6 @@ mod delivery;
 use super::AppState;
 use crate::codex_config::codex_home;
 use crate::config::{CodeyConfig, ConfigStore};
-use crate::error_log;
 use crate::notifications::{
     NotificationChannelConfig, NotificationChannelKind, NotificationDispatcher, NotificationEvent,
 };
@@ -473,49 +472,84 @@ async fn persist_waiting_ledger(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
-async fn baseline_waiting_notifications(
-    state: &Arc<AppState>,
-    pending_approvals: &[pending_approval::PendingApproval],
-) {
-    let baseline = waiting_notification_keys(pending_approvals);
-    if baseline.is_empty() {
-        return;
+#[derive(Default)]
+struct WaitingBaseline {
+    keys: HashSet<String>,
+    ledger_pending: bool,
+}
+
+impl WaitingBaseline {
+    fn pending(&self) -> bool {
+        !self.keys.is_empty() || self.ledger_pending
     }
 
-    let stored = match delivery::outbox(state).await {
-        Ok(outbox) => {
-            outbox
-                .record_baseline_keys(baseline.iter().cloned().collect(), delivery::now_ms())
-                .await
+    async fn persist(&mut self, state: &Arc<AppState>) {
+        // 只重试启动时的快照，避免把后续到达的等待事件当作历史记录。
+        if !self.keys.is_empty() {
+            let stored = match delivery::outbox(state).await {
+                Ok(queue) => {
+                    queue
+                        .record_baseline_keys(
+                            self.keys.iter().cloned().collect(),
+                            delivery::now_ms(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match stored {
+                Ok(()) => self.keys.clear(),
+                Err(error) => {
+                    delivery::record_storage_failure("record_baseline", error, None).await;
+                    self.ledger_pending = true;
+                    state
+                        .persisted_waiting_notifications
+                        .lock()
+                        .await
+                        .extend(self.keys.iter().cloned());
+                }
+            }
         }
-        Err(error) => Err(error),
-    };
-    match stored {
-        Ok(()) => return,
-        Err(error) => {
-            error_log::record_failure_async(
-                "notification_outbox_failed",
-                "record_waiting_notification_baseline",
-                error,
-                json!({}),
-            )
-            .await;
+        // 账本快照写入失败后，即使队列先恢复也要补写同一版账本。
+        if self.ledger_pending {
+            match persist_waiting_ledger(state).await {
+                Ok(()) => self.ledger_pending = false,
+                Err(error) => {
+                    delivery::record_storage_failure("persist_waiting_ledger", error, None).await
+                }
+            }
         }
-    }
-    let changed = {
-        let mut persisted = state.persisted_waiting_notifications.lock().await;
-        persisted.extend(baseline)
-    };
-    if changed && let Err(error) = persist_waiting_ledger(state).await {
-        error_log::record_failure_async(
-            "notification_outbox_failed",
-            "persist_waiting_notification_baseline",
-            error,
-            json!({}),
-        )
-        .await;
     }
 }
+
+async fn join_delivery_worker(worker: tokio::task::JoinHandle<()>) {
+    if let Err(error) = worker.await {
+        notification_observation(
+            "notification.worker_failed",
+            json!({"operation":"run","panicked":error.is_panic()}),
+        );
+    }
+}
+
+async fn recover_delivery_worker(
+    state: &AppState,
+    worker: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    if !worker.as_ref().is_some_and(|task| task.is_finished()) {
+        return;
+    }
+    // 旧认领未落盘前保留句柄，防止启动新的发送任务。
+    let recovered = match delivery::outbox(state).await {
+        Ok(queue) => queue.mark_inflight_uncertain(delivery::now_ms()).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = recovered {
+        delivery::record_storage_failure("recover", error, None).await;
+    } else if let Some(finished) = worker.take() {
+        join_delivery_worker(finished).await;
+    }
+}
+
 pub(super) fn webhook_watcher_should_run(config: &CodeyConfig) -> bool {
     config.webhook.has_enabled_channel()
 }
@@ -594,8 +628,11 @@ pub(super) async fn start_waiting_webhook_watcher(
             *watcher_state.recent_session_event_cache.lock().await = Some(event_cache);
             return;
         }
-        baseline_waiting_notifications(&watcher_state, &baseline_events.pending_approvals).await;
         let mut queued_waiting = waiting_notification_keys(&baseline_events.pending_approvals);
+        let mut baseline = WaitingBaseline {
+            keys: queued_waiting.clone(),
+            ..Default::default()
+        };
         // 先完成注册监听后的补查，再恢复队列，避免按预热期间的旧状态发送等待提示。
         let mut worker: Option<tokio::task::JoinHandle<()>> = None;
         let mut turn_tracker =
@@ -618,14 +655,8 @@ pub(super) async fn start_waiting_webhook_watcher(
             if *watcher_state.notification_delivery_stop.borrow() {
                 break;
             }
-            if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
-                if let Some(finished) = worker.take() {
-                    let _ = finished.await;
-                }
-                if let Ok(queue) = delivery::outbox(&watcher_state).await {
-                    let _ = queue.mark_inflight_uncertain(delivery::now_ms()).await;
-                }
-            }
+            baseline.persist(&watcher_state).await;
+            recover_delivery_worker(&watcher_state, &mut worker).await;
             #[cfg(test)]
             if watcher_state
                 .notification_watcher_failure
@@ -679,7 +710,10 @@ pub(super) async fn start_waiting_webhook_watcher(
             *watcher_state.notification_waiting_snapshot.write().await =
                 WaitingNotificationSnapshot::from_events(&events);
             if worker.is_none() {
-                worker = delivery::start(Arc::clone(&watcher_state)).await.ok();
+                match delivery::start(Arc::clone(&watcher_state)).await {
+                    Ok(started) => worker = Some(started),
+                    Err(error) => delivery::record_storage_failure("open", error, None).await,
+                }
             }
             // 扫描只等待本地入队，远端响应和重试由独立发送任务处理。
             let mut enqueue_pending =
@@ -708,6 +742,8 @@ pub(super) async fn start_waiting_webhook_watcher(
                     json!({"retryScheduled":true}),
                 );
                 ACTIVE_SESSION_SCAN_DELAY
+            } else if baseline.pending() || worker.as_ref().is_some_and(|task| task.is_finished()) {
+                ACTIVE_SESSION_SCAN_DELAY
             } else if healthy {
                 next_full_scan.saturating_duration_since(tokio::time::Instant::now())
             } else {
@@ -718,7 +754,7 @@ pub(super) async fn start_waiting_webhook_watcher(
         drop(file_watcher);
         watcher_state.notification_delivery_stop.send_replace(true);
         if let Some(worker) = worker {
-            let _ = worker.await;
+            join_delivery_worker(worker).await;
         }
         event_cache.release_database_connections();
         *watcher_state.recent_session_event_cache.lock().await = Some(event_cache);
@@ -1067,11 +1103,7 @@ async fn notify_webhook_completion(
         return Ok(json!({"status":"skipped","reason":"disabled"}));
     }
     let key = format!("terminal:{session_id}:{turn_id}");
-    if delivery::outbox(state)
-        .await?
-        .has_event(key.clone())
-        .await?
-    {
+    if delivery::has_event(state, key.clone()).await? {
         return Ok(json!({"status":"duplicate"}));
     }
     let title_started = Instant::now();
@@ -1156,10 +1188,7 @@ async fn notify_webhook_waiting(state: &Arc<AppState>, payload: &Value) -> Resul
         .lock()
         .await
         .contains(&notification_key)
-        || delivery::outbox(state)
-            .await?
-            .has_event(notification_key.clone())
-            .await?
+        || delivery::has_event(state, notification_key.clone()).await?
     {
         return Ok(json!({"status":"duplicate"}));
     }
@@ -1411,7 +1440,15 @@ mod tests {
         );
         drop(state);
         let restarted = channel_delivery_test_state(directory.path(), channels);
-        assert_eq!(drive_due(&restarted).await.len(), 1);
+        crate::notifications::LAST_ATTEMPT
+            .scope(Default::default(), async {
+                assert_eq!(drive_due(&restarted).await.len(), 1);
+                assert_eq!(
+                    crate::notifications::LAST_ATTEMPT.with(std::cell::Cell::get),
+                    2
+                );
+            })
+            .await;
         assert!(drive_due(&restarted).await.is_empty());
         assert_eq!(
             notify_webhook_completion(&restarted, &payload)
@@ -2239,7 +2276,12 @@ mod tests {
             duration_ms: 100,
         };
 
-        baseline_waiting_notifications(&state, std::slice::from_ref(&before_start)).await;
+        let mut baseline = WaitingBaseline {
+            keys: waiting_notification_keys(std::slice::from_ref(&before_start)),
+            ..Default::default()
+        };
+        baseline.persist(&state).await;
+        assert!(!baseline.pending());
 
         let outbox = delivery::outbox(&state).await.unwrap();
         let old_key = waiting_notification_key(

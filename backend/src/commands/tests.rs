@@ -301,12 +301,12 @@ fn bridge_field_helpers_preserve_existing_payload_semantics() {
         "items": [" first ", "", "second", "third"],
     });
 
-    assert_eq!(bridge_string(&payload, "text"), "  value  ");
-    assert_eq!(bridge_string(&payload, "missing"), "");
-    assert_eq!(bridge_string(&payload, "wrongText"), "");
-    assert_eq!(bridge_u64(&payload, "offset"), Some(42));
-    assert_eq!(bridge_u64(&payload, "missing"), None);
-    assert_eq!(bridge_u64(&payload, "wrongOffset"), None);
+    assert_eq!(bridge_string(&payload, "text").unwrap(), "  value  ");
+    assert_eq!(bridge_string(&payload, "missing").unwrap(), "");
+    assert!(bridge_string(&payload, "wrongText").is_err());
+    assert_eq!(argument::<u64>(&payload, "offset").unwrap(), 42);
+    assert!(argument::<u64>(&payload, "missing").is_err());
+    assert!(argument::<u64>(&payload, "wrongOffset").is_err());
     assert_eq!(
         bridge_string_array(&payload, "items", 2).unwrap(),
         vec!["first".to_string(), "second".to_string()]
@@ -1407,6 +1407,94 @@ fn refreshed_store_codex_app_path_only_persists_migrated_store_packages() {
             .as_deref(),
         Some(live_dir.to_string_lossy().as_ref())
     );
+}
+
+#[tokio::test]
+async fn session_safety_bridge_rejects_wrong_types() {
+    let state = Arc::new(AppState::default());
+    for (route, payload, name) in [
+        (
+            "/session/export/chunk",
+            json!({"transferId":1,"offset":0}),
+            "transferId",
+        ),
+        (
+            "/session/export/start",
+            json!({"sessionId":false}),
+            "sessionId",
+        ),
+        (
+            "/session/export/finish",
+            json!({"transferId":null}),
+            "transferId",
+        ),
+        (
+            "/session/import/abort",
+            json!({"transferId":{}}),
+            "transferId",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":"x","offset":0,"data":1}),
+            "data",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":"x","offset":"0","data":"eA=="}),
+            "offset",
+        ),
+        (
+            "/session/import/finish",
+            json!({"transferId":"x","projectPath":[]}),
+            "projectPath",
+        ),
+        (
+            "/session/delete",
+            json!({"sessionId":"x","title":42}),
+            "title",
+        ),
+        ("/session/stats", json!({"sessionId":null}), "sessionId"),
+        (
+            "/session/delete-messages",
+            json!({"sessionId":"x","messageIds":[],"restartCodex":"true"}),
+            "restartCodex",
+        ),
+        (
+            "/session/timestamps",
+            json!({"sessionIds":null}),
+            "sessionIds",
+        ),
+    ] {
+        let result = state.bridge_request(route.into(), payload).await;
+        assert_eq!(result["code"], "invalid_argument", "{route}: {result}");
+        assert!(result["message"].as_str().unwrap().contains(name));
+    }
+}
+
+#[tokio::test]
+async fn session_safety_titles_are_atomic_and_bounded() {
+    let state = Arc::new(AppState::default());
+    let good = json!({"sessionId":"local:a","title":"会话"});
+    for titles in [
+        json!([good, {"sessionId":"b","title":false}]),
+        json!([good, {"sessionId":"local: ","title":"b"}]),
+        json!([good, {"sessionId":"b","title":" "}]),
+        json!(vec![good.clone(); 4097]),
+    ] {
+        let result = state
+            .bridge_request("/session/titles".into(), json!({"titles":titles}))
+            .await;
+        assert_eq!(result["code"], "invalid_argument");
+        assert!(state.session_titles.read().await.is_empty());
+    }
+    let titles: Vec<_> = (0..4096)
+        .map(|i| json!({"sessionId":format!("local:{i}"),"title":"会话"}))
+        .collect();
+    let result = state
+        .bridge_request("/session/titles".into(), json!({"titles":titles}))
+        .await;
+    assert_eq!(result, json!({"status":"ok"}));
+    assert_eq!(state.session_titles.read().await["0"], "会话");
 }
 
 #[tokio::test]

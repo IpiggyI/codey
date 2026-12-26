@@ -17,9 +17,9 @@ const runRenderer = (sandbox) => {
 // Boots the renderer with a controllable scan timer. When subscribers are
 // requested, the bridge's dispatcher is replaced so a test can drive the
 // bootstrap handler directly, the way a real MutationObserver would.
-const runRendererInShell = ({ document, subscribers = null, timers, window }) => {
+const runRendererInShell = ({ document, subscribers = null, timers, window, IntersectionObserver }) => {
   const context = vm.createContext({
-    console, document, HTMLElement: FakeElement, location: { pathname: "/", search: "" },
+    console, document, HTMLElement: FakeElement, IntersectionObserver, location: { pathname: "/", search: "" },
     MutationObserver: class { disconnect() {} observe() {} }, URLSearchParams, window,
   });
   vm.runInContext(bridgeSource, context);
@@ -640,11 +640,12 @@ const createSidebarFooterFixture = ({
   navRoot.appendChild(contents);
 
   const documentElement = new FakeElement("html", { right: 1200, width: 1200, height: 800 });
+  const body = documentElement.appendChild(new FakeElement("body"));
   documentElement.appendChild(navRoot);
   const timers = new Map();
   let timerSequence = 0;
   const document = {
-    body: new FakeElement("body"),
+    body,
     documentElement,
     visibilityState: "visible",
     createElement: (tag) => new FakeElement(tag),
@@ -737,7 +738,7 @@ test("mounts left of the right-side quota icon in the 26.1204 single-sidebar foo
   assert.deepEqual(fixture.footerSlot.children, [usage, fixture.footerCard]);
   assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
 
-  // Modal aria-hidden keeps the button mounted; [hidden] or detaching unmounts it until restored.
+  // Modal aria-hidden keeps the sidebar slot. Hiding or detaching the sidebar moves the same button.
   fixture.navRoot.setAttribute("aria-hidden", "true");
   fixture.window.__codeyRendererScan();
   assert.equal(fixture.document.getElementById("codey-settings-button"), button);
@@ -745,17 +746,18 @@ test("mounts left of the right-side quota icon in the 26.1204 single-sidebar foo
 
   fixture.navRoot.setAttribute("hidden", "");
   fixture.window.__codeyRendererScan();
-  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
+  assert.equal(button.parentElement, fixture.document.body);
   fixture.navRoot.removeAttribute("hidden");
   fixture.window.__codeyRendererScan();
-  assert.equal(fixture.document.getElementById("codey-settings-button").parentElement, fixture.trailing);
+  assert.equal(button.parentElement, fixture.trailing);
 
   fixture.navRoot.remove();
   fixture.window.__codeyRendererScan();
-  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
+  assert.equal(button.parentElement, fixture.document.body);
   fixture.documentElement.appendChild(fixture.navRoot);
   fixture.window.__codeyRendererScan();
-  assert.equal(fixture.document.getElementById("codey-settings-button").nextElementSibling, fixture.quotaButton);
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.deepEqual(fixture.document.querySelectorAll("#codey-settings-button"), [button]);
 });
 
 test("does not mount into a legacy icon rail that has no single-sidebar footer", () => {
@@ -779,7 +781,10 @@ test("does not mount into a legacy icon rail that has no single-sidebar footer",
   runRendererInShell(fixture);
   fixture.window.__codeyRendererScan();
 
-  assert.equal(fixture.document.getElementById("codey-settings-button"), null);
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.equal(button.parentElement, fixture.document.body);
+  assert.equal(button.dataset.codeySidebarSlot, "false");
+  assert.equal(rail.querySelector("#codey-settings-button"), null);
   assert.equal(fixture.documentElement.querySelector("[data-codey-rail-slot]"), null);
 });
 
@@ -864,4 +869,51 @@ test("detects sidebar footer quota icons locale-independently via React ID, SVG 
       "prepended native quota button must re-anchor Codey button back to its left",
     );
   }
+});
+
+test("moves the same button out of an offscreen sidebar and back when it reappears", () => {
+  const fixture = createSidebarFooterFixture();
+  let observed;
+  let notify;
+  fixture.IntersectionObserver = class {
+    constructor(callback) { notify = callback; }
+    observe(target) { observed = target; }
+    disconnect() { observed = null; }
+  };
+  runRendererInShell(fixture);
+  const button = fixture.document.getElementById("codey-settings-button");
+  const changeVisibility = (target, isIntersecting) => {
+    assert.equal(observed, target);
+    notify([{ target, isIntersecting }]);
+    assert.equal(fixture.timers.size, 1);
+    const [scan] = fixture.timers.values();
+    fixture.timers.clear();
+    scan();
+  };
+  button.right = 0;
+  changeVisibility(button, false);
+  assert.equal(button.parentElement, fixture.document.body);
+  button.right = 100;
+  changeVisibility(fixture.navRoot, true);
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.equal(observed, button);
+});
+
+test("floats a working settings button until the sidebar footer is available", () => {
+  const fixture = createSidebarFooterFixture({ withQuota: false });
+  fixture.profileButton.visible = false;
+  fixture.window.__codexSessionDeleteBridge = async () => ({ status: "ok" });
+  runRendererInShell(fixture);
+
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.equal(button.parentElement, fixture.document.body);
+  assert.equal(button.dataset.codeySidebarSlot, "false");
+  let toggles = 0;
+  fixture.window.__codeySettingsOverlay = { toggle() { toggles++; } };
+  button.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  assert.equal(toggles, 1);
+  fixture.profileButton.visible = true;
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.parentElement, fixture.trailing);
+  assert.equal(button.dataset.codeySidebarSlot, "true");
 });

@@ -2282,7 +2282,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RouteRequestLog
         cancelled_count: row_u64(row, 4)?,
         avg_duration: row.get(5)?,
         avg_ttft: row.get(6)?,
-        success_rate: (total > 0).then(|| succeeded_count as f64 * 100.0 / total as f64),
+        success_rate: (total > 0).then_some(succeeded_count as f64 * 100.0 / total as f64),
         input_tokens_sum: row_optional_u64(row, 7)?,
         output_tokens_sum: row_optional_u64(row, 8)?,
         total_tokens_sum: row_optional_u64(row, 9)?,

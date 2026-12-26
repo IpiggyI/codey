@@ -1121,8 +1121,27 @@
   grid-column: span 2;
 }
 
+/* 有重置次数时增加固定宽度的第三栏，两个额度窗口仍与其他账号对齐。 */
+.settings-page .official-account-list.has-reset-credits {
+  --official-account-credits-width: 117px;
+  grid-template-columns: minmax(200px, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) var(--official-account-credits-width) auto;
+}
+
+.settings-page .has-reset-credits .official-account-item .official-account-usage-container {
+  grid-column: span 3;
+}
+
+.has-reset-credits .official-account-usage-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) var(--official-account-credits-width);
+}
+
+.official-account-usage.is-span-windows {
+  grid-column: span 2;
+}
+
 @container settings-content (max-width: 720px) {
-  .settings-page .official-account-list {
+  .settings-page .official-account-list,
+  .settings-page .official-account-list.has-reset-credits {
     --official-account-gap: 16px;
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -1137,7 +1156,8 @@
     grid-row: 1;
   }
 
-  .settings-page .official-account-item .official-account-usage-container {
+  .settings-page .official-account-item .official-account-usage-container,
+  .settings-page .has-reset-credits .official-account-item .official-account-usage-container {
     grid-column: 1 / -1;
     grid-row: 2;
     padding-left: 46px;
@@ -1151,6 +1171,10 @@
 
   .settings-page .official-account-usage-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .official-account-usage.is-span-windows {
+    grid-column: auto;
   }
 
   .official-account-meter.is-empty {
@@ -1527,6 +1551,82 @@
 .official-account-meter-time {
   color: var(--mac-text-tertiary);
   white-space: nowrap;
+}
+
+/* 重置次数：每个彩色格代表一次可用重置，灰色格占位。 */
+.official-account-credits {
+  width: 100%;
+}
+
+.official-account-credits:not(.is-none) {
+  cursor: help;
+}
+
+.official-account-meter-value small.is-suffix {
+  margin: 0 0 0 2px;
+}
+
+.official-account-credit-pips {
+  display: flex;
+  gap: 3px;
+  height: 6px;
+}
+
+.official-account-credit-pips > span {
+  width: 12px;
+  height: 100%;
+  border-radius: var(--codey-pill);
+  background: var(--codey-tint-blue);
+}
+
+.official-account-credit-pips > span.is-empty {
+  background: rgba(var(--codey-ink-rgb), 0.12);
+}
+
+.official-account-credit-pips > span.is-expiring {
+  background: var(--codey-tint-red);
+}
+
+.official-account-credits.is-none .official-account-meter-value {
+  color: var(--mac-text-tertiary);
+}
+
+.official-account-credits.is-expiring .official-account-meter-time {
+  color: var(--codey-red);
+}
+
+.official-account-credits-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 180px;
+}
+
+.official-account-credits-tip ul {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.official-account-credits-tip li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.official-account-credits-tip li > span:last-child,
+.official-account-credits-tip small {
+  opacity: 0.7;
+}
+
+.official-account-credits-tip li.is-expiring > span:last-child {
+  color: var(--codey-red);
+  opacity: 1;
 }
 
 .official-account-skeleton-line {

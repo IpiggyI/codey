@@ -754,7 +754,8 @@ fn deleted_session_history_is_removed_and_database_space_reclaimed() {
         "sessions/2026/01/01/rollout-2026-01-01T00-00-00-{ROLLOUT_ONLY_ID}.jsonl.zst"
     ));
     fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(&rollout, b"zst").unwrap();
+    let header = json!({"type":"session_meta","payload":{"id":ROLLOUT_ONLY_ID}}).to_string();
+    fs::write(&rollout, zstd::encode_all(header.as_bytes(), 1).unwrap()).unwrap();
     fs::write(
         codex.join("session_index.jsonl"),
         format!("{{\"id\":\"{INDEXED_ID}\",\"thread_name\":\"kept\"}}\n"),
@@ -920,6 +921,204 @@ fn codex_alias_dirs_respect_process_locks_and_never_follow_links() {
 }
 
 // 受保护条目的手动删除：未二次确认时忽略；确认后只删除可强制删除的部分，引用中的备份和已登记会话保留
+#[test]
+fn session_safety_unknown_headers_are_unscanned() {
+    let sb = TestSandbox::new();
+    let dir = sb.roots.codex_home.join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let large =
+        json!({"type":"session_meta","payload":{"id":"live","instructions":"x".repeat(1024*1024)}})
+            .to_string();
+    let mut files = Vec::new();
+    for (suffix, data) in [
+        ("large", large.as_bytes()),
+        ("missing", b"{}"),
+        ("broken", &[0xff]),
+        ("empty", br#"{"type":"session_meta","payload":{"id":" "}}"#),
+    ] {
+        let path = dir.join(format!("rollout-{suffix}.jsonl"));
+        fs::write(&path, data).unwrap();
+        files.push(path);
+    }
+    let (report, snapshot) =
+        scan_storage_cleanup("unknown".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let ids = report
+        .protected
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
+    execute_storage_cleanup_with_options(snapshot, &ids, true);
+    for file in files {
+        assert!(file.exists(), "{}", file.display());
+        assert!(
+            report
+                .unscanned_scopes
+                .iter()
+                .any(|scope| scope.path == file.display().to_string()
+                    && scope.reason.contains("无法确认"))
+        );
+    }
+}
+
+#[test]
+fn session_safety_registered_after_preview_keeps_segment() {
+    let parent = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let segment = "01a1f7b8-a83f-7462-93c9-d58ac785d38e";
+    let header = "01a1f7b8-a83f-7462-93c9-d58ac785d39f";
+    for id in [parent, segment, header] {
+        let sb = TestSandbox::new();
+        let home = &sb.roots.codex_home;
+        fs::create_dir(home.join("sessions")).unwrap();
+        let path = home.join(format!("sessions/rollout-{parent}_{segment}.jsonl"));
+        fs::write(
+            &path,
+            json!({"type":"session_meta","payload":{"id":header}}).to_string(),
+        )
+        .unwrap();
+        let (report, snapshot) =
+            scan_storage_cleanup("segment".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+        let item = report
+            .protected
+            .iter()
+            .find(|item| item.session_meta.is_some())
+            .unwrap();
+        assert!(item.overridable);
+        let db = rusqlite::Connection::open(home.join("state_9.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE thread_goals(thread_id TEXT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO thread_goals VALUES (?)",
+            [id.to_ascii_uppercase()],
+        )
+        .unwrap();
+        drop(db);
+        execute_storage_cleanup_with_options(snapshot, std::slice::from_ref(&item.id), true);
+        assert!(path.exists(), "{id}");
+    }
+}
+
+/// 父会话只被登记的子会话引用：预览不列出；预览后才出现引用时，强制删除也要保留。
+#[test]
+fn session_safety_parent_of_registered_session_is_kept() {
+    let parent = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let middle = "01a1f7b8-a83f-7462-93c9-d58ac785d38e";
+    let child = "01a1f7b8-a83f-7462-93c9-d58ac785d39f";
+    let write = |home: &Path, id: &str, payload: serde_json::Value| {
+        let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+        fs::write(
+            &path,
+            json!({"type":"session_meta","payload":payload}).to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let register = |home: &Path, attached: Option<&str>, source: Option<String>| {
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT, attached_thread_parent_id TEXT, source TEXT)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3)",
+            rusqlite::params![child, attached, source],
+        )
+        .unwrap();
+    };
+    let subagent = json!({"subagent":{"thread_spawn":{"parent_thread_id":parent}}}).to_string();
+    let add_reference = |home: &Path, name: &str| match name {
+        "attached" => register(home, Some(parent), None),
+        "source" => register(home, None, Some(subagent.clone())),
+        _ => {
+            write(home, middle, json!({"id":middle,"forked_from_id":parent}));
+            write(home, child, json!({"id":child,"forked_from_id":middle}));
+            register(home, None, None);
+        }
+    };
+    for name in ["attached", "source", "headers"] {
+        let sb = TestSandbox::new();
+        let home = &sb.roots.codex_home;
+        fs::create_dir(home.join("sessions")).unwrap();
+        let path = write(home, parent, json!({"id":parent}));
+        let scan =
+            || scan_storage_cleanup("parent".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+        let (report, snapshot) = scan();
+        let item = report
+            .protected
+            .iter()
+            .find(|item| item.session_meta.is_some())
+            .unwrap();
+        add_reference(home, name);
+        let exec =
+            execute_storage_cleanup_with_options(snapshot, std::slice::from_ref(&item.id), true);
+        assert!(path.exists(), "{name}");
+        assert!(exec.cleaned.is_empty(), "{name}");
+        assert!(
+            scan()
+                .0
+                .protected
+                .iter()
+                .all(|item| item.session_meta.is_none()),
+            "{name}"
+        );
+    }
+}
+
+/// 有会话头部不可读时，无法排除它引用了目标会话，强制删除必须停止。
+#[test]
+fn session_safety_unreadable_header_blocks_force_delete() {
+    let sb = TestSandbox::new();
+    let home = &sb.roots.codex_home;
+    fs::create_dir(home.join("sessions")).unwrap();
+    let id = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let path = home.join(format!("sessions/rollout-{id}.jsonl"));
+    fs::write(
+        &path,
+        json!({"type":"session_meta","payload":{"id":id}}).to_string(),
+    )
+    .unwrap();
+    fs::write(home.join("sessions/rollout-broken.jsonl"), "{").unwrap();
+    let (report, snapshot) =
+        scan_storage_cleanup("broken".into(), sb.roots.clone(), &CancelFlag::new()).unwrap();
+    let item = report
+        .protected
+        .iter()
+        .find(|item| item.session_meta.is_some())
+        .unwrap();
+    execute_storage_cleanup_with_options(snapshot, std::slice::from_ref(&item.id), true);
+    assert!(path.exists());
+}
+
+#[test]
+fn session_safety_external_ids_include_header() {
+    let sb = TestSandbox::new();
+    let home = &sb.roots.codex_home;
+    fs::create_dir(home.join("archived_sessions")).unwrap();
+    let file_id = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    let path = home.join(format!("archived_sessions/rollout-{file_id}.jsonl.zst"));
+    let data = br#"{"type":"session_meta","payload":{"id":"Other"}}"#;
+    fs::write(path, zstd::encode_all(&data[..], 1).unwrap()).unwrap();
+    let known = codex_threads::KnownThreads::load(home).unwrap();
+    assert!(known.contains(file_id));
+    assert!(known.contains("other"));
+}
+
+#[test]
+fn legacy_header_without_session_meta_keeps_session_live() {
+    let sb = TestSandbox::new();
+    let home = &sb.roots.codex_home;
+    fs::create_dir(home.join("sessions")).unwrap();
+    let id = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    fs::write(
+        home.join("sessions/rollout-legacy.jsonl"),
+        format!(
+            "{{\"id\":\"{id}\",\"timestamp\":\"2025-09-01T00:00:00Z\",\"instructions\":null}}\n{{\"record_type\":\"state\"}}\n"
+        ),
+    )
+    .unwrap();
+    let known = codex_threads::KnownThreads::load(home).unwrap();
+    assert!(known.contains(id));
+}
+
 #[test]
 fn protected_items_can_be_force_deleted_only_with_confirmation() {
     let sb = TestSandbox::new();
@@ -1110,7 +1309,11 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
         "sessions/2026/11/01/rollout-2026-11-01-{live_rollout_id}.jsonl"
     ));
     fs::create_dir_all(live_rollout_path.parent().unwrap()).unwrap();
-    fs::write(&live_rollout_path, b"{\"type\":\"session_meta\"}\n").unwrap();
+    fs::write(
+        &live_rollout_path,
+        json!({"type":"session_meta","payload":{"id":live_rollout_id}}).to_string(),
+    )
+    .unwrap();
     fs::write(
         codex.join("session_index.jsonl"),
         format!("{{\"id\":\"{indexed_only_id}\",\"thread_name\":\"indexed\"}}\n"),

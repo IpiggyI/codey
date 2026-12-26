@@ -401,6 +401,120 @@ async fn shutdown_cancels_active_http_and_leaves_unsent_work_pending() {
 }
 
 #[tokio::test]
+async fn baseline_retries_both_stores_without_suppressing_new_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = MockWebhookServer::start(vec!["200 OK"]).await;
+    let state = channel_delivery_test_state(directory.path(), vec![server.channel("a")]);
+    let path = directory.path().join("notification-outbox.sqlite3");
+    let ledger = waiting_notification_ledger_path(&state.store);
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(&ledger).unwrap();
+    let old = waiting_notification_key("session", "turn", "old");
+    let mut baseline = WaitingBaseline {
+        keys: HashSet::from([old.clone()]),
+        ..Default::default()
+    };
+    baseline.persist(&state).await;
+    assert!(baseline.pending());
+    assert!(
+        state
+            .persisted_waiting_notifications
+            .lock()
+            .await
+            .contains(&old)
+    );
+    fs::remove_dir(path).unwrap();
+    baseline.persist(&state).await;
+    assert!(delivery::has_event(&state, old.clone()).await.unwrap());
+    assert!(baseline.pending());
+    let new = json!({"sessionId":"session","turnId":"turn","waitingId":"new"});
+    assert_eq!(
+        notify_webhook_waiting(&state, &new).await.unwrap()["status"],
+        "queued"
+    );
+    fs::remove_dir(&ledger).unwrap();
+    baseline.persist(&state).await;
+    assert!(!baseline.pending());
+    assert_eq!(
+        load_waiting_notification_ledger(&ledger),
+        HashSet::from([old])
+    );
+    assert_eq!(stored_delivery_states(&state).await, ["pending"]);
+}
+
+#[tokio::test]
+async fn failed_recovery_retains_worker_until_uncertain_is_durable() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = MockWebhookServer::start(vec!["200 OK"]).await;
+    let state = channel_delivery_test_state(directory.path(), vec![server.channel("a")]);
+    let payload = json!({"sessionId":"session","turnId":"turn","confirmedByRollout":true});
+    notify_webhook_completion(&state, &payload).await.unwrap();
+    let queue = delivery::outbox(&state).await.unwrap();
+    assert_eq!(
+        queue
+            .claim_due(delivery::now_ms(), 1, vec![])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let db =
+        rusqlite::Connection::open(directory.path().join("notification-outbox.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_recovery BEFORE UPDATE ON notification_deliveries
+        BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .unwrap();
+    let task = tokio::spawn(async {});
+    while !task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let mut worker = Some(task);
+    recover_delivery_worker(&state, &mut worker).await;
+    assert!(worker.is_some());
+    assert_eq!(stored_delivery_states(&state).await, ["inflight"]);
+    db.execute_batch("DROP TRIGGER fail_recovery").unwrap();
+    recover_delivery_worker(&state, &mut worker).await;
+    assert!(worker.is_none());
+    assert_eq!(stored_delivery_states(&state).await, ["uncertain"]);
+    assert!(drive_due(&state).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_notification_sends_once_even_when_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = MockWebhookServer::start(vec!["503 Service Unavailable", "200 OK"]).await;
+    let state = channel_delivery_test_state(directory.path(), vec![]);
+    let mut draft = server.channel("test");
+    draft.enabled = false;
+    let error = test_notification_channel(&state, draft).await.unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    assert_eq!(server.requests.lock().await.len(), 1);
+    assert!(state.notification_outbox.get().is_none());
+}
+
+#[tokio::test]
+async fn invalid_clawbot_address_fails_permanently_without_sending() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = MockWebhookServer::start(vec!["200 OK"]).await;
+    let mut channel = server.channel("a");
+    channel.kind = NotificationChannelKind::WechatClaw;
+    channel.bot_token = "private-token".into();
+    channel.context_token = "private-context".into();
+    channel.chat_id = "recipient".into();
+    let state = channel_delivery_test_state(directory.path(), vec![channel]);
+    let payload = json!({"sessionId":"session","turnId":"turn","confirmedByRollout":true});
+    notify_webhook_completion(&state, &payload).await.unwrap();
+    state.config.write().await.webhook.channels[0].url = "invalid".into();
+    assert!(matches!(
+        drive_due(&state).await.as_slice(),
+        [crate::notifications::outbox::DeliveryOutcome::PermanentFailure]
+    ));
+    assert!(drive_due(&state).await.is_empty());
+    assert!(server.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn failed_queue_write_does_not_reserve_waiting_or_acknowledge_terminal() {
     let directory = tempfile::tempdir().unwrap();
     let server = MockWebhookServer::start(vec!["200 OK"]).await;

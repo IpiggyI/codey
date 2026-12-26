@@ -148,6 +148,7 @@ export type RuntimeStatus = {
   configApply?: ConfigApplyStatus | null;
   running: boolean;
   appVersion?: string;
+  codeyLaunchId?: string;
   codexAppVersion?: string;
   clientPlatform?: string;
   restartRequired?: boolean;
@@ -253,12 +254,16 @@ export type OfficialAccountSwitchResult = OfficialAccountsResult & {
 
 export type OfficialUsageWindow = { usedPercent: number; windowMinutes: number; resetsAt?: number };
 
+// 可手动重置额度的次数；expiresAt 为各次未过期的过期时间，明细不可用时没有该字段。
+export type OfficialResetCredits = { availableCount: number; nextExpiresAt?: number; expiresAt?: number[] };
+
 export type OfficialUsageSnapshot = {
   fetchedAt: number;
   planType?: string;
   primary?: OfficialUsageWindow;
   secondary?: OfficialUsageWindow;
   credits?: { hasCredits: boolean; unlimited: boolean; balance?: string };
+  resetCredits?: OfficialResetCredits;
   additionalLimits?: Array<{
     limitName: string;
     limitId?: string;

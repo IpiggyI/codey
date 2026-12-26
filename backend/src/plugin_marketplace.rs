@@ -15,8 +15,10 @@ pub fn ensure_marketplaces(home: &Path, data_root: &Path) -> Result<Value> {
         core::ensure_openai_curated_marketplace_config(home).context("迁移插件市场兼容配置失败")?;
     let retired = core::retire_managed_legacy_computer_use(home, Some(data_root))
         .context("清理旧版桌面操作插件失败")?;
-    let official = core::openai_curated_marketplace_status(home, Some(data_root));
-    let remote_status = core::openai_curated_remote_marketplace_status(home);
+    let core::CuratedMarketplaces {
+        official,
+        remote: remote_status,
+    } = core::curated_marketplaces_status(home, Some(data_root))?;
     Ok(json!({
         "officialMarketplace": official.marketplace_root.is_some(),
         "officialPath": official.marketplace_root,
@@ -34,15 +36,15 @@ pub fn ensure_marketplaces(home: &Path, data_root: &Path) -> Result<Value> {
 /// Reads marketplace availability and registration without creating files or
 /// changing Codex configuration. Repairs are deliberately kept in
 /// `ensure_marketplaces` so opening Codey settings remains side-effect free.
-pub fn marketplaces_status(home: &Path, data_root: &Path) -> Value {
-    let official = core::openai_curated_marketplace_status(home, Some(data_root));
-    let remote = core::openai_curated_remote_marketplace_status(home);
+pub fn marketplaces_status(home: &Path, data_root: &Path) -> Result<Value> {
+    let core::CuratedMarketplaces { official, remote } =
+        core::curated_marketplaces_status(home, Some(data_root))?;
     let official_marketplace = official.marketplace_root.is_some();
     let remote_marketplace = remote.marketplace_root.is_some();
     let managed_config_compatible = official.config_registered;
     let needs_repair =
         !remote_marketplace || !remote.config_registered || !managed_config_compatible;
-    json!({
+    Ok(json!({
         "officialMarketplace": official_marketplace,
         "officialPath": official.marketplace_root,
         "remoteMarketplace": remote_marketplace,
@@ -50,7 +52,7 @@ pub fn marketplaces_status(home: &Path, data_root: &Path) -> Value {
         "remotePath": remote.marketplace_root,
         "managedConfigCompatible": managed_config_compatible,
         "needsRepair": needs_repair,
-    })
+    }))
 }
 
 pub(super) fn data_root() -> PathBuf {
@@ -90,6 +92,24 @@ mod tests {
     }
 
     #[test]
+    fn marketplace_read_failures_are_not_repair_suggestions() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        fs::write(&config, "private_key = [broken").unwrap();
+        let error = marketplaces_status(home, home).unwrap_err().to_string();
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(!error.contains("private_key"));
+        assert!(!home.join(".tmp").exists());
+        fs::remove_file(&config).unwrap();
+        let index = home.join(".tmp/plugins-remote/.agents/plugins/marketplace.json");
+        fs::create_dir_all(&index).unwrap();
+        let error = marketplaces_status(home, home).unwrap_err().to_string();
+        assert!(error.contains("marketplace.json"), "{error}");
+        assert!(index.is_dir());
+    }
+
+    #[test]
     fn marketplace_status_is_read_only_when_repair_is_needed() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
@@ -97,7 +117,7 @@ mod tests {
         let original = b"model_provider = \"openai\"\n";
         fs::write(&config_path, original).unwrap();
 
-        let status = marketplaces_status(home, home);
+        let status = marketplaces_status(home, home).unwrap();
 
         assert_eq!(status["needsRepair"], true);
         assert_eq!(status["officialMarketplace"], false);
@@ -112,7 +132,7 @@ mod tests {
         let home = temp.path();
 
         let repair = ensure_marketplaces(home, home).unwrap();
-        let status = marketplaces_status(home, home);
+        let status = marketplaces_status(home, home).unwrap();
 
         assert_eq!(repair["initializedRemote"], true);
         assert_eq!(repair["configuredRemote"], true);
@@ -147,7 +167,10 @@ mod tests {
             }
             fs::write(&config_path, &original).unwrap();
 
-            assert_eq!(marketplaces_status(home, &data_root)["needsRepair"], true);
+            assert_eq!(
+                marketplaces_status(home, &data_root).unwrap()["needsRepair"],
+                true
+            );
             assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
             assert_eq!(fs::read(&marker).unwrap(), owner);
 
@@ -157,7 +180,10 @@ mod tests {
             assert!(!root.exists());
             let config = fs::read_to_string(&config_path).unwrap();
             assert!(!config.contains("codey-local"));
-            assert_eq!(marketplaces_status(home, &data_root)["needsRepair"], false);
+            assert_eq!(
+                marketplaces_status(home, &data_root).unwrap()["needsRepair"],
+                false
+            );
             assert_eq!(
                 ensure_marketplaces(home, &data_root).unwrap()["retiredLegacyComputerUse"],
                 false
@@ -185,7 +211,10 @@ mod tests {
         assert_eq!(repair["retiredLegacyComputerUse"], false);
         assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
         assert_eq!(fs::read_to_string(marker).unwrap(), "different owner");
-        assert_eq!(marketplaces_status(home, &data_root)["needsRepair"], false);
+        assert_eq!(
+            marketplaces_status(home, &data_root).unwrap()["needsRepair"],
+            false
+        );
     }
 
     #[cfg(unix)]
@@ -239,7 +268,7 @@ source = {}
         .unwrap();
 
         let repair = ensure_marketplaces(home, home).unwrap();
-        let status = marketplaces_status(home, home);
+        let status = marketplaces_status(home, home).unwrap();
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         let parsed = config.parse::<toml_edit::DocumentMut>().unwrap();
         let marketplaces = parsed["marketplaces"].as_table().unwrap();
@@ -274,9 +303,9 @@ source = {}
             "product-design",
         );
 
-        let before = marketplaces_status(home, home);
+        let before = marketplaces_status(home, home).unwrap();
         let repair = ensure_marketplaces(home, home).unwrap();
-        let after = marketplaces_status(home, home);
+        let after = marketplaces_status(home, home).unwrap();
 
         assert_eq!(before["remoteMarketplace"], true);
         assert_eq!(before["remoteRegistered"], false);

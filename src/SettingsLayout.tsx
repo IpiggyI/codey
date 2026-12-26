@@ -44,6 +44,7 @@ type SettingsLayoutProps = {
   hidden?: boolean;
   sections: Record<SettingsPageId, SettingsSection>;
   sidebarFooter?: ReactNode;
+  contentHeader?: ReactNode;
   /** 浮在内容区底部的操作条，例如未保存更改提示。 */
   contentFooter?: ReactNode;
   /** 外部请求切换到指定页面；每次请求递增 seq，同一页面也能重复触发。 */
@@ -70,7 +71,7 @@ function SettingsPageContent({ children, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentFooter, hidden = false, navigationRequest }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentHeader, contentFooter, hidden = false, navigationRequest }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
@@ -146,6 +147,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
       </nav>
 
       <div className="settings-content" id="codey-settings-content" tabIndex={-1}>
+        {contentHeader}
         {/* 首次访问时挂载页面，之后隐藏而不卸载，保留草稿、展开状态和异步加载结果。 */}
         {SETTINGS_PAGES.map((page) => {
           const active = layoutActive && !hidden && activePage === page.id;

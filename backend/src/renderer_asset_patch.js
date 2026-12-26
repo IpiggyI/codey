@@ -328,7 +328,7 @@
     {"label": "composer usage banner state", "alternatives": [["codex.upsellBanner.enterprise.warning.title", "onDismissImageGenerationLimit:", "canShowUsageBanners:", "lowerPriorityContent"], ["providerUsageNotice:", "imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:", "canShowUsageBanners:", "lowerPriorityContent"]]},
     {"label": "composer usage banner controller", "alternatives": [["codex.upsellBanner.enterprise.warning.title", "onDismissImageGenerationLimit:", "canShowUsageBanners:", "lowerPriorityContent"], ["providerUsageNotice:", "imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:", "canShowUsageBanners:", "lowerPriorityContent"]]},
     {"label": "stylesheet open state", "alternatives": [[":has([data-state=open])"], [":has(>[data-state=open])"], [":has(button[data-state=open])"], [":has(:is(button[data-state=open]))"], [":has([aria-expanded=true],[data-state=open])"]]},
-    {"label": "hosted app server rpc client register", "alternatives": [["Desktop host did not provide its AppServerManager service", "directPortGeneration:", "rpc:"]]},
+    {"label": "hosted app server rpc client register", "alternatives": [["Desktop host did not provide its AppServerManager service", "directPortGeneration:", "rpc:"], ["Desktop host did not provide its AppServerManager service", "cloudThreadDeletion:", "asyncSnapshots:", "rpc:"]]},
     {"label": "hosted app server rpc client cleanup", "alternatives": [["Desktop host did not provide its AppServerManager service", ".connection=null"]]},
     {"label": "desktop appServices bootstrap export", "alternatives": [["setAppHost:function(", "setAppServices:function("]]},
     {"label": "local fork reasoning after manual compaction", "alternatives": [["sourceWorkspaceRoot:", ".getThreadExecutionState(", "reasoningEffort:", "?.latestReasoningEffort??null", "forkConversationActions."]]},
@@ -337,6 +337,7 @@
     {"label": "ultra full-access confirmation skip", "alternatives": [["onContinueWithFullAccess:", "onContinueWithFallback:", "selectComposerModelAndReasoningEffort:"]]},
     {"label": "thread speed comparison", "alternatives": [[".tierUnavailable(", ".serviceTiers?.find("]]},
     {"label": "large single-line file editor", "alternatives": [["\"data-pierre-editor-surface\"", "disableWorkerPool:!0", ".fileOptions,diffStyle:", "useTokenTransformer:!"]]},
+    {"label": "local workspace file copy", "alternatives": [["workspace-file-copy-contents", ".getQueryData(", ".FIVE_SECONDS", ".contents)"]]},
     {"label": "statsig post-login bootstrap attempt", "alternatives": [["Timed out while fetching post-login Statsig bootstrap", ".abort("]]},
     {"label": "statsig post-login bootstrap deadline", "alternatives": [["Reached the post-login Statsig bootstrap deadline", ".abort("]]},
     {"label": "turn diff analytics eligibility", "alternatives": [[".getTurnDiffContext", "operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"]]},
@@ -421,6 +422,7 @@
     "onContinueWithFullAccess:",
     ".tierUnavailable(",
     "\"data-pierre-editor-surface\"",
+    "workspace-file-copy-contents",
     "Timed out while fetching post-login Statsig bootstrap",
     "\"transcript.flushMeasuredHeights\"",
     "\"sidebarElectron.workspaceOptions\"",
@@ -504,7 +506,7 @@
         patched = replaceUniqueRendererGate(
           patched,
           transportClient
-            ? /(enqueueRequest\(([$\w]+),([$\w]+),([$\w]+),[$\w]+=([$\w]+)=>\{const ([$\w]+)=\{request:\5,hostId:this\.hostId,[^;]{0,1500}?widget:\4\.widget\};if\("function"!=typeof this\.transport\)return this\.transport\?\.request\(\6\);this\.transport\("mcp-request",\6\)\},[$\w]+=null,[$\w]+\)\{)/g
+            ? /(enqueueRequest\(([$\w]+),([$\w]+),([$\w]+),[$\w]+=([$\w]+)=>\{const ([$\w]+)=\{(?:\.\.\.this\.isBrowserSubmission\(\2,\4\)\?\{isUserSubmission:!0\}:\{\},\.\.\.null==\4\.authorizeDispatch\?\{\}:\{authorizeDispatch:\4\.authorizeDispatch\},)?request:\5,hostId:this\.hostId,[^;]{0,1500}?widget:\4\.widget\};if\("function"!=typeof this\.transport\)return this\.transport\?\.request\(\6\);this\.transport\("mcp-request",\6\)\},[$\w]+=null,[$\w]+\)\{)/g
             : /(enqueueRequest\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*=>\{this\.dispatchMessage\?\.\([`"]mcp-request[`"],\{request:[$A-Z_a-z][$\w]*,hostId:this\.hostId,[\s\S]{0,1500}?widget:\4\?\.widget\}\)\},[$A-Z_a-z][$\w]*=null(?:,[$A-Z_a-z][$\w]*)?\)\{)/g,
           (_match, prefix, methodName, paramsName) =>
             `${prefix}${localOnly}{let __codeyRoute=globalThis.__codeyModelWhitelistPatch?.rewriteOutgoingMessage?.({type:\`mcp-request\`,request:{method:${methodName},params:${paramsName}}});if(__codeyRoute?.request){${methodName}=__codeyRoute.request.method??${methodName},${paramsName}=__codeyRoute.request.params??${paramsName}}}`,
@@ -700,8 +702,8 @@
       // 代码高亮与 diff 池收敛到单常驻 Web Worker 且限制 AST LRU 缓存容量，减少线程与内存占用。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\{workerFactory:[$A-Z_a-z][$\w]*,poolSize:)[1-9]\d*(,totalASTLRUCacheSize:)\d+(\})/g,
-        (_match, prefix, mid, suffix) => `${prefix}/*codey-pierre-pool-size*/1${mid}32${suffix}`,
+        /(\{workerFactory:[$A-Z_a-z][$\w]*,poolSize:)[1-9]\d*(,totalASTLRUCacheSize:)(\d+)(?=[,}])/g,
+        (_match, prefix, mid, cache) => `${prefix}/*codey-pierre-pool-size*/1${mid}${Math.min(32, Number(cache))}`,
         "syntax highlight worker pool",
       );
     }
@@ -729,13 +731,27 @@
       // Pierre 编辑模式在主线程处理整行，分词上限按行数计算。超长首行改用纯文本横向滚动（#68919）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(options:\{searchOptions:\{disableShortcuts:!0\},\.\.\.[$\w]+,\.\.\.([$\w]+)\.fileOptions,)(?=diffStyle:"split"===[^;]{0,600}?useTokenTransformer:!(?<state>[$\w]+)\.isReadOnly\|\|"markdown"===[$\w]+&&\2\.fileOptions\.useTokenTransformer\})/g,
+        /(options:\{(?:searchOptions:\{disableShortcuts:!0\},)?\.\.\.[$\w]+,\.\.\.([$\w]+)\.fileOptions,)(?=diffStyle:"split"===[^;]{0,600}?useTokenTransformer:!(?<state>[$\w]+)\.isReadOnly\|\|"markdown"===[$\w]+&&\2\.fileOptions\.useTokenTransformer\})/g,
         (...args) => {
           const { state } = args.at(-1);
           const text = `${state}.file?.contents`;
           return `${args[1]}/*codey-long-line-editor*/...null==${state}.externalReview&&null==${state}.selectionReview&&${text}.length>=1048576&&!/[\\r\\n]/.test(${text}.slice(0,1048576))?{overflow:"scroll",tokenizeMaxLength:0}:null,`;
         },
         "large single-line file editor",
+      );
+    }
+    if (!source.includes("/*codey-file-copy*/")
+      && source.includes("workspace-file-copy-contents") && source.includes(".getQueryData(")
+      && source.includes(".FIVE_SECONDS") && source.includes(".contents)")) {
+      // 聊天文件菜单与审查面板共用复制入口。云端分支已在此之前返回。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let (?<options>[$\w]+)=[$\w]+\.[$\w]+\(\{hostId:(?<host>[$\w]+),path:(?<path>[$\w]+)\}\),(?<cached>[$\w]+)=(?<client>[$\w]+)\.getQueryData\(\k<options>\.queryKey\);return )(?<copy>null!=\k<cached>\?(?<clipboard>[$\w]+)\.[$\w]+\(\k<cached>\.contents\):\k<clipboard>\.[$\w]+\(\k<client>\.fetchQuery\(\{\.\.\.\k<options>,gcTime:[$\w]+\.[$\w]+\.FIVE_SECONDS\}\)\.then\(\(\{contents:(?<text>[$\w]+)\}\)=>\k<text>\)\))/g,
+        (...args) => {
+          const { host, path, copy } = args.at(-1);
+          return `${args[1]}/*codey-file-copy*/((__copy)=>"local"===(${host}??"local")&&globalThis.__codeySharedRuntime?.copyLocalFileContents?globalThis.__codeySharedRuntime.copyLocalFileContents(${path},__copy):__copy())(()=>${copy})`;
+        },
+        "local workspace file copy",
       );
     }
     if (
@@ -1030,15 +1046,16 @@
       );
     }
     if (source.includes("Desktop host did not provide its AppServerManager service")
-      && source.includes("directPortGeneration:") && source.includes("rpc:")
+      && source.includes("rpc:") && (source.includes("directPortGeneration:")
+        || (source.includes("cloudThreadDeletion:") && source.includes("asyncSnapshots:")))
       && !source.includes("globalThis.__codeyAppServerRequestClients=new Map")) {
       patched = replaceUniqueRendererGate(
         patched,
-        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),(?:[^{};]*,)?directPortGeneration:[$\w]+(?:,[^{};]*)?\};)/g,
+        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),(?:(?:[^{};]*,)?directPortGeneration:[$\w]+(?:,[^{};]*)?|cloudThreadDeletion:[$\w]+\.cloudThreadDeletion,\.\.\.[$\w]+,asyncSnapshots:[^{};]{1,100})\};)/g,
         (...args) => {
           const [, decl] = args;
           const { host, rpc } = args.at(-1);
-          return `${decl}(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(${host},${rpc});`;
+          return `${decl}/*codey-hosted-client-register*/(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(${host},${rpc});`;
         },
         "hosted app server rpc client register",
       );
@@ -1051,7 +1068,7 @@
         (...args) => {
           const [, prefix] = args;
           const { host, prev } = args.at(-1);
-          return `${prefix}null!=${prev}?.client&&globalThis.__codeyAppServerRequestClients?.get?.(${host})===${prev}.client&&globalThis.__codeyAppServerRequestClients?.delete?.(${host}),`;
+          return `${prefix}/*codey-hosted-client-cleanup*/null!=${prev}?.client&&globalThis.__codeyAppServerRequestClients?.get?.(${host})===${prev}.client&&globalThis.__codeyAppServerRequestClients?.delete?.(${host}),`;
         },
         "hosted app server rpc client cleanup",
       );
@@ -1118,9 +1135,13 @@
         patched,
         source.includes("getHasInProgressLocalConversation(")
           ? /getHasInProgressLocalConversation\(\{exceptConversationId:([$A-Z_a-z][$\w]*)\}=\{\}\)\{for\(let ([$A-Z_a-z][$\w]*) of this\.threadStore\.getRecentConversationIds\(\)\)\{if\(\2===\1\)continue;let ([$A-Z_a-z][$\w]*)=this\.conversations\.get\(\2\);if\((?:\3!=null|null!=\3)&&([$A-Z_a-z][$\w]*)\(\3\)\)return!0\}return!1\}/g
-          : /getThreadExecutionState\(([$\w]+),[$\w]+\)\{[^{}]{0,100}?let ([$\w]+)=this\.getConversation\(\1\);[^{}]{0,250}?\{originator:\2\.originator,inProgress:(?<predicate>[$\w]+)\(\2\),activeTurnId:/g,
+          : /getThreadExecutionState\(([$\w]+),[$\w]+\)\{[^{}]{0,100}?let ([$\w]+)=this\.getConversation\(\1\);(?:[^{}]{0,250}?\{originator:\2\.originator,inProgress:(?<predicate>[$\w]+)\(\2\),activeTurnId:|return [$\w]+\.[$\w]+\(\2,null==[$\w]+\?null:[$\w]+\.[$\w]+\(\2,[$\w]+,this\.history\.turnMergePolicy\),this\.history\.turnMergePolicy\)\})/g,
         (match, ...args) => {
-          const inProgressName = args.at(-1)?.predicate ?? args[3];
+          // 26.1218 把进行中判定移入独立模块，管理器只能通过执行状态读取它。
+          const predicate = typeof args.at(-1) === "object" ? args.at(-1).predicate : args[3];
+          const inProgress = predicate
+            ? `${predicate}(__codeyConversation)`
+            : "this.getThreadExecutionState(__codeyId)?.inProgress===!0";
           // Codex 26.1117 删除了跟随者角色和流修订号：本窗口挂着历史流才算拥有者，
           // 修订号改为进行中轮次的编号，没有编号时不核对。
           const roleStream = source.includes("getConversationStreamRevision(");
@@ -1130,7 +1151,7 @@
           const revision = roleStream
             ? "this.getConversationStreamRevision(__codeyId)"
             : "(this.getThreadExecutionState(__codeyId)?.activeTurnId??null)";
-          return `async codeyReconcileCompletedConversation(__codeyParams){let __codeyId=__codeyParams?.conversationId,__codeyRunning=()=>{let __codeyConversation=__codeyId==null?null:this.getConversation(__codeyId);return __codeyConversation!=null&&__codeyConversation.unconfirmedTurnSubmissions?.some(e=>e.terminal!==!0)!==!0&&${inProgressName}(__codeyConversation)&&${owned}};if(!__codeyRunning())return!1;let __codeyRevision=${revision};${roleStream ? "" : "if(__codeyRevision==null)return!1;"}let __codeyReadStatus=async()=>{let __codeyResponse=await this.sendRequest(\`thread/read\`,{threadId:__codeyId,includeTurns:!1}),__codeyStatus=__codeyResponse?.thread?.status;return typeof __codeyStatus===\`string\`?__codeyStatus:__codeyStatus?.type},__codeyStatus=await __codeyReadStatus();if(__codeyStatus!==\`idle\`&&__codeyStatus!==\`systemError\`&&__codeyStatus!==\`error\`)return!1;await new Promise(__codeyResolve=>setTimeout(__codeyResolve,250));if(await __codeyReadStatus()!==__codeyStatus||${revision}!==__codeyRevision||!__codeyRunning())return!1;let __codeyCwd=this.getConversation(__codeyId)?.cwd;this.inactiveThreadUnsubscriber.clearConversationStreamOwnership(__codeyId);this.updateConversationState(__codeyId,__codeyState=>{__codeyState.resumeState=\`needs_resume\`},!1);await this.resumeConversation({...__codeyParams,workspaceRoots:__codeyParams.workspaceRoots?.length?__codeyParams.workspaceRoots:__codeyCwd?[__codeyCwd]:[\`/\`]});let __codeyConversation=this.getConversation(__codeyId);return __codeyConversation!=null&&!${inProgressName}(__codeyConversation)}${match}`;
+          return `async codeyReconcileCompletedConversation(__codeyParams){let __codeyId=__codeyParams?.conversationId,__codeyRunning=()=>{let __codeyConversation=__codeyId==null?null:this.getConversation(__codeyId);return __codeyConversation!=null&&__codeyConversation.unconfirmedTurnSubmissions?.some(e=>e.terminal!==!0)!==!0&&${inProgress}&&${owned}};if(!__codeyRunning())return!1;let __codeyRevision=${revision};${roleStream ? "" : "if(__codeyRevision==null)return!1;"}let __codeyReadStatus=async()=>{let __codeyResponse=await this.sendRequest(\`thread/read\`,{threadId:__codeyId,includeTurns:!1}),__codeyStatus=__codeyResponse?.thread?.status;return typeof __codeyStatus===\`string\`?__codeyStatus:__codeyStatus?.type},__codeyStatus=await __codeyReadStatus();if(__codeyStatus!==\`idle\`&&__codeyStatus!==\`systemError\`&&__codeyStatus!==\`error\`)return!1;await new Promise(__codeyResolve=>setTimeout(__codeyResolve,250));if(await __codeyReadStatus()!==__codeyStatus||${revision}!==__codeyRevision||!__codeyRunning())return!1;let __codeyCwd=this.getConversation(__codeyId)?.cwd;this.inactiveThreadUnsubscriber.clearConversationStreamOwnership(__codeyId);this.updateConversationState(__codeyId,__codeyState=>{__codeyState.resumeState=\`needs_resume\`},!1);await this.resumeConversation({...__codeyParams,workspaceRoots:__codeyParams.workspaceRoots?.length?__codeyParams.workspaceRoots:__codeyCwd?[__codeyCwd]:[\`/\`]});let __codeyConversation=this.getConversation(__codeyId);return __codeyConversation!=null&&!(${inProgress})}${match}`;
         },
         "completed thread reconciliation",
       );
@@ -1467,8 +1488,14 @@
       // 在遥测入口关闭采集，避免查询会话、保存 Git 快照和扫描可视化文件。手动审查使用独立流程（#54955）。
       patched = replaceUniqueRendererGate(
         patched,
-        /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[$\w]+=[$\w]+=>)\k<active>(?=&&[$\w]+\(\)&&"last-turn-only"!==[^;]{1,140},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
-        (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!1`,
+        [{
+          pattern: /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[$\w]+=[$\w]+=>)\k<active>(?=&&[$\w]+\(\)&&"last-turn-only"!==[^;]{1,140},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
+          replacement: (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!1`,
+        }, {
+          pattern: /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[^;{}]{0,120}?=\(\)=>\{if\()!\k<active>(?=\|\|![$\w]+\(\)\|\|"last-turn-only"===[^;]{1,100}return null;let [$\w]+=[^;]{1,120},"turn_diff"\);[^{}]{1,140}\},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
+          replacement: (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!0`,
+        }],
+        null,
         "turn diff analytics eligibility",
       );
     }
@@ -1748,7 +1775,12 @@
             pattern: /(?<prefix>Symbol\("pin and history disagree"\)[\s\S]{0,420}?\.current_node\?\?[$A-Z_a-z][$\w]*\((?<stateMod>[$A-Z_a-z][$\w]*)\.(?<nodeProp>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\)[\s\S]{0,620}?\.async_status!==(?<unreadConst>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\.UNREAD)\|\|[$A-Z_a-z][$\w]*\.history_revision!==[$A-Z_a-z][$\w]*\)return [$A-Z_a-z][$\w]*;let [$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\(\k<stateMod>\.(?<asyncProp>[$A-Z_a-z][$\w]*),[$A-Z_a-z][$\w]*\);[\s\S]{0,1600}?if\((?:\([0-9]+,\k<stateMod>\.[$A-Z_a-z][$\w]*\)|\k<stateMod>\.[$A-Z_a-z][$\w]*)\((?<scope>[$A-Z_a-z][$\w]*),(?<convId>[$A-Z_a-z][$\w]*),(?<focused>[$A-Z_a-z][$\w]*)\),!\k<focused>\)return;)let (?<latch>[$A-Z_a-z][$\w]*)=!1;return \k<scope>\.watch\([$A-Z_a-z][$\w]*=>\{let\{get:(?<get>[$A-Z_a-z][$\w]*)\}=[$A-Z_a-z][$\w]*;if\(\k<latch>\)return;let (?<serverId>[$A-Z_a-z][$\w]*)=\k<get>\(\k<stateMod>\.(?<serverIdProp>[$A-Z_a-z][$\w]*),\k<convId>\);null!=\k<serverId>&&"tpp"!==\k<get>\(\k<stateMod>\.(?<originProp>[$A-Z_a-z][$\w]*),\k<convId>\)&&null!=\k<get>\((?<queryMod>[$A-Z_a-z][$\w]*)\.chatGptConversationQueryById\$,\k<serverId>\)\.data&&\(\k<latch>=!0,null==\k<scope>\.get\((?<manualUnread>[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*),\k<convId>\)&&(?<markRead>(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*))\(\k<scope>,\k<serverId>\)\.catch\(\(\)=>\{\k<latch>=!1\}\)\)\}\)/g,
             replacement: (...args) => {
               const { prefix, stateMod, nodeProp, unreadConst, asyncProp, scope, convId, latch, get, serverId, serverIdProp, originProp, queryMod, manualUnread, markRead } = args.at(-1);
-              return `${prefix}/*codey-active-chat-mark-read*/let ${latch}=!1,__codeyReadKey;return ${scope}.watch(__e=>{let{get:${get}}=__e,__qId=${get}(${stateMod}.${serverIdProp},${convId}),__qData=null==__qId?null:${get}(${queryMod}.chatGptConversationQueryById$,__qId).data,__u=${get}(${stateMod}.${asyncProp},${convId})===${unreadConst}||__qData?.async_status===${unreadConst},__node=${get}(${stateMod}.${nodeProp},${convId})??__qData?.current_node;if(${latch}||null!=${get}(${manualUnread},${convId}))return;let ${serverId}=__qId;if("tpp"===${get}(${stateMod}.${originProp},${convId})){if(__u){let __tk=\`tpp:\${${serverId}??${convId}}:\${__node??""}:1\`;__tk!==__codeyReadKey&&(__codeyReadKey=__tk,${latch}=!0,${markRead}(${scope},${convId}).then(()=>{__codeyReadKey=void 0}).catch(()=>{}).finally(()=>{${latch}=!1}))}return}if(null!=__qData){let __k=\`\${${serverId}}:\${__node??""}:\${__u?1:0}\`;__k!==__codeyReadKey&&(__codeyReadKey=__k,${latch}=!0,${markRead}(${scope},${serverId}).then(()=>{__u&&(__codeyReadKey=\`\${${serverId}}:\${__node??""}:0\`)}).catch(()=>{}).finally(()=>{${latch}=!1}))}})`;
+              // 组件内可能有同名局部变量。把判断函数与模块里的标记一起声明，使用时才读取枚举。
+              const modulePrefix = prefix.replace('Symbol("pin and history disagree")', (symbol) =>
+                `${symbol},/*codey-active-chat-mark-read*/__codeyIsUnread=__status=>__status===${unreadConst}`);
+              return `${modulePrefix}let ${latch}=!1,__codeyReadKey;return ${scope}.watch(__e=>{let{get:${get}}=__e,__qId=${get}(${stateMod}.${serverIdProp},${convId}),__qData=null==__qId?null:${get}(${queryMod}.chatGptConversationQueryById$,__qId).data,`
+                + `__u=__codeyIsUnread(${get}(${stateMod}.${asyncProp},${convId}))||__codeyIsUnread(__qData?.async_status),`
+                + `__node=${get}(${stateMod}.${nodeProp},${convId})??__qData?.current_node;if(${latch}||null!=${get}(${manualUnread},${convId}))return;let ${serverId}=__qId;if("tpp"===${get}(${stateMod}.${originProp},${convId})){if(__u){let __tk=\`tpp:\${${serverId}??${convId}}:\${__node??""}:1\`;__tk!==__codeyReadKey&&(__codeyReadKey=__tk,${latch}=!0,${markRead}(${scope},${convId}).then(()=>{__codeyReadKey=void 0}).catch(()=>{}).finally(()=>{${latch}=!1}))}return}if(null!=__qData){let __k=\`\${${serverId}}:\${__node??""}:\${__u?1:0}\`;__k!==__codeyReadKey&&(__codeyReadKey=__k,${latch}=!0,${markRead}(${scope},${serverId}).then(()=>{__u&&(__codeyReadKey=\`\${${serverId}}:\${__node??""}:0\`)}).catch(()=>{}).finally(()=>{${latch}=!1}))}})`;
             },
           },
           {

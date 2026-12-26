@@ -371,6 +371,48 @@ async fn unix_shutdown_terminates_the_spawned_process_group() {
         .expect("wait for root process");
 }
 
+// setsid 命令只在 Linux 上默认可用。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unix_shutdown_keeps_an_instance_relaunched_from_the_same_path() {
+    let home = tempfile::tempdir().unwrap();
+    let app = home.path().canonicalize().unwrap().join("codex");
+    let relaunched = home.path().join("relaunched");
+    std::fs::create_dir(&app).unwrap();
+    // 部分发行版的 sleep 按程序名分派功能，改名后会立即退出。
+    let executable = app.join("sleep");
+    std::fs::copy("/bin/sleep", &executable).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "trap 'setsid \"$APP\" 30 & echo $! > \"$PID_FILE\"; exit' TERM; \"$APP\" 30 & wait",
+        ])
+        .env("APP", &executable)
+        .env("PID_FILE", &relaunched)
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let process_id = child.id();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    terminate_unix_codex_processes(&app, process_id, process_id, None)
+        .await
+        .unwrap();
+    child.wait().await.unwrap();
+
+    let pid = std::fs::read_to_string(&relaunched)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let processes = crate::process_tree::unix_process_snapshot().await.unwrap();
+    let alive = processes.iter().any(|process| {
+        process.process_id == pid && process.command.starts_with(executable.to_str().unwrap())
+    });
+    crate::process_tree::signal_processes(&HashSet::from([pid]), libc::SIGKILL).unwrap();
+    assert!(alive, "停止旧实例时不应结束同一路径新启动的实例");
+}
+
 #[tokio::test]
 async fn exit_watcher_reports_a_naturally_exited_child() {
     for code in [0, 23] {

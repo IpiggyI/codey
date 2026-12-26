@@ -11,5 +11,10 @@ pub use config::{
     WebhookConfig,
 };
 pub use dispatcher::NotificationDispatcher;
-pub(crate) use dispatcher::notification_http_client;
+pub(crate) use dispatcher::{DeliveryFailure, notification_http_client};
 pub use event::NotificationEvent;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static LAST_ATTEMPT: std::cell::Cell<u32>;
+}

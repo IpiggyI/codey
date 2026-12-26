@@ -11,9 +11,10 @@ import type {
   Notice,
   OfficialAccount,
   OfficialAccountsResult,
+  OfficialResetCredits,
   OfficialUsageWindow,
 } from "./App.types";
-import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./components/ui";
+import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Tooltip } from "./components/ui";
 import { downloadResource } from "./features/codex-extensions/download";
 import { createLoginSession, type AccountsCall, type UsageView } from "./officialAccountsRequests";
 import { useOfficialAccountLoginPoll } from "./useOfficialAccountLoginPoll";
@@ -24,6 +25,10 @@ const LOGIN_VALID_MS = 10 * 60_000;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
 const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
 const SUBSCRIPTION_RETRY_MS = 60_000;
+// 与页头一致：最近一次重置在 18 小时内过期时提示。
+const RESET_CREDIT_EXPIRING_MS = 18 * 60 * 60_000;
+// 官方只返回剩余次数，固定格数仅用于展示，不代表账号上限。
+const RESET_CREDIT_PIPS = 8;
 
 export const SWITCH_TIP = "切换会把 Codex 的登录改写为该账号，并需要重启 Codex 后生效";
 export const SESSION_NOTICE =
@@ -278,6 +283,70 @@ function usageSlots(snapshot: { primary?: OfficialUsageWindow; secondary?: Offic
   return windows[0].windowMinutes < 1440 ? [windows[0], null] : [null, windows[0]];
 }
 
+function resetCreditsOf(usage: UsageView | undefined): OfficialResetCredits | null {
+  const credits = usage?.status === "ok" ? usage.snapshot.resetCredits : undefined;
+  return credits && Number.isFinite(credits.availableCount) ? credits : null;
+}
+
+export function resetCreditExpiries(credits: OfficialResetCredits, nowMs = Date.now()) {
+  const expiries = credits.expiresAt?.length ? credits.expiresAt : credits.nextExpiresAt ? [credits.nextExpiresAt] : [];
+  return expiries.filter((expiresAt) => expiresAt * 1000 > nowMs).sort((left, right) => left - right);
+}
+
+function ResetCreditsTip({ count, expiries, isExpiring }: {
+  count: number; expiries: number[]; isExpiring: (expiresAt?: number) => boolean;
+}) {
+  const unknown = Math.max(0, count - expiries.length);
+  return (
+    <div className="official-account-credits-tip">
+      <strong>可手动重置 {count} 次</strong>
+      {expiries.length > 0 ? (
+        <ul>
+          {expiries.map((expiresAt, index) => {
+            const info = formatSpecificResetTime(expiresAt);
+            return (
+              <li key={`${expiresAt}-${index}`} className={isExpiring(expiresAt) ? "is-expiring" : undefined}>
+                <span>{info?.exact}</span>
+                <span>{info?.relative}过期</span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+      {unknown > 0 ? <small>{expiries.length > 0 ? `另有 ${unknown} 次未提供` : "官方暂未提供"}过期时间</small> : null}
+    </div>
+  );
+}
+
+function ResetCreditsCell({ credits }: { credits: OfficialResetCredits }) {
+  const now = Date.now();
+  const count = Math.max(0, Math.round(credits.availableCount));
+  const expiries = resetCreditExpiries(credits, now);
+  const isExpiring = (expiresAt?: number) => expiresAt !== undefined && expiresAt * 1000 - now <= RESET_CREDIT_EXPIRING_MS;
+  const next = formatSpecificResetTime(expiries[0]);
+  const foot = count === 0 ? "暂无可用" : next ? `最近 ${next.relative}过期` : "过期时间未知";
+  const cell = (
+    <div className={`official-account-meter official-account-credits${count === 0 ? " is-none" : isExpiring(expiries[0]) ? " is-expiring" : ""}`}>
+      <div className="official-account-meter-head">
+        <span className="official-account-meter-label">重置次数</span>
+        <span className="official-account-meter-value">{count}<small className="is-suffix">次</small></span>
+      </div>
+      <div className="official-account-credit-pips" aria-hidden="true">
+        {Array.from({ length: RESET_CREDIT_PIPS }, (_, index) => (
+          <span key={index} className={index >= count ? "is-empty" : isExpiring(expiries[index]) ? "is-expiring" : undefined} />
+        ))}
+      </div>
+      <div className="official-account-meter-foot"><span className="official-account-meter-time">{foot}</span></div>
+    </div>
+  );
+  if (count === 0) return cell;
+  return (
+    <Tooltip content={<ResetCreditsTip count={count} expiries={expiries} isExpiring={isExpiring} />} delay={150}>
+      {cell}
+    </Tooltip>
+  );
+}
+
 function UsageMeter({ window }: { window: OfficialUsageWindow }) {
   const usedPercent = Math.round(window.usedPercent);
   const remainingPercent = Math.max(0, Math.min(100, 100 - usedPercent));
@@ -351,14 +420,17 @@ function UsageLine({ usage, loading, onRetry }: { usage: UsageView | undefined; 
     );
   }
   const slots = usageSlots(usage.snapshot);
-  if (!slots[0] && !slots[1]) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
+  const credits = resetCreditsOf(usage);
+  const hasWindows = Boolean(slots[0] || slots[1]);
+  if (!hasWindows && !credits) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
   return (
     <div className="official-account-usage-grid">
-      {slots.map((window, index) =>
+      {hasWindows ? slots.map((window, index) =>
         window
           ? <UsageMeter key={`${window.windowMinutes}-${index}`} window={window} />
           : <div key={`empty-${index}`} className="official-account-meter is-empty" aria-hidden="true" />,
-      )}
+      ) : <small className="official-account-usage is-muted is-span-windows">官方未返回额度窗口</small>}
+      {credits ? <ResetCreditsCell credits={credits} /> : null}
     </div>
   );
 }
@@ -724,7 +796,7 @@ function OfficialAccountsPanelComponent({
       ) : null}
 
       {accounts && accounts.length > 0 ? (
-        <ul className="official-account-list">
+        <ul className={`official-account-list${accounts.some((account) => resetCreditsOf(usages[account.id])) ? " has-reset-credits" : ""}`}>
           {accounts.map((account) => {
             const label = accountLabel(account);
             const usage = usages[account.id];

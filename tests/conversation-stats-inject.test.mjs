@@ -55,11 +55,25 @@ class FakeElement extends FakeElementCore {
 }
 
 const NOW = Date.UTC(2026, 9, 19, 11, 16, 54);
+const composerHost = (kind = "codex") => {
+  const host = new FakeElement(kind === "codex" ? "div" : "form");
+  if (kind === "codex") {
+    host.setAttribute("data-codex-composer-root", "");
+  } else {
+    host.setAttribute("data-thread-find-composer", "true");
+    if (kind === "chatgpt") host.setAttribute("data-chatgpt-composer", "");
+  }
+  return host;
+};
+
+const flushMicrotasks = async () => {
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+};
 
 const createEnvironment = (options = {}) => {
   const documentElement = new FakeElement("html");
   const body = new FakeElement("body");
-  const scope = new FakeElement("div");
+  const scope = composerHost(options.composer);
   const anchor = new FakeElement("div", { visible: options.anchorVisible !== false });
   anchor.setAttribute(
     "data-above-composer-conversation-id",
@@ -224,7 +238,7 @@ const createEnvironment = (options = {}) => {
     location,
     URLSearchParams,
     MutationObserver: FakeMutationObserver,
-    ...(options.resizeObserver === false ? {} : { ResizeObserver: FakeResizeObserver }),
+    ...(options.resizeObserver === false ? {} : { ResizeObserver: options.ResizeObserver ?? FakeResizeObserver }),
     HTMLElement: FakeElement,
     setTimeout: testSetTimeout,
     clearTimeout,
@@ -726,6 +740,82 @@ for (const attribute of ["data-conversation-id", "data-response-annotation-conve
     }
   });
 }
+
+test("ChatGPT and Work composers never mount a stats bar or request local session data", async () => {
+  for (const composer of ["chatgpt", "work"]) {
+    const env = createEnvironment({ composer, pathname: "/local/previous", search: "?session_id=previous" });
+    try {
+      assert.ok(env.bar() === null, "bootstrap must leave the input clear");
+      await flushTimers(30);
+      assert.equal(env.snapshot().anchorFound, false);
+      assert.equal(env.snapshot().sessionId, "");
+      assert.equal(env.statsCalls().length, 0);
+      assert.ok(env.bar() === null);
+    } finally {
+      env.dispose();
+    }
+  }
+});
+
+test("switching between retained Codex and Work composers hides stats and ignores a late reply", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let resize, observed, finish;
+  const env = createEnvironment({
+    pathname: "/local/conversation-1",
+    ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe(target) { observed = target; }
+      unobserve() { observed = null; }
+    },
+    request: () => new Promise(resolve => { finish = resolve; }),
+  });
+  try {
+    const work = composerHost("work");
+    const marker = env.document.createElement("div");
+    marker.setAttribute("data-above-composer-conversation-id", "work-1");
+    const editor = env.document.createElement("div");
+    editor.setAttribute("contenteditable", "true");
+    editor.visible = false;
+    work.append(marker, editor);
+    env.document.body.appendChild(work);
+    t.mock.timers.tick(10);
+    const bar = env.bar();
+    click(summary(env));
+    assertExpanded(env, true);
+    assert.ok(observed === env.scope);
+
+    // 客户端仅通过父容器的 display 切换已挂载页面，没有增删输入框。
+    env.textarea.visible = false;
+    editor.visible = true;
+    resize([{ target: env.scope, contentRect: { width: 0, height: 0 } }]);
+    t.mock.timers.tick(150);
+    assert.equal(bar.hidden, true);
+    assertExpanded(env, false);
+    assert.ok(observed === work);
+    finish({ status: "ok", stats: STATS });
+    await flushMicrotasks();
+    t.mock.timers.tick(3000);
+    assert.equal(env.snapshot().sessionId, "");
+    assert.equal(env.snapshot().stats, null);
+    assert.equal(env.statsCalls().length, 1);
+    assert.equal(bar.hidden, true);
+
+    editor.visible = false;
+    env.textarea.visible = true;
+    resize([{ target: work, contentRect: { width: 0, height: 0 } }]);
+    t.mock.timers.tick(150);
+    assert.ok(observed === env.scope);
+    assert.equal(env.statsCalls().length, 2);
+    assert.equal(env.statsCalls()[1].payload.sessionId, "conversation-1");
+    finish({ status: "ok", stats: STATS });
+    await flushMicrotasks();
+    assert.equal(env.bar(), bar);
+    assert.equal(bar.hidden, false);
+    assert.equal(metric(bar, "total"), "132k tok");
+  } finally {
+    env.dispose();
+  }
+});
 
 test("shows precise totals on hover and avoids a rounded 1000k boundary", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": { ...STATS, totalTokens: 999_999 } } });
@@ -1686,7 +1776,7 @@ test("keeps the bar persistently mounted across a replacement composer after an 
       return appendChild(child);
     };
     env.scope.remove();
-    const replacement = env.document.createElement("div");
+    const replacement = composerHost();
     replacement.getBoundingClientRect = () => ({ bottom: 780, height: 80, left: 240, right: 940, top: 700, width: 700 });
     const anchor = env.document.createElement("div");
     anchor.setAttribute("data-above-composer-conversation-id", "conversation-1");
@@ -2562,7 +2652,7 @@ test("resize events reposition the bar and re-observe a replaced composer contai
     assert.equal(env.snapshot().density, "compact");
 
     env.scope.remove();
-    const replacement = env.document.createElement("div");
+    const replacement = composerHost();
     replacement.getBoundingClientRect = () => ({ bottom: 780, height: 80, left: 100, right: 800, top: 700, width: 700 });
     const anchor = env.document.createElement("div");
     anchor.setAttribute("data-above-composer-conversation-id", "conversation-1");

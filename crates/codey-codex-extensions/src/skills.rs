@@ -28,6 +28,12 @@ pub fn metadata(content: &[u8]) -> Result<(String, String)> {
     Ok((name, desc))
 }
 
+/// 直接解析成 JSON 时，后出现的同名字段会覆盖前面的值。先解析成 YAML 值，由解析器拒绝重复字段。
+fn parse_unambiguous_yaml(text: &str) -> Result<Value> {
+    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+    Ok(serde_json::to_value(value)?)
+}
+
 fn metadata_with_version(content: &[u8]) -> Result<(String, String, Option<String>)> {
     ensure!(
         content.len() as u64 <= fsutil::MAX_FILE,
@@ -55,7 +61,8 @@ fn metadata_with_version(content: &[u8]) -> Result<(String, String, Option<Strin
             .any(|token| token.starts_with(['!', '&', '*'])),
         "Skill 元数据不支持 YAML 标签、锚点或别名"
     );
-    let value: Value = serde_yaml::from_str(&yaml).context("Skill YAML 无效")?;
+    let value = parse_unambiguous_yaml(&yaml)
+        .map_err(|error| anyhow::anyhow!("SKILL.md 元数据无效，{error}"))?;
     let name = value
         .get("name")
         .and_then(Value::as_str)
@@ -171,7 +178,8 @@ fn dependencies(path: &Path, cache: &mut fsutil::ReadCache) -> (Vec<Value>, Vec<
                 .any(|token| token.starts_with(['!', '&', '*'])),
             "Skill 依赖声明不支持 YAML 标签、锚点或别名"
         );
-        let value: Value = serde_yaml::from_str(text).context("Skill 依赖声明 YAML 无效")?;
+        let value = parse_unambiguous_yaml(text)
+            .map_err(|error| anyhow::anyhow!("agents/openai.yaml 依赖声明无效，{error}"))?;
         let Some(tools) = value.get("dependencies").and_then(|d| d.get("tools")) else {
             return Ok(vec![]);
         };

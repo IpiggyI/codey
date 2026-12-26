@@ -26,6 +26,7 @@
   const sessionExportAttribute = "data-codey-session-export";
   const sessionArchiveAttribute = "data-codey-session-archive";
   const tasksImportAttribute = "data-codey-tasks-import";
+  const batchExportAttribute = "data-codey-batch-export";
   const projectImportAttribute = "data-codey-project-import";
   const sessionDeleteAttribute = "data-codey-session-delete";
   const sessionDeleteStateAttribute = "data-codey-session-delete-state";
@@ -380,29 +381,12 @@
     imeCompositionEndedAt = Date.now();
   };
 
-  const collectMatchingElements = (selector) => {
-    const seen = new Set();
-    const result = [];
-    const addAll = (list) => {
-      for (const item of list || []) {
-        if (item && !seen.has(item)) {
-          seen.add(item);
-          result.push(item);
-        }
-      }
-    };
-    addAll(document.querySelectorAll?.(selector));
-    if (!result.length) {
-      addAll(document.body?.querySelectorAll?.(selector));
-      addAll(document.documentElement?.querySelectorAll?.(selector));
-    }
-    return result;
-  };
+  const collectMatchingElements = (selector) => Array.from(document.querySelectorAll(selector));
 
   const isVisibleDictationElement = (element) => (
     element instanceof HTMLElement
     && element.isConnected !== false
-    && !element.closest?.("[hidden], [aria-hidden='true']")
+    && !element.closest?.("[hidden], [inert], [aria-hidden='true']")
   );
 
   const normalizedAriaLabel = (element) => String(
@@ -471,12 +455,12 @@
     )
   );
 
-  const recordingBarHasSendButtonProp = (bar) => {
+  const recordingBarProps = (bar) => {
     let fiber = reactFiberFromElement(bar);
     for (let depth = 0; fiber && depth < 4; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps;
       if (props && typeof props === "object" && "sendButton" in props) {
-        return Boolean(props.sendButton);
+        return props;
       }
     }
     return null;
@@ -486,25 +470,27 @@
     const recordingBars = collectMatchingElements(dictationRecordingControlsSelector)
       .filter((bar) => isVisibleDictationElement(bar));
     for (const bar of recordingBars) {
+      // 评论编辑器提供 onSubmitRecording，交给原生回车处理，避免误点保存或提交。
+      const props = recordingBarProps(bar);
+      if (typeof props?.onSubmitRecording === "function" || (props && !props.sendButton)) continue;
       const buttons = queryWithin(bar, "button, [role=button]")
         .filter((candidate) => isVisibleDictationElement(candidate));
       const directMatch = buttons.find((candidate) => isDictationSubmitButton(candidate));
       if (directMatch) return directMatch;
 
-      const hasSendProp = recordingBarHasSendButtonProp(bar);
-      if (hasSendProp === false) continue;
       const stopIndex = buttons.findIndex((candidate) => isDictationStopInsertButton(candidate));
       if (stopIndex >= 0) {
         for (let index = buttons.length - 1; index > stopIndex; index -= 1) {
           if (!isNonSubmitDictationControl(buttons[index])) return buttons[index];
         }
-      } else if (hasSendProp === true && buttons.length >= 2) {
+      } else if (props?.sendButton && buttons.length >= 2) {
         const trailing = buttons[buttons.length - 1];
         if (!isNonSubmitDictationControl(trailing)) return trailing;
       }
     }
-    for (const candidate of collectMatchingElements("button[aria-label], [role=button]")) {
-      if (isDictationSubmitButton(candidate)) return candidate;
+    // 独立听写条的提交按钮始终带 aria-busy。普通回车无需逐个检查侧栏和对话按钮的 React 属性。
+    for (const candidate of document.querySelectorAll("button[aria-label][aria-busy]")) {
+      if (!candidate.closest(dictationRecordingControlsSelector) && isDictationSubmitButton(candidate)) return candidate;
     }
     return null;
   };
@@ -1075,7 +1061,7 @@
       [role="list"] > [${threadRunningAttribute}="true"],
       [data-app-action-sidebar-project-list-id] > [${threadRunningAttribute}="true"] { order: -1 !important; }
       [${sessionDeleteStateAttribute}] { display: none !important; }
-      [${sessionExportAttribute}], [${sessionArchiveAttribute}], [${tasksImportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
+      [${sessionExportAttribute}], [${sessionArchiveAttribute}], [${tasksImportAttribute}], [${batchExportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
       [${projectImportAttribute}] { -webkit-app-region: no-drag !important; position: absolute; top: 50%; right: 62px; z-index: 35; flex: 0 0 auto; transform: translateY(-50%); opacity: 0; pointer-events: auto !important; transition: opacity .15s ease; }
       [data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]:hover > [${projectImportAttribute}],
       [${projectImportAttribute}]:focus-visible,
@@ -1083,6 +1069,25 @@
       [${projectImportAttribute}]:hover { opacity: 1 !important; }
       [data-codey-session-action-row] { display: inline-flex !important; align-items: center !important; flex: 0 0 auto !important; flex-flow: row nowrap !important; gap: 1px !important; width: auto !important; min-width: max-content !important; white-space: nowrap !important; }
       [data-codey-session-menu]:not(:focus-within):not(:has([data-state="open"])) { position: absolute !important; width: 1px !important; height: 1px !important; overflow: hidden !important; clip-path: inset(50%) !important; pointer-events: none !important; }
+      #codey-batch-export { -webkit-app-region: no-drag; box-sizing: border-box; width: min(480px, 94vw); max-height: 85vh; margin: auto; border: 1px solid #8884; border-radius: 16px; padding: 20px; color: CanvasText; background: Canvas; box-shadow: 0 18px 72px #0003; font: 14px/1.5 system-ui, sans-serif; }
+      #codey-batch-export::backdrop { background: #10141d66; }
+      #codey-batch-export h2 { margin: 0; font-size: 18px; font-weight: 650; }
+      #codey-batch-export p { margin: 5px 0 16px; opacity: .72; font-size: 13px; }
+      #codey-batch-export .codey-batch-export-controls, #codey-batch-export footer { display: flex; align-items: center; gap: 10px; }
+      #codey-batch-export input[type=search] { flex: 1; min-width: 0; border: 1px solid #8886; border-radius: 9px; padding: 7px 10px; color: inherit; background: color-mix(in srgb, CanvasText 5%, Canvas); }
+      #codey-batch-export input[type=checkbox] { width: 16px; height: 16px; accent-color: #5968de; }
+      #codey-batch-export section { overflow: auto; max-height: 42vh; margin: 12px 0; }
+      #codey-batch-export [hidden] { display: none !important; }
+      #codey-batch-export label { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
+      #codey-batch-export label:hover { background: #8882; }
+      #codey-batch-export label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #codey-batch-export small { margin-left: auto; max-width: 52%; flex-shrink: 0; overflow-wrap: anywhere; }
+      #codey-batch-export small[data-warning] { color: light-dark(#a04100, #ffb377); }
+      #codey-batch-export footer { padding-top: 12px; border-top: 1px solid #8884; }
+      #codey-batch-export footer span { margin-right: auto; font-size: 13px; overflow-wrap: anywhere; }
+      #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
+      #codey-batch-export footer button:last-child { border-color: CanvasText; color: Canvas; background: CanvasText; font-weight: 600; }
+      #codey-batch-export button:disabled { opacity: .45; cursor: default; }
       #${sidebarActionTooltipId} { position: fixed; z-index: 2147483647; max-width: min(20rem, calc(100vw - 16px)); pointer-events: none; }
       #${sessionDeletePopoverId} { -webkit-app-region: no-drag !important; position: fixed; z-index: 2147483646; width: min(248px, calc(100vw - 24px)); box-sizing: border-box; border: 1px solid rgba(127, 127, 127, .28); border-radius: 12px; padding: 13px; background: rgba(30, 31, 35, .98); color: #f7f7f8; box-shadow: 0 14px 38px rgba(0, 0, 0, .32); font: 13px/1.45 system-ui, sans-serif; }
       #${sessionDeletePopoverId}::before { content: ""; position: absolute; top: -5px; right: var(--codey-popover-arrow-right, 15px); width: 9px; height: 9px; border-left: 1px solid rgba(127, 127, 127, .28); border-top: 1px solid rgba(127, 127, 127, .28); background: rgba(30, 31, 35, .98); transform: rotate(45deg); }
@@ -1309,35 +1314,33 @@
     return handle.createWritable();
   };
 
-  const exportSession = async (thread, button) => {
-    const sessionId = threadSessionIdFromRow(thread);
+  const releaseSessionExport = async (transferId, action) => {
+    const result = await callBridge(`/session/export/${action}`, { transferId });
+    if (result?.status !== "ok") throw new Error(result?.message || "清理导出临时文件失败");
+  };
+
+  const transferSession = async (sessionId, openWriter) => {
     if (!sessionId || sessionId.startsWith("client-new-thread:")) {
-      showRuntimeToast("导出失败：无法识别会话 ID", "error");
-      return;
+      throw new Error("无法识别会话 ID");
     }
-    button.disabled = true;
-    button.dataset.busy = "true";
     let transferId = "";
     let writable = null;
+    let filename;
     try {
       const start = await callBridge("/session/export/start", { sessionId });
       if (start?.status === "failed") {
         throw new Error(start.message || "未知错误");
       }
-      if (start?.status !== "ready" || !start.transferId || !start.filename) {
-        throw new Error("导出准备结果不完整");
-      }
+      if (start?.status !== "ready" || !start.transferId) throw new Error("导出准备结果不完整");
       transferId = start.transferId;
-      try {
-        writable = await openSessionExportWriter(start.filename);
-      } catch (error) {
-        if (error?.name === "AbortError") return;
-        throw error;
-      }
+      filename = start.filename;
+      if (!filename) throw new Error("导出文件名缺失");
       const exportSize = Number(start.size);
       if (!Number.isSafeInteger(exportSize) || exportSize < 0) {
         throw new Error("导出文件大小无效");
       }
+      if (disposed) throw new Error("已停止导出");
+      writable = await openWriter(filename);
       if (!writable && exportSize > fallbackSessionExportMaxBytes) {
         throw new Error("当前环境不支持大文件流式保存，请升级 Codex 后重试");
       }
@@ -1345,10 +1348,12 @@
       const fallbackChunks = [];
       let offset = 0;
       while (true) {
+        if (disposed) throw new Error("已停止导出");
         const chunk = await callBridge("/session/export/chunk", {
           transferId,
           offset,
         });
+        if (disposed) throw new Error("已停止导出");
         if (chunk?.status === "failed") {
           throw new Error(chunk.message || "读取导出分块失败");
         }
@@ -1356,44 +1361,262 @@
           throw new Error("导出分块结果不完整");
         }
         const bytes = decodeBase64Bytes(chunk.data);
-        if (writable) await writable.write(bytes);
-        else fallbackChunks.push(bytes);
-        const nextOffset = Number(chunk.nextOffset);
+        const nextOffset = chunk.nextOffset;
         if (
           !Number.isSafeInteger(nextOffset)
           || nextOffset !== offset + bytes.length
           || nextOffset > exportSize
-          || Boolean(chunk.done) !== (nextOffset === exportSize)
+          || chunk.done !== (nextOffset === exportSize)
+          || (!bytes.length && !chunk.done)
         ) {
           throw new Error("导出分块偏移无效");
         }
+        if (writable) await writable.write(bytes);
+        else fallbackChunks.push(bytes);
         offset = nextOffset;
         if (chunk.done) break;
       }
-      if (writable) {
-        await writable.close();
-        writable = null;
-      } else {
-        downloadSessionFallback(start.filename, fallbackChunks);
-      }
-      const finish = await callBridge("/session/export/finish", { transferId });
-      if (finish?.status !== "ok") {
-        throw new Error(finish?.message || "清理导出临时文件失败");
-      }
-      transferId = "";
-      showRuntimeToast(`已导出会话：${start.filename}`);
+      if (disposed) throw new Error("已停止导出");
+      if (writable) await writable.close();
+      else downloadSessionFallback(filename, fallbackChunks);
     } catch (error) {
-      try {
-        await writable?.abort?.();
-      } catch {}
-      showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
-    } finally {
-      if (transferId) {
-        void callBridge("/session/export/abort", { transferId }).catch(() => {});
+      const cleanup = await Promise.allSettled([
+        writable?.abort(),
+        transferId && releaseSessionExport(transferId, "abort"),
+      ]);
+      const failed = cleanup.filter((result) => result.status === "rejected");
+      if (failed.length) {
+        const details = failed.map(({ reason }) => reason.message || String(reason)).join("、");
+        throw new Error(`${error.message || error}，清理失败：${details}`);
       }
+      throw error;
+    }
+
+    // 文件已写完。后端清理失败时保留成品，避免重试时重复导出。
+    try {
+      await releaseSessionExport(transferId, "finish");
+    } catch {
+      try {
+        await releaseSessionExport(transferId, "abort");
+      } catch (error) {
+        return { filename, warning: `临时文件清理失败：${error.message}` };
+      }
+    }
+    return { filename };
+  };
+
+  const exportSession = async (thread, button) => {
+    const sessionId = threadSessionIdFromRow(thread);
+    button.disabled = true;
+    button.dataset.busy = "true";
+    try {
+      const { filename, warning } = await transferSession(sessionId, openSessionExportWriter);
+      if (warning) showRuntimeToast(`已导出会话：${filename}，${warning}`, "error");
+      else showRuntimeToast(`已导出会话：${filename}`);
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    } finally {
       button.disabled = false;
       delete button.dataset.busy;
     }
+  };
+
+  let batchExportStop = null;
+  const openBatchExport = (origin = null) => {
+    if (disposed || document.getElementById("codey-batch-export")) return;
+    if (typeof window.showDirectoryPicker !== "function") {
+      showRuntimeToast("当前客户端不支持选择文件夹，请单击会话旁的导出按钮逐份保存", "error");
+      return;
+    }
+    const sessions = new Map();
+    for (const row of document.querySelectorAll(
+      "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
+    )) {
+      const id = threadSessionIdFromRow(row);
+      if (!id || /^(client-new-thread|remote):/.test(id) || threadHostIdFromRow(row) !== "local") continue;
+      if (!sessions.has(id)) {
+        sessions.set(id, String(row.getAttribute("data-app-action-sidebar-thread-title") || id));
+      }
+    }
+    if (!sessions.size) {
+      showRuntimeToast("侧栏中没有已加载的本机会话", "error");
+      return;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "codey-batch-export";
+    dialog.setAttribute("aria-label", "批量导出会话");
+    const add = (parent, tag, content = "") => {
+      const element = document.createElement(tag);
+      element.textContent = content;
+      parent.appendChild(element);
+      return element;
+    };
+    add(dialog, "h2", "批量导出");
+    add(dialog, "p", "选择侧栏已加载的本机会话。导出按顺序进行，每份文件都可单独导入。");
+    const controls = add(dialog, "div");
+    controls.className = "codey-batch-export-controls";
+    const search = add(controls, "input");
+    search.type = "search";
+    search.value = "";
+    search.placeholder = "筛选会话";
+    search.setAttribute("aria-label", "筛选会话");
+    const selectVisible = add(controls, "button", "全选");
+    selectVisible.type = "button";
+    const list = add(dialog, "section");
+    const items = [];
+    const initialId = origin && threadHostIdFromRow(origin) === "local"
+      ? threadSessionIdFromRow(origin)
+      : "";
+    for (const [id, title] of sessions) {
+      const label = add(list, "label");
+      const checkbox = add(label, "input");
+      checkbox.type = "checkbox";
+      checkbox.checked = id === initialId;
+      const name = add(label, "span", title);
+      name.title = title;
+      const result = add(label, "small");
+      items.push({ checkbox, id, label, result, saved: false, title });
+    }
+    const empty = add(list, "p", "没有匹配的会话");
+    empty.hidden = true;
+    const footer = add(dialog, "footer");
+    const status = add(footer, "span");
+    status.setAttribute("role", "status");
+    const stop = add(footer, "button", "取消");
+    stop.type = "button";
+    const save = add(footer, "button", "导出");
+    save.type = "button";
+    let busy = false;
+    let stopping = false;
+    const selected = () => items.filter((item) => item.checkbox.checked && !item.saved);
+    const update = () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      for (const item of items) {
+        item.label.hidden = !item.title.toLocaleLowerCase().includes(query);
+        item.checkbox.disabled = busy || item.saved;
+      }
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      empty.hidden = items.some((item) => !item.label.hidden);
+      selectVisible.disabled = busy || visible.length === 0;
+      selectVisible.textContent = visible.length && visible.every((item) => item.checkbox.checked)
+        ? "取消全选"
+        : "全选";
+      const pending = selected().length;
+      search.disabled = busy;
+      save.disabled = busy || pending === 0;
+      save.textContent = busy ? "正在导出…" : `导出 ${pending} 份`;
+      stop.textContent = busy ? "停止" : items.some((item) => item.saved) ? "完成" : "取消";
+      if (!busy) {
+        const saved = items.filter((item) => item.saved).length;
+        status.textContent = saved ? `已保存 ${saved} / ${items.length} 份` : `侧栏已加载 ${items.length} 份`;
+      }
+    };
+    const close = () => {
+      if (busy && !disposed) {
+        stopping = true;
+        status.textContent = "当前文件完成后停止";
+        stop.disabled = true;
+        return;
+      }
+      dialog.close();
+      dialog.remove();
+      if (batchExportStop === close) batchExportStop = null;
+    };
+    batchExportStop = close;
+    search.addEventListener("input", update);
+    list.addEventListener("change", update);
+    selectVisible.addEventListener("click", () => {
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      const checked = visible.some((item) => !item.checkbox.checked);
+      visible.forEach((item) => { item.checkbox.checked = checked; });
+      update();
+    });
+    stop.addEventListener("click", close);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      close();
+    });
+    save.addEventListener("click", async () => {
+      if (busy) return;
+      const queue = selected();
+      if (!queue.length) return;
+      busy = true;
+      stopping = false;
+      status.textContent = "请选择保存文件夹";
+      update();
+      let failureCount = 0;
+      let parent = null;
+      let folder = null;
+      let folderName = "";
+      let savedCount = 0;
+      let folderCleanupFailed = false;
+      let fatalErrorMessage = "";
+      try {
+        parent = await window.showDirectoryPicker({ mode: "readwrite" });
+        if (disposed || stopping) return;
+        folderName = `Codey-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`;
+        folder = await parent.getDirectoryHandle(folderName, { create: true });
+        for (const [index, item] of queue.entries()) {
+          if (disposed || stopping) break;
+          status.textContent = `正在保存 ${index + 1} / ${queue.length}`;
+          item.result.removeAttribute("data-warning");
+          item.result.textContent = "保存中";
+          let createdName = "";
+          try {
+            const { warning } = await transferSession(item.id, async (filename) => {
+              const file = await folder.getFileHandle(`${index + 1}-${filename}`, { create: true });
+              createdName = file.name;
+              return file.createWritable();
+            });
+            item.saved = true;
+            savedCount += 1;
+            item.checkbox.checked = false;
+            item.result.textContent = warning ? `已保存，${warning}` : "已保存";
+            if (warning) item.result.setAttribute("data-warning", "");
+          } catch (error) {
+            failureCount += 1;
+            item.result.setAttribute("data-warning", "");
+            item.result.textContent = error instanceof Error ? error.message : String(error);
+            if (createdName) {
+              try {
+                await folder.removeEntry(createdName);
+              } catch {
+                item.result.textContent += "；未完成文件需手动清理";
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (parent || error?.name !== "AbortError") {
+          fatalErrorMessage = error instanceof Error ? error.message : String(error);
+        }
+      } finally {
+        if (folder && savedCount === 0) {
+          try {
+            await parent.removeEntry(folderName);
+          } catch {
+            folderCleanupFailed = true;
+          }
+        }
+        busy = false;
+        update();
+        if (folderCleanupFailed) {
+          status.textContent = "导出全部失败，导出文件夹未能自动清理";
+        } else if (fatalErrorMessage) {
+          status.textContent = fatalErrorMessage;
+        } else if (failureCount) {
+          status.textContent = `${failureCount} 份失败，可重新选择后重试`;
+        }
+        if (stopping && !disposed) close();
+      }
+    });
+    update();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    search.focus();
   };
 
   const installSessionExportButtons = (root = document) => {
@@ -1427,13 +1650,18 @@
       inheritNativeButtonClass(button, archiveControl);
       button.innerHTML = sessionExportIcon;
       wrapNativeButtonIcon(button, archiveControl);
-      attachSidebarActionTooltip(button, "导出会话数据");
+      attachSidebarActionTooltip(button, typeof window.showDirectoryPicker === "function"
+        ? "导出会话数据 · Shift + 单击批量选择" : "导出会话数据");
       ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
         button.addEventListener(eventName, stopSidebarActionEvent, true);
       });
       button.addEventListener("click", (event) => {
         stopSidebarActionEvent(event);
-        void exportSession(thread, button);
+        if (event.shiftKey && typeof window.showDirectoryPicker === "function") {
+          window.__codeySessionToolsInstall?.openBatchExport(thread);
+        } else {
+          void window.__codeySessionToolsInstall?.exportSession(thread, button);
+        }
       }, true);
       placementTarget.insertAdjacentElement("beforebegin", button);
     });
@@ -1521,6 +1749,24 @@
         chooseSessionImportFile("", button);
       }, true);
       optionsControl.insertAdjacentElement("beforebegin", button);
+      if (typeof window.showDirectoryPicker === "function") {
+        const batch = document.createElement("button");
+        batch.type = "button";
+        batch.setAttribute(batchExportAttribute, "true");
+        batch.setAttribute("aria-label", "批量导出会话");
+        inheritNativeButtonClass(batch, newTaskControl || optionsControl);
+        batch.innerHTML = sessionExportIcon;
+        wrapNativeButtonIcon(batch, newTaskControl || optionsControl);
+        attachSidebarActionTooltip(batch, "批量导出会话");
+        ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
+          batch.addEventListener(eventName, stopSidebarActionEvent, true);
+        });
+        batch.addEventListener("click", (event) => {
+          stopSidebarActionEvent(event);
+          window.__codeySessionToolsInstall?.openBatchExport();
+        }, true);
+        button.insertAdjacentElement("beforebegin", batch);
+      }
     });
   };
 
@@ -3590,48 +3836,33 @@
         throw new Error(`导入文件超过 ${Math.floor(Number(start.maxBytes) / 1024 / 1024)} MB`);
       }
 
+      const sliced = typeof file?.slice === "function" && Number.isSafeInteger(fileSize) && fileSize >= 0;
+      const buffer = sliced ? null : typeof file?.arrayBuffer === "function"
+        ? new Uint8Array(await file.arrayBuffer())
+        : new TextEncoder().encode(await file.text());
+      const size = buffer ? buffer.byteLength : fileSize;
+      if (!size) throw new Error("导入文件为空");
       let offset = 0;
-      if (
-        typeof file?.slice === "function"
-        && Number.isSafeInteger(fileSize)
-        && fileSize >= 0
-      ) {
-        while (offset < fileSize) {
-          const bytes = new Uint8Array(
-            await file.slice(offset, Math.min(offset + chunkSize, fileSize)).arrayBuffer(),
-          );
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(bytes),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + bytes.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+      while (offset < size) {
+        const end = Math.min(offset + chunkSize, size);
+        const bytes = buffer
+          ? buffer.subarray(offset, end)
+          : new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        if (bytes.length !== end - offset) {
+          throw new Error("导入文件读取不完整，请重新选择文件");
         }
-      } else {
-        const bytes = typeof file?.arrayBuffer === "function"
-          ? new Uint8Array(await file.arrayBuffer())
-          : new TextEncoder().encode(await file.text());
-        while (offset < bytes.length) {
-          const chunk = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(chunk),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + chunk.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+        const progress = await callBridge("/session/import/chunk", {
+          transferId,
+          offset,
+          data: encodeBase64Bytes(bytes),
+        });
+        if (progress?.status === "failed") {
+          throw new Error(progress.message || "写入导入分块失败");
         }
+        if (progress?.status !== "ok" || progress.nextOffset !== end) {
+          throw new Error("导入分块进度不一致");
+        }
+        offset = end;
       }
 
       const result = await callBridge("/session/import/finish", {
@@ -5208,10 +5439,10 @@
     // root. Sidebar controls can never live inside a turn, so running their
     // installers there is a guaranteed-miss walk of the whole turn subtree.
     if (root instanceof HTMLElement) {
-      const directConversationRoot = root.matches?.(conversationTurnSelector)
-        && !root.matches?.(sidebarScanRootSelector);
+      const sidebarRoot = root.matches(sidebarScanRootSelector);
+      const directConversationRoot = !sidebarRoot && root.matches(conversationTurnSelector);
       const conversationOnlyWrapper = (
-        !root.matches?.(sidebarScanRootSelector)
+        !sidebarRoot && !directConversationRoot
         && !root.querySelector?.(sidebarScanRootSelector)
         && Boolean(root.querySelector?.(conversationTurnSelector))
       );
@@ -5265,6 +5496,8 @@
     `[${sessionExportAttribute}]`,
     "[data-codey-session-archive-wrapper]",
     `[${tasksImportAttribute}]`,
+    `[${batchExportAttribute}]`,
+    "#codey-batch-export",
     `[${projectImportAttribute}]`,
     `[${sessionDeleteAttribute}]`,
     `[${threadUpdatedAtAttribute}]`,
@@ -5313,50 +5546,26 @@
       ? globalThis.performance.now()
       : Date.now()
   );
-  const sessionMutationTelemetryKey = "codey-inject.sessionToolMutations";
-  const sessionMutationTelemetry = () => (
-    (window.__codeyObserverStats ||= {})[sessionMutationTelemetryKey]
-    || ((window.__codeyObserverStats[sessionMutationTelemetryKey] = {}))
-  );
-  const nextSessionMutationStats = () => {
-    const existing = sessionMutationTelemetry();
-    const codeyTiming = existing.__codeyTiming || {};
-    return {
-      ...existing,
-      calls: Number(codeyTiming.calls) || 0,
-      items: Number(codeyTiming.items) || 0,
-      totalMs: Number(codeyTiming.totalMs) || 0,
-      maxMs: Number(codeyTiming.maxMs) || 0,
-      mutations: Number(existing.mutations) || 0,
-      nodes: Number(existing.nodes) || 0,
-      processedNodes: Number(existing.processedNodes) || 0,
-      pending: deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount(),
-      pendingNodes: deferredMutationNodeCount + deferredMutationInputNodeCount,
-      skipped: Number(existing.skipped) || 0,
-      timing: {
-        handleMs: Number(existing.timing?.handleMs) || 0,
-        flushMs: Number(existing.timing?.flushMs) || 0,
-        scanMs: Number(existing.timing?.scanMs) || 0,
-      },
-    };
-  };
-  const recordSessionMutationStats = (changes = {}) => {
-    const stats = nextSessionMutationStats();
-    const timing = changes.timing || {};
-    Object.assign(stats, changes);
-    stats.timing = {
-      handleMs: (stats.timing.handleMs || 0) + (Number(timing.handleMs) || 0),
-      flushMs: (stats.timing.flushMs || 0) + (Number(timing.flushMs) || 0),
-      scanMs: (stats.timing.scanMs || 0) + (Number(timing.scanMs) || 0),
-    };
-    if (changes.timing) stats.__codeyTiming = { ...stats.timing };
-    stats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
-    stats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
-    (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] = stats;
-    return stats;
+  // 每个回调只更新一份计数。分批处理时，原始变更和节点不重复计入。
+  const sessionStats = (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] ??= {
+    calls: 0, items: 0, totalMs: 0, maxMs: 0,
+    mutations: 0, nodes: 0, processedNodes: 0, scannedRoots: 0,
+    pending: 0, pendingNodes: 0, skipped: 0,
+    timing: { handleMs: 0, flushMs: 0, scanMs: 0 },
   };
   const updateSessionMutationPending = () => {
-    recordSessionMutationStats();
+    sessionStats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
+    sessionStats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
+  };
+  const finishMutationBatch = (startedAt, count, deferred) => {
+    const elapsed = nowMs() - startedAt;
+    sessionStats.calls += 1;
+    sessionStats.items += count;
+    sessionStats.totalMs += elapsed;
+    sessionStats.maxMs = Math.max(sessionStats.maxMs, elapsed);
+    sessionStats.timing[deferred ? "flushMs" : "handleMs"] += elapsed;
+    updateSessionMutationPending();
+    if (!deferred) scheduleDeferredMutationFlush();
   };
 
   const isCodeyOwned = (element) => (
@@ -5520,11 +5729,8 @@
       scan(root, true);
       scannedRoots += 1;
     }
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({
-      scannedRoots: (Number(stats.scannedRoots) || 0) + scannedRoots,
-      timing: { scanMs: nowMs() - startedAt },
-    });
+    sessionStats.scannedRoots += scannedRoots;
+    sessionStats.timing.scanMs += nowMs() - startedAt;
     if (pendingScanCount()) scheduleIncrementalScan(null);
   };
   const scheduleIncrementalScan = (root) => {
@@ -5656,47 +5862,6 @@
     ) clearConversationRichTooltipHandoff();
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
-  const codeyTimed = (name, count, run) => {
-    const observerStats = (window.__codeyObserverStats ||= {});
-    const entry = (observerStats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = nowMs();
-    try {
-      return run();
-    } finally {
-      const elapsed = nowMs() - startedAt;
-      const isSessionTelemetry = name === sessionMutationTelemetryKey;
-      const current = isSessionTelemetry ? sessionMutationTelemetry() : entry;
-      const previous = isSessionTelemetry ? current.__codeyTiming || {} : current;
-      const next = {
-        calls: (Number(previous.calls) || 0) + 1,
-        items: (Number(previous.items) || 0) + count,
-        totalMs: (Number(previous.totalMs) || 0) + elapsed,
-        maxMs: Math.max(Number(previous.maxMs) || 0, elapsed),
-      };
-      if (isSessionTelemetry) {
-        observerStats[name] = {
-          ...next,
-          mutations: Number(current.mutations) || 0,
-          nodes: Number(current.nodes) || 0,
-          processedNodes: Number(current.processedNodes) || 0,
-          pending: deferredMutationTaskCount + pendingScanCount(),
-          pendingNodes: deferredMutationNodeCount,
-          skipped: Number(current.skipped) || 0,
-          timing: {
-            ...(current.timing || {}),
-            handleMs: (Number(current.timing?.handleMs) || 0) + elapsed,
-          },
-          __codeyTiming: next,
-        };
-      } else {
-        Object.assign(entry, next);
-      }
-    }
-  };
   const mutationNodeCount = (mutation) => (
     (mutation.addedNodes?.length || 0) + (mutation.removedNodes?.length || 0)
   );
@@ -5808,11 +5973,11 @@
     const removedEnd = Math.min(task.removedNodes?.length || 0, removedStart + 16);
     for (let index = addedStart; index < addedEnd && !nodeIdentity; index += 1) {
       const node = task.addedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     for (let index = removedStart; index < removedEnd && !nodeIdentity; index += 1) {
       const node = task.removedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     task.deferredIdentity = nodeIdentity || "";
     return task.deferredIdentity;
@@ -6022,8 +6187,7 @@
     }
     if (split.tail) enqueueMutationSourceTask(split.tail, sourceIdentity);
     trimDeferredMutationQueue();
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({ skipped: stats.skipped + 1 });
+    sessionStats.skipped += 1;
   };
   const queueDeferredMutationInputs = (mutations, start) => {
     let records = 0;
@@ -6107,11 +6271,7 @@
     }
     rebuildDeferredMutationIdentityIndex();
     updateSessionMutationPending();
-    const startedAt = nowMs();
-    handleSessionToolMutations(mutations, {
-      deferred: true,
-      countTotals: false,
-    });
+    handleSessionToolMutations(mutations, { deferred: true });
     if (
       deferredMutationBatches.length
       || deferredMutationSourceQueue.length
@@ -6148,19 +6308,9 @@
     cache.set(target, conversationTurn);
     return Boolean(conversationTurn);
   };
-  const handleSessionToolMutations = (
-    mutations,
-    { deferred = false, countTotals = !deferred } = {},
-  ) => {
+  const handleSessionToolMutations = (mutations, { deferred = false } = {}) => {
     if (!mutations?.length) {
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      if (!deferred) scheduleDeferredMutationFlush();
       return;
     }
     const startedAt = nowMs();
@@ -6170,37 +6320,18 @@
     let totalNodes = 0;
     for (let index = 0; index < inputCount; index += 1) {
       const mutation = mutations[index];
-      if (countTotals) totalNodes += mutationNodeCount(mutation);
+      if (!deferred) totalNodes += mutationNodeCount(mutation);
       // Fast-skip streaming childList churn inside a mounted turn before
       // boundary probing, array slicing, or deferred queue bookkeeping.
       if (isTurnInternalChildListMutation(mutation, turnTargetCache)) continue;
       relevantMutations.push(mutation);
     }
-    if (countTotals) {
-      const initialStats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        mutations: initialStats.mutations + inputCount,
-        nodes: initialStats.nodes + totalNodes,
-      });
+    if (!deferred) {
+      sessionStats.mutations += inputCount;
+      sessionStats.nodes += totalNodes;
     }
     if (!relevantMutations.length) {
-      try {
-        codeyTimed("codey-inject.sessionToolMutations", inputCount, () => 0);
-      } finally {
-        recordSessionMutationStats({
-          timing: countTotals
-            ? { handleMs: nowMs() - startedAt }
-            : { flushMs: nowMs() - startedAt },
-        });
-        if (
-          !deferred
-          && (
-            deferredMutationBatches.length
-            || deferredMutationSourceQueue.length
-            || deferredMutationInputQueue.length
-          )
-        ) scheduleDeferredMutationFlush();
-      }
+      finishMutationBatch(startedAt, inputCount, deferred);
       return;
     }
     const relevantCount = relevantMutations.length;
@@ -6269,32 +6400,12 @@
         }
       }
       for (const task of deferredTasks) enqueueMutationTask(task);
-      const processedNodes = codeyTimed(
-        "codey-inject.sessionToolMutations",
-        taskCount,
-        () => handleSessionToolMutationsImpl(
-          accepted.map((task) => task.mutation),
-          turnTargetCache,
-        ),
+      sessionStats.processedNodes += handleSessionToolMutationsImpl(
+        accepted.map((task) => task.mutation),
+        turnTargetCache,
       );
-      const stats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        processedNodes: stats.processedNodes + processedNodes,
-      });
     } finally {
-      recordSessionMutationStats({
-        timing: countTotals
-          ? { handleMs: nowMs() - startedAt }
-          : { flushMs: nowMs() - startedAt },
-      });
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      finishMutationBatch(startedAt, taskCount, deferred);
     }
   };
   const handleSessionToolMutationsImpl = (mutations, turnTargetCache = null) => {
@@ -6495,8 +6606,10 @@
   let observedSidebarRoots = new WeakSet();
   const resolveSidebarClassTarget = (node) => {
     if (!(node instanceof HTMLElement)) return null;
-    const shell = node.closest?.("aside, nav");
-    if (shell && !shell.closest?.("[data-turn-key]") && !shell.querySelector?.("[data-turn-key]")) {
+    const shell = node.closest("aside, nav");
+    // 项目组展开后数百行共用一个导航栏。已经订阅的容器无需为每一行重查整棵子树。
+    if (shell && observedSidebarRoots.has(shell)) return shell;
+    if (shell && !shell.closest(conversationTurnSelector) && !shell.querySelector(conversationTurnSelector)) {
       return shell;
     }
     return node.closest?.(`${sidebarProjectListSelector}, [data-app-action-sidebar-section]`) || node;
@@ -6578,9 +6691,10 @@
   }
   window.__codeyRendererInjectLoaded = true;
   window.__codeyCleanupDeletedSessionWebviews = cleanupDeletedSessionWebviews;
-  window.__codeySessionToolsInstall = { cleanupDeletedSessionWebviews, dispose() {
+  window.__codeySessionToolsInstall = { cleanupDeletedSessionWebviews, exportSession, openBatchExport, dispose() {
     if (disposed) return;
     disposed = true;
+    batchExportStop?.();
     sessionToolObserver?.disconnect?.();
     sidebarClassObserver?.disconnect?.();
     sidebarClassObserver = null;
