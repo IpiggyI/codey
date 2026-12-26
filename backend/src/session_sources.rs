@@ -167,10 +167,16 @@ pub(crate) fn read_rollout_header_meta(path: &Path) -> Result<RolloutHeader> {
             continue;
         }
         let record: Value = serde_json::from_str(&line)?;
-        if record["type"] != "session_meta" {
-            continue;
+        if record["type"] == "session_meta" {
+            return header_identity(path, &record["payload"]);
         }
-        return header_identity(path, &record["payload"]);
+        // 早期 Codex 的记录没有 session_meta，第一条记录的顶层就是会话头部。
+        if record.get("type").is_none()
+            && record["id"].is_string()
+            && record["timestamp"].is_string()
+        {
+            return header_identity(path, &record);
+        }
     }
     anyhow::bail!("未找到会话头部")
 }

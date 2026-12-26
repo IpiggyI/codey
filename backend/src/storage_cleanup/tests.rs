@@ -1012,6 +1012,23 @@ fn session_safety_external_ids_include_header() {
 }
 
 #[test]
+fn legacy_header_without_session_meta_keeps_session_live() {
+    let sb = TestSandbox::new();
+    let home = &sb.roots.codex_home;
+    fs::create_dir(home.join("sessions")).unwrap();
+    let id = "01a1cf3e-942e-76f0-962b-1230fbcdb821";
+    fs::write(
+        home.join("sessions/rollout-legacy.jsonl"),
+        format!(
+            "{{\"id\":\"{id}\",\"timestamp\":\"2025-09-01T00:00:00Z\",\"instructions\":null}}\n{{\"record_type\":\"state\"}}\n"
+        ),
+    )
+    .unwrap();
+    let known = codex_threads::KnownThreads::load(home).unwrap();
+    assert!(known.contains(id));
+}
+
+#[test]
 fn protected_items_can_be_force_deleted_only_with_confirmation() {
     let sb = TestSandbox::new();
     let backups_root = sb.roots.codey_config_dir.join("codex-backups");
