@@ -2,6 +2,29 @@ use super::*;
 use crate::config::ProviderProfile;
 
 #[tokio::test]
+async fn session_provider_bridge_rejects_invalid_requests_and_concurrent_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::with_store(ConfigStore::new(
+        home.path().join("config.json"),
+    )));
+    let payload =
+        json!({"sessionId":"../invalid", "expectedSourceProvider":"a", "targetProvider":"b"});
+    for path in ["/session/provider/inspect", "/session/provider/migrate"] {
+        let result = state.bridge_request(path.into(), payload.clone()).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["message"], "会话 ID 无效");
+        assert!(!state.restart_in_progress.load(Ordering::Acquire));
+        assert!(state.restart_task.lock().await.is_none());
+    }
+    state.restart_in_progress.store(true, Ordering::Release);
+    let result = state
+        .bridge_request("/session/provider/migrate".into(), payload)
+        .await;
+    assert_eq!(result, json!({"status":"already_restarting"}));
+    assert!(state.restart_task.lock().await.is_none());
+}
+
+#[tokio::test]
 async fn shared_http_client_is_lazy_and_reused_by_concurrent_callers() {
     let directory = tempfile::tempdir().unwrap();
     let state = AppState::with_store(ConfigStore::new(directory.path().join("config.json")));

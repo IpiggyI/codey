@@ -2841,6 +2841,10 @@ test("syncs Codex sidebar titles to the notification backend", async () => {
 
   runtime.window.__codeySyncSidebarTitles();
   await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(runtime.bridgeCalls.map(({ path }) => path).sort(), [
+    "/session/provider/result",
+    "/session/titles",
+  ]);
   assert.equal(
     runtime.bridgeCalls.filter((call) => call.path === "/session/titles").length,
     1,

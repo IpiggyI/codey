@@ -664,7 +664,7 @@ fn sql_from_json(value: &Value) -> Result<SqlValue> {
     }
 }
 
-fn active_thread_database(home: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn active_thread_database(home: &Path) -> Result<Option<PathBuf>> {
     let mut best: Option<(i64, PathBuf)> = None;
     for db_path in codex_session_db_paths_from_home(home) {
         if !db_path.exists() {

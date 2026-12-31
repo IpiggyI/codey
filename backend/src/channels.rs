@@ -211,6 +211,29 @@ pub(crate) fn resolve(
     })
 }
 
+pub(crate) fn migration_providers(
+    home: &Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let loaded = ConfigManager::for_home(home)
+        .reload()
+        .map_err(|_| anyhow::anyhow!("无法读取或解析 Codex 配置"))?;
+    let document = loaded.document();
+    let mut providers = std::collections::BTreeMap::new();
+    for channel in provider_entries(document, &CodeyConfig::default()) {
+        let id = channel.provider_id;
+        if channel.available
+            && !id.trim().is_empty()
+            && !matches!(id.as_str(), "codey_router" | "openai")
+        {
+            providers.insert(id.clone(), format!("{}（{id}）", channel.display_name));
+        }
+    }
+    if official_identity(home, document).is_ok() {
+        providers.insert("openai".into(), "OpenAI（当前登录的官方账号）".into());
+    }
+    Ok(providers)
+}
+
 pub(crate) fn list(home: &Path, config: &CodeyConfig) -> Result<ChannelList> {
     let loaded = ConfigManager::new(home.join("config.toml")).load()?;
     let document = loaded.document();

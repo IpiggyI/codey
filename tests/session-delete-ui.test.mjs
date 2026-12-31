@@ -263,7 +263,7 @@ function loadInjection({
       if (selector === "button, [role=button], a") {
         return body.querySelectorAll("button, [role=button], a");
       }
-      if (selector === "[data-codey-message-select], [data-codey-session-delete]") {
+      if (selector === "[data-codey-message-select], [data-codey-session-delete], [data-codey-session-provider]") {
         return body.querySelectorAll(selector);
       }
       if (selector === "button[aria-label], [role=button]") {
@@ -460,10 +460,12 @@ for (const withPinButton of [false, true]) {
   test(`keeps injected icons inside the native action rail without tooltip wrappers (pin: ${withPinButton})`, () => {
     const runtime = loadInjection({ directArchiveButton: true, withPinButton });
     const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const providerButton = runtime.thread.querySelector("[data-codey-session-provider]");
     const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
     assert.deepEqual(runtime.actionBar.children, [
       ...(withPinButton ? [runtime.pinButton] : []),
       exportButton,
+      providerButton,
       runtime.archiveButton,
       deleteButton,
     ]);
@@ -479,11 +481,13 @@ test("adds Work actions using the current native archive callback and keeps the 
   const { thread, window, actionBar, menuWrapper, pinWrapper, actionsFiber } = runtime;
   const archive = thread.querySelector("[data-codey-session-archive]");
   const exportButton = thread.querySelector("[data-codey-session-export]");
+  const providerButton = thread.querySelector("[data-codey-session-provider]");
   const deleteButton = thread.querySelector("[data-codey-session-delete]");
-  assert.ok(archive, "Work rows need an inline archive action before installing export/delete");
+  assert.ok(archive, "Work rows need an inline archive action before installing session actions");
   assert.ok(exportButton);
+  assert.ok(providerButton);
   assert.ok(deleteButton);
-  assert.deepEqual(actionBar.children, [menuWrapper, pinWrapper, exportButton, archive.parentElement, deleteButton]);
+  assert.deepEqual(actionBar.children, [menuWrapper, pinWrapper, exportButton, providerButton, archive.parentElement, deleteButton]);
   assert.equal(menuWrapper.getAttribute("data-codey-session-menu"), "true");
   assert.equal(runtime.menuButton.parentElement, menuWrapper);
 
@@ -495,6 +499,7 @@ test("adds Work actions using the current native archive callback and keeps the 
   window.__codeyInstallSessionActions();
   assert.equal(thread.querySelectorAll("[data-codey-session-archive]").length, 1);
   assert.equal(thread.querySelectorAll("[data-codey-session-export]").length, 1);
+  assert.equal(thread.querySelectorAll("[data-codey-session-provider]").length, 1);
   assert.equal(thread.querySelectorAll("[data-codey-session-delete]").length, 1);
   deleteButton.click();
   assert.ok(runtime.document.body.querySelector("[role=dialog]"));
@@ -539,7 +544,8 @@ test("switching to native inline archive removes Work additions without moving n
   assert.equal(thread.querySelector("[data-codey-session-archive]"), null);
   assert.equal(menuWrapper.hasAttribute("data-codey-session-menu"), false);
   assert.deepEqual(actionBar.children, [menuWrapper, pinWrapper,
-    thread.querySelector("[data-codey-session-export]"), archiveButton,
+    thread.querySelector("[data-codey-session-export]"),
+    thread.querySelector("[data-codey-session-provider]"), archiveButton,
     thread.querySelector("[data-codey-session-delete]"),
   ]);
 });
@@ -547,6 +553,7 @@ test("switching to native inline archive removes Work additions without moving n
 test("does not add Work actions without a supported native archive callback", () => {
   const runtime = loadInjection({ work: true, archiveAction: null });
   assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+  assert.equal(runtime.thread.querySelector("[data-codey-session-provider]"), null);
   assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
   assert.equal(runtime.menuWrapper.hasAttribute("data-codey-session-menu"), false);
 });
@@ -569,18 +576,21 @@ test("matches native sidebar actions and deletes after popover confirmation", as
   });
   events.length = 0;
   const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+  const providerButton = runtime.thread.querySelector("[data-codey-session-provider]");
   const sessionImportButton = runtime.thread.querySelector("[data-codey-session-import]");
   const tasksImportButton = runtime.tasksSection.querySelector("[data-codey-tasks-import]");
   const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
   const importButton = runtime.project.querySelector("[data-codey-project-import]");
 
   assert.ok(exportButton);
+  assert.ok(providerButton);
   assert.equal(sessionImportButton, null);
   assert.ok(tasksImportButton);
   assert.ok(deleteButton);
   assert.ok(importButton);
   assert.deepEqual(runtime.actionBar.children, [
     exportButton,
+    providerButton,
     runtime.archiveButton,
     deleteButton,
   ]);
@@ -590,10 +600,12 @@ test("matches native sidebar actions and deletes after popover confirmation", as
     runtime.newTaskButton,
   ]);
   assert.equal(exportButton.getAttribute("aria-label"), "导出会话数据");
+  assert.equal(providerButton.getAttribute("aria-label"), "迁移模型供应商");
   assert.equal(tasksImportButton.getAttribute("aria-label"), "导入会话数据");
   assert.equal(deleteButton.getAttribute("aria-label"), "删除会话");
   assert.equal(importButton.getAttribute("aria-label"), "导入会话数据到此项目");
   assert.equal(exportButton.getAttribute("title"), null);
+  assert.equal(providerButton.getAttribute("title"), null);
   assert.equal(tasksImportButton.getAttribute("title"), null);
   assert.equal(deleteButton.getAttribute("title"), null);
   assert.equal(importButton.getAttribute("title"), null);
@@ -1518,6 +1530,34 @@ test("keeps permanently deleted virtualized sidebar rows hidden for the renderer
   assert.equal(runtime.thread.getAttribute("data-codey-session-delete-state"), "deleted");
 });
 
+test("blocks migration after deletion even when the original row remains mounted", async () => {
+  const runtime = loadInjection({
+    bridge: async (path, { sessionId }) => {
+      if (path === "/session/provider/inspect") return {
+        status: "ok", sessionId, sourceProvider: "old", sourceConfigured: true, model: null,
+        supported: true, targets: [{ providerId: "new", label: "新服务" }],
+      };
+      return { status: "ok", deleted: path === "/session/delete" };
+    },
+  });
+  runtime.thread.querySelector("[data-codey-session-provider]").click();
+  await new Promise((resolve) => setImmediate(resolve));
+  const dialog = runtime.document.body.querySelector("dialog");
+  const select = dialog.querySelector("select");
+  select.value = "new";
+  select.dispatch("change");
+  const confirm = dialog.querySelectorAll("button").at(-1);
+  assert.equal(confirm.disabled, false);
+  runtime.thread.querySelector("[data-codey-session-delete]").click();
+  runtime.document.body.querySelector("[data-codey-session-delete-confirm]").click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runtime.thread.getAttribute("data-codey-session-delete-state"), "deleted");
+  assert.ok(runtime.thread.isConnected);
+  await confirm.click();
+  assert.match(dialog.querySelector("[role=status]").textContent, /会话已删除/);
+  assert.equal(runtime.bridgeCalls.some(({ path }) => path === "/session/provider/migrate"), false);
+});
+
 test("restores an optimistically hidden sidebar session when deletion fails", async () => {
   let finishDelete;
   const runtime = loadInjection({
@@ -1938,12 +1978,14 @@ test("findArchiveControl installs export and delete buttons in zh-TW/zh-HK (incl
       },
     });
     const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const providerButton = runtime.thread.querySelector("[data-codey-session-provider]");
     const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
     assert.ok(exportButton, `expected export button for "${archiveLabel}"`);
     assert.ok(deleteButton, `expected delete button for "${archiveLabel}"`);
     assert.deepEqual(runtime.actionBar.children, [
       runtime.pinButton,
       exportButton,
+      providerButton,
       runtime.archiveButton,
       deleteButton,
     ]);
@@ -2001,6 +2043,7 @@ test("findArchiveControl identifies Archive in arbitrary locales via semantic at
   assert.deepEqual(fiberRuntime.actionBar.children, [
     fiberRuntime.pinButton,
     fiberRuntime.thread.querySelector("[data-codey-session-export]"),
+    fiberRuntime.thread.querySelector("[data-codey-session-provider]"),
     fiberRuntime.archiveButton,
     fiberRuntime.thread.querySelector("[data-codey-session-delete]"),
   ]);
@@ -2024,6 +2067,7 @@ test("findArchiveControl identifies Archive in arbitrary locales via semantic at
     },
   });
   assert.ok(unarchiveRuntime.thread.querySelector("[data-codey-session-export]"));
+  assert.ok(unarchiveRuntime.thread.querySelector("[data-codey-session-provider]"));
   assert.ok(unarchiveRuntime.thread.querySelector("[data-codey-session-delete]"));
 
   // 3. Semantic attribute (`data-testid`) and shared runtime intl ID (`sidebarElectron.archiveThread`).
@@ -2038,6 +2082,7 @@ test("findArchiveControl identifies Archive in arbitrary locales via semantic at
   assert.deepEqual(attrRuntime.actionBar.children, [
     attrRuntime.pinButton,
     attrRuntime.thread.querySelector("[data-codey-session-export]"),
+    attrRuntime.thread.querySelector("[data-codey-session-provider]"),
     attrRuntime.archiveButton,
     attrRuntime.thread.querySelector("[data-codey-session-delete]"),
   ]);
@@ -2058,6 +2103,7 @@ test("findArchiveControl identifies Archive in arbitrary locales via semantic at
   assert.deepEqual(intlRuntime.actionBar.children, [
     intlRuntime.pinButton,
     intlRuntime.thread.querySelector("[data-codey-session-export]"),
+    intlRuntime.thread.querySelector("[data-codey-session-provider]"),
     intlRuntime.archiveButton,
     intlRuntime.thread.querySelector("[data-codey-session-delete]"),
   ]);
@@ -2079,9 +2125,11 @@ test("findArchiveControl supports safe trailing action-slot fallback in arbitrar
     },
   });
   assert.ok(trailingRuntime.thread.querySelector("[data-codey-session-export]"));
+  assert.ok(trailingRuntime.thread.querySelector("[data-codey-session-provider]"));
   assert.ok(trailingRuntime.thread.querySelector("[data-codey-session-delete]"));
   assert.deepEqual(trailingRuntime.actionBar.children, [
     trailingRuntime.thread.querySelector("[data-codey-session-export]"),
+    trailingRuntime.thread.querySelector("[data-codey-session-provider]"),
     trailingRuntime.archiveButton,
     trailingRuntime.thread.querySelector("[data-codey-session-delete]"),
   ]);
@@ -2110,6 +2158,7 @@ test("findArchiveControl supports safe trailing action-slot fallback in arbitrar
   ]) {
     const runtime = loadDirectInjection({ beforeRun: setupNonArchive });
     assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+    assert.equal(runtime.thread.querySelector("[data-codey-session-provider]"), null);
     assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
   }
 });
@@ -2182,12 +2231,14 @@ test("findArchiveControl handles real Codex 364303 eV -> 134057 M.q Fiber trees 
       },
     });
     const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const providerButton = runtime.thread.querySelector("[data-codey-session-provider]");
     const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
     assert.ok(exportButton, `expected export button in eV combo (a) (${scenario.archiveLabel})`);
     assert.ok(deleteButton, `expected delete button in eV combo (a) (${scenario.archiveLabel})`);
     assert.deepEqual(runtime.actionBar.children, [
       runtime.pinButton,
       exportButton,
+      providerButton,
       runtime.archiveButton,
       deleteButton,
     ]);
@@ -2241,12 +2292,14 @@ test("findArchiveControl handles real Codex 364303 eV -> 134057 M.q Fiber trees 
       },
     });
     const exportButton = runtime.thread.querySelector("[data-codey-session-export]");
+    const providerButton = runtime.thread.querySelector("[data-codey-session-provider]");
     const deleteButton = runtime.thread.querySelector("[data-codey-session-delete]");
     assert.ok(exportButton, `expected export button in eV combo (b) (${scenario.archiveLabel})`);
     assert.ok(deleteButton, `expected delete button in eV combo (b) (${scenario.archiveLabel})`);
     assert.deepEqual(runtime.actionBar.children, [
       runtime.pinButton,
       exportButton,
+      providerButton,
       runtime.archiveButton,
       deleteButton,
       moreButton,
@@ -2293,6 +2346,7 @@ test("findArchiveControl handles real Codex 364303 eV -> 134057 M.q Fiber trees 
       },
     });
     assert.equal(runtime.thread.querySelector("[data-codey-session-export]"), null);
+    assert.equal(runtime.thread.querySelector("[data-codey-session-provider]"), null);
     assert.equal(runtime.thread.querySelector("[data-codey-session-delete]"), null);
   }
 });

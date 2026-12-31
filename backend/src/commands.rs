@@ -162,6 +162,7 @@ pub struct AppState {
     session_scan_wake: Arc<Notify>,
     restart_settled: Notify,
     codey_router_migrate_report: RwLock<Option<crate::codey_router_session_migrate::MigrateReport>>,
+    session_provider_migrate_report: RwLock<Option<Value>>,
     #[cfg(test)]
     restart_operation_pending: Notify,
     shutdown_reason: watch::Sender<Option<AppShutdownReason>>,
@@ -302,6 +303,7 @@ impl AppState {
             session_scan_wake: Arc::new(Notify::new()),
             restart_settled: Notify::new(),
             codey_router_migrate_report: RwLock::new(None),
+            session_provider_migrate_report: RwLock::new(None),
             #[cfg(test)]
             restart_operation_pending: Notify::new(),
             shutdown_reason,
@@ -472,6 +474,40 @@ impl AppState {
         payload: Value,
     ) -> Result<Value, String> {
         Ok(match path {
+            "/session/provider/inspect" => {
+                let id = bridge_id(&payload, "sessionId")?;
+                let id = crate::session_metadata::normalize_session_id(&id).to_owned();
+                blocking_value("读取会话供应商", move || {
+                    crate::session_provider_migrate::inspect(codex_home(), &id)
+                })
+                .await
+            }
+            "/session/provider/migrate" => {
+                let id = bridge_id(&payload, "sessionId")?;
+                let request = crate::session_provider_migrate::Request {
+                    session_id: crate::session_metadata::normalize_session_id(&id).to_owned(),
+                    expected_source_provider: required_bridge_string(
+                        &payload,
+                        "expectedSourceProvider",
+                    )?,
+                    target_provider: required_bridge_string(&payload, "targetProvider")?,
+                };
+                runtime::schedule_session_provider_migrate(self, request)
+                    .await
+                    .inspect_err(|error| {
+                        error_log::record_failure(
+                            "session_provider_migrate_failed",
+                            "prepare_session_provider_migration",
+                            error.clone(),
+                            json!({}),
+                        );
+                    })
+                    .unwrap_or_else(api_error_message)
+            }
+            "/session/provider/result" => {
+                let result = self.session_provider_migrate_report.write().await.take();
+                json!({"status":"ok", "result":result})
+            }
             "/session/wake-watcher" => {
                 self.session_scan_wake.notify_one();
                 json!({"status":"ok"})

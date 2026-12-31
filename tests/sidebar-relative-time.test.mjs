@@ -1209,19 +1209,20 @@ test("reads a remote task timestamp from the official React row without a bridge
     pendingProps: null,
     return: null,
   };
-  let dispatcherCalls = 0;
+  const bridgeCalls = [];
 
   loadInjection({
     now,
     rows: [row],
-    bridgeHandler: async () => {
-      dispatcherCalls += 1;
+    bridgeHandler: async (path, payload) => {
+      bridgeCalls.push([path, { ...payload }]);
+      if (path === "/session/provider/result") return { status: "ok", result: null };
       throw new Error("remote tasks must not use the local timestamp bridge");
     },
   });
   await new Promise((resolve) => setImmediate(resolve));
 
-  assert.equal(dispatcherCalls, 0);
+  assert.deepEqual(bridgeCalls, [["/session/provider/result", {}]]);
   assert.equal(
     content.querySelector("[data-codey-thread-updated-at]")?.textContent,
     "6 分",

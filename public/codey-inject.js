@@ -24,6 +24,13 @@
   const styleId = "codey-injected-style";
   const selectedClass = "codey-message-selected";
   const sessionExportAttribute = "data-codey-session-export";
+  const sessionProviderAttribute = "data-codey-session-provider";
+  const sessionProviderLabel = "迁移模型供应商";
+  const sessionProviderIcon = `
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <path d="M4 7h16l-4-4M20 17H4l4 4"></path>
+    </svg>
+  `;
   const sessionArchiveAttribute = "data-codey-session-archive";
   const tasksImportAttribute = "data-codey-tasks-import";
   const batchExportAttribute = "data-codey-batch-export";
@@ -1061,7 +1068,7 @@
       [role="list"] > [${threadRunningAttribute}="true"],
       [data-app-action-sidebar-project-list-id] > [${threadRunningAttribute}="true"] { order: -1 !important; }
       [${sessionDeleteStateAttribute}] { display: none !important; }
-      [${sessionExportAttribute}], [${sessionArchiveAttribute}], [${tasksImportAttribute}], [${batchExportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
+      [${sessionExportAttribute}], [${sessionProviderAttribute}], [${sessionArchiveAttribute}], [${tasksImportAttribute}], [${batchExportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
       [${projectImportAttribute}] { -webkit-app-region: no-drag !important; position: absolute; top: 50%; right: 62px; z-index: 35; flex: 0 0 auto; transform: translateY(-50%); opacity: 0; pointer-events: auto !important; transition: opacity .15s ease; }
       [data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]:hover > [${projectImportAttribute}],
       [${projectImportAttribute}]:focus-visible,
@@ -1069,10 +1076,13 @@
       [${projectImportAttribute}]:hover { opacity: 1 !important; }
       [data-codey-session-action-row] { display: inline-flex !important; align-items: center !important; flex: 0 0 auto !important; flex-flow: row nowrap !important; gap: 1px !important; width: auto !important; min-width: max-content !important; white-space: nowrap !important; }
       [data-codey-session-menu]:not(:focus-within):not(:has([data-state="open"])) { position: absolute !important; width: 1px !important; height: 1px !important; overflow: hidden !important; clip-path: inset(50%) !important; pointer-events: none !important; }
-      #codey-batch-export { -webkit-app-region: no-drag; box-sizing: border-box; width: min(480px, 94vw); max-height: 85vh; margin: auto; border: 1px solid #8884; border-radius: 16px; padding: 20px; color: CanvasText; background: Canvas; box-shadow: 0 18px 72px #0003; font: 14px/1.5 system-ui, sans-serif; }
-      #codey-batch-export::backdrop { background: #10141d66; }
-      #codey-batch-export h2 { margin: 0; font-size: 18px; font-weight: 650; }
-      #codey-batch-export p { margin: 5px 0 16px; opacity: .72; font-size: 13px; }
+      #codey-session-provider { overflow-wrap: anywhere; overflow-y: auto; }
+      #codey-session-provider select { width: 100%; margin: 4px 0 10px; padding: 7px; border: 1px solid #8886; border-radius: 8px; background: Canvas; color: CanvasText; }
+      #codey-session-provider footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+      #codey-session-provider, #codey-batch-export { -webkit-app-region: no-drag; box-sizing: border-box; width: min(480px, 94vw); max-height: 85vh; margin: auto; border: 1px solid #8884; border-radius: 16px; padding: 20px; color: CanvasText; background: Canvas; box-shadow: 0 18px 72px #0003; font: 14px/1.5 system-ui, sans-serif; }
+      #codey-session-provider::backdrop, #codey-batch-export::backdrop { background: #10141d66; }
+      #codey-session-provider h2, #codey-batch-export h2 { margin: 0; font-size: 18px; font-weight: 650; }
+      #codey-session-provider p, #codey-batch-export p { margin: 5px 0 16px; opacity: .72; font-size: 13px; }
       #codey-batch-export .codey-batch-export-controls, #codey-batch-export footer { display: flex; align-items: center; gap: 10px; }
       #codey-batch-export input[type=search] { flex: 1; min-width: 0; border: 1px solid #8886; border-radius: 9px; padding: 7px 10px; color: inherit; background: color-mix(in srgb, CanvasText 5%, Canvas); }
       #codey-batch-export input[type=checkbox] { width: 16px; height: 16px; accent-color: #5968de; }
@@ -1085,9 +1095,9 @@
       #codey-batch-export small[data-warning] { color: light-dark(#a04100, #ffb377); }
       #codey-batch-export footer { padding-top: 12px; border-top: 1px solid #8884; }
       #codey-batch-export footer span { margin-right: auto; font-size: 13px; overflow-wrap: anywhere; }
-      #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
-      #codey-batch-export footer button:last-child { border-color: CanvasText; color: Canvas; background: CanvasText; font-weight: 600; }
-      #codey-batch-export button:disabled { opacity: .45; cursor: default; }
+      #codey-session-provider button, #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
+      #codey-session-provider footer button:last-child, #codey-batch-export footer button:last-child { border-color: CanvasText; color: Canvas; background: CanvasText; font-weight: 600; }
+      #codey-session-provider button:disabled, #codey-batch-export button:disabled { opacity: .45; cursor: default; }
       #${sidebarActionTooltipId} { position: fixed; z-index: 2147483647; max-width: min(20rem, calc(100vw - 16px)); pointer-events: none; }
       #${sessionDeletePopoverId} { -webkit-app-region: no-drag !important; position: fixed; z-index: 2147483646; width: min(248px, calc(100vw - 24px)); box-sizing: border-box; border: 1px solid rgba(127, 127, 127, .28); border-radius: 12px; padding: 13px; background: rgba(30, 31, 35, .98); color: #f7f7f8; box-shadow: 0 14px 38px rgba(0, 0, 0, .32); font: 13px/1.45 system-ui, sans-serif; }
       #${sessionDeletePopoverId}::before { content: ""; position: absolute; top: -5px; right: var(--codey-popover-arrow-right, 15px); width: 9px; height: 9px; border-left: 1px solid rgba(127, 127, 127, .28); border-top: 1px solid rgba(127, 127, 127, .28); background: rgba(30, 31, 35, .98); transform: rotate(45deg); }
@@ -1424,6 +1434,13 @@
   };
 
   let batchExportStop = null;
+  const addDialogElement = (parent, tag, content = "") => {
+    const element = document.createElement(tag);
+    element.textContent = content;
+    parent.appendChild(element);
+    return element;
+  };
+
   const openBatchExport = (origin = null) => {
     if (disposed || document.getElementById("codey-batch-export")) return;
     if (typeof window.showDirectoryPicker !== "function") {
@@ -1448,12 +1465,7 @@
     const dialog = document.createElement("dialog");
     dialog.id = "codey-batch-export";
     dialog.setAttribute("aria-label", "批量导出会话");
-    const add = (parent, tag, content = "") => {
-      const element = document.createElement(tag);
-      element.textContent = content;
-      parent.appendChild(element);
-      return element;
-    };
+    const add = addDialogElement;
     add(dialog, "h2", "批量导出");
     add(dialog, "p", "选择侧栏已加载的本机会话。导出按顺序进行，每份文件都可单独导入。");
     const controls = add(dialog, "div");
@@ -1619,6 +1631,175 @@
     search.focus();
   };
 
+  let stopProviderPolling = null;
+  const showSessionProviderResult = async (polling = null) => {
+    let response;
+    try {
+      response = await callBridge("/session/provider/result", {});
+    } catch {
+      // 安装时静默跳过，迁移期间由下一次轮询重试。
+      return;
+    }
+    const result = response?.result;
+    if (disposed || !result || (polling && stopProviderPolling !== polling)) return;
+    showRuntimeToast(result.message, result.status === "migrated" ? "success" : "error");
+    return result;
+  };
+
+  let closeProviderDialog = null;
+  let providerMigrationPending = false;
+  const pollProviderResult = (onFinish) => {
+    let remaining = 30;
+    let timer;
+    const stop = () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(deadline);
+      stopProviderPolling = null;
+    };
+    const finish = (result) => {
+      stop();
+      providerMigrationPending = false;
+      onFinish(result);
+    };
+    const poll = async () => {
+      if (stopProviderPolling !== stop) return;
+      const result = await showSessionProviderResult(stop);
+      if (stopProviderPolling !== stop) return;
+      remaining -= 1;
+      if (result || !remaining) finish(result);
+      else timer = window.setTimeout(poll, 1000);
+    };
+    // 查询可能一直没有响应，解锁不能依赖下一次轮询。
+    stopProviderPolling = stop;
+    const deadline = window.setTimeout(() => finish(), 30_000);
+    timer = window.setTimeout(poll, 1000);
+  };
+
+  const openSessionProviderDialog = async (thread) => {
+    if (disposed || closeProviderDialog) return;
+    if (providerMigrationPending) {
+      showRuntimeToast("正在迁移，Codex 会重新打开");
+      return;
+    }
+    const sessionId = threadSessionIdFromRow(thread);
+    if (!sessionId || /^(client-new-thread|remote):/.test(sessionId) || threadHostIdFromRow(thread) !== "local") {
+      showRuntimeToast("草稿会话和远端主机会话不支持迁移模型供应商", "error");
+      return;
+    }
+    hideSidebarActionTooltip();
+    const add = addDialogElement;
+    const dialog = document.createElement("dialog");
+    dialog.id = "codey-session-provider";
+    dialog.setAttribute("aria-label", sessionProviderLabel);
+    add(dialog, "h2", sessionProviderLabel);
+    add(dialog, "strong", thread.getAttribute("data-app-action-sidebar-thread-title") || sessionId);
+    const details = add(dialog, "p");
+    const label = add(dialog, "label", "目标供应商");
+    const select = add(label, "select");
+    select.disabled = true;
+    add(select, "option", "请选择目标供应商").value = "";
+    add(dialog, "p", "只迁移这个会话，不切换当前渠道。后续请求可能把这个会话的全部历史发给目标服务。");
+    add(dialog, "p", "Codex 会关闭并重新打开，所有正在执行的任务都会中断。重新打开后，请先打开一次这个会话。");
+    add(dialog, "p", "目标供应商可能不支持当前模型，或无法读取原供应商的加密推理内容。必要时请换模型，或在原供应商仍可用时迁移回去。");
+    const status = add(dialog, "div", "正在读取会话信息…");
+    status.setAttribute("role", "status");
+    const footer = add(dialog, "footer");
+    const cancel = add(footer, "button", "取消");
+    const confirm = add(footer, "button", "确认迁移");
+    cancel.type = confirm.type = "button";
+    confirm.disabled = true;
+    const close = () => {
+      if (closeProviderDialog !== close) return;
+      closeProviderDialog = null;
+      dialog.close();
+      dialog.remove();
+    };
+    closeProviderDialog = close;
+    cancel.addEventListener("click", close);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      close();
+    });
+    dialog.addEventListener("click", (event) => {
+      if (event.target !== dialog) return;
+      const { left, right, top, bottom } = dialog.getBoundingClientRect();
+      if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) close();
+    });
+    document.body.appendChild(dialog);
+    dialog.showModal();
+
+    let info;
+    try {
+      info = await callBridge("/session/provider/inspect", { sessionId });
+    } catch (error) {
+      status.textContent = error.message || "读取会话信息失败";
+      return;
+    }
+    if (closeProviderDialog !== close) return;
+    if (info.status !== "ok" || info.sessionId !== sessionId) {
+      status.textContent = info.message || "无法确认会话信息，请重新打开";
+      return;
+    }
+    const missing = info.sourceConfigured === false ? "（配置中已不存在）" : "";
+    details.textContent = `当前供应商：${info.sourceProvider}${missing} · 当前模型：${info.model || "未知"}`;
+    if (!info.supported || !info.targets.length) {
+      status.textContent = [!info.supported && info.reason, !info.targets.length && "没有可用的目标供应商"]
+        .filter(Boolean).join(" ");
+      return;
+    }
+    for (const { providerId, label } of info.targets) add(select, "option", label).value = providerId;
+    select.value = "";
+    select.disabled = false;
+    status.textContent = "";
+    select.addEventListener("change", () => {
+      confirm.disabled = providerMigrationPending || !select.value;
+    });
+    confirm.addEventListener("click", async () => {
+      if (closeProviderDialog !== close || confirm.disabled || providerMigrationPending || !select.value) return;
+      if (!thread.isConnected || threadHostIdFromRow(thread) !== "local" || threadSessionIdFromRow(thread) !== sessionId
+        || pendingSidebarSessionDeleteIds.has(sessionId) || isDeletedSidebarSession(sessionId)) {
+        status.textContent = "会话已删除或列表已更新，请重新选择会话";
+        confirm.disabled = select.disabled = true;
+        return;
+      }
+      if (isSidebarSessionActive(sessionId) && isTaskRunning()) {
+        status.textContent = "当前会话仍在运行，请先停止任务再迁移";
+        return;
+      }
+      providerMigrationPending = confirm.disabled = select.disabled = true;
+      status.textContent = "正在提交迁移请求…";
+      let response;
+      try {
+        response = await callBridge("/session/provider/migrate", {
+          sessionId, expectedSourceProvider: info.sourceProvider, targetProvider: select.value,
+        });
+      } catch (error) {
+        response = { status: "failed", message: error.message };
+      }
+      providerMigrationPending = response.status === "migrating";
+      if (disposed) return;
+      if (providerMigrationPending) {
+        pollProviderResult((result) => {
+          if (closeProviderDialog !== close) return;
+          status.textContent = result?.message || "等待迁移结果超时，请核对会话后重试";
+          select.disabled = false;
+          confirm.disabled = !select.value;
+          cancel.textContent = "取消";
+        });
+      }
+      const message = providerMigrationPending ? "正在迁移，Codex 会重新打开"
+        : response.status === "already_restarting" ? "Codex 正在重启，请稍后再试"
+        : response.message || "迁移失败，请重试";
+      if (closeProviderDialog !== close) {
+        showRuntimeToast(message, providerMigrationPending ? "success" : "error");
+        return;
+      }
+      status.textContent = message;
+      confirm.disabled = select.disabled = providerMigrationPending;
+      if (providerMigrationPending) cancel.textContent = "关闭";
+    });
+  };
+
   const installSessionExportButtons = (root = document) => {
     const targets = [];
     queryWithin(root,
@@ -1627,7 +1808,7 @@
       if (
         !(thread instanceof HTMLElement)
         || isDeletedSidebarThread(thread)
-        || thread.querySelector(`[${sessionExportAttribute}]`)
+        || (thread.querySelector(`[${sessionExportAttribute}]`) && thread.querySelector(`[${sessionProviderAttribute}]`))
       ) return;
       const sessionId = String(thread.getAttribute("data-app-action-sidebar-thread-id") || "").trim();
       if (!sessionId) return;
@@ -1643,18 +1824,33 @@
       if (placementTarget.parentElement instanceof HTMLElement && placementTarget.parentElement !== thread) {
         placementTarget.parentElement.setAttribute("data-codey-session-action-row", "true");
       }
-      const button = document.createElement("button");
-      button.type = "button";
-      button.setAttribute(sessionExportAttribute, "true");
-      button.setAttribute("aria-label", "导出会话数据");
-      inheritNativeButtonClass(button, archiveControl);
-      button.innerHTML = sessionExportIcon;
-      wrapNativeButtonIcon(button, archiveControl);
-      attachSidebarActionTooltip(button, typeof window.showDirectoryPicker === "function"
-        ? "导出会话数据 · Shift + 单击批量选择" : "导出会话数据");
-      ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
-        button.addEventListener(eventName, stopSidebarActionEvent, true);
-      });
+      const insertButton = (before, attribute, label, icon, tooltip = label) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute(attribute, "true");
+        button.setAttribute("aria-label", label);
+        inheritNativeButtonClass(button, archiveControl);
+        button.innerHTML = icon;
+        wrapNativeButtonIcon(button, archiveControl);
+        attachSidebarActionTooltip(button, tooltip);
+        ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
+          button.addEventListener(eventName, stopSidebarActionEvent, true);
+        });
+        before.insertAdjacentElement("beforebegin", button);
+        return button;
+      };
+      let provider = thread.querySelector(`[${sessionProviderAttribute}]`);
+      if (!provider) {
+        provider = insertButton(placementTarget, sessionProviderAttribute, sessionProviderLabel, sessionProviderIcon);
+        provider.setAttribute("aria-haspopup", "dialog");
+        provider.addEventListener("click", (event) => {
+          stopSidebarActionEvent(event);
+          void openSessionProviderDialog(thread);
+        }, true);
+      }
+      if (thread.querySelector(`[${sessionExportAttribute}]`)) return;
+      const button = insertButton(provider, sessionExportAttribute, "导出会话数据", sessionExportIcon,
+        typeof window.showDirectoryPicker === "function" ? "导出会话数据 · Shift + 单击批量选择" : "导出会话数据");
       button.addEventListener("click", (event) => {
         stopSidebarActionEvent(event);
         if (event.shiftKey && typeof window.showDirectoryPicker === "function") {
@@ -1663,7 +1859,6 @@
           void window.__codeySessionToolsInstall?.exportSession(thread, button);
         }
       }, true);
-      placementTarget.insertAdjacentElement("beforebegin", button);
     });
   };
 
@@ -4196,6 +4391,7 @@
         .filter((candidate) => (
           candidate instanceof HTMLElement
           && !candidate.hasAttribute(sessionExportAttribute)
+          && !candidate.hasAttribute(sessionProviderAttribute)
           && !candidate.hasAttribute(sessionDeleteAttribute)
         ));
       return slotButtons.length === 1 && slotButtons[0] === control;
@@ -4208,6 +4404,7 @@
       .filter((control) => (
         control instanceof HTMLElement
         && !control.hasAttribute(sessionExportAttribute)
+        && !control.hasAttribute(sessionProviderAttribute)
         && !control.hasAttribute(sessionDeleteAttribute)
         && !(nativeOnly && control.hasAttribute(sessionArchiveAttribute))
         && !control.hasAttribute("data-app-action-sidebar-thread-row")
@@ -4287,6 +4484,7 @@
     if (button) {
       closeSessionDeletePopover();
       thread.querySelector(`[${sessionExportAttribute}]`)?.remove();
+      thread.querySelector(`[${sessionProviderAttribute}]`)?.remove();
       thread.querySelector(`[${sessionDeleteAttribute}]`)?.remove();
       const wrapper = button.parentElement;
       wrapper?.parentElement?.removeAttribute("data-codey-session-action-row");
@@ -5494,6 +5692,8 @@
     `#${sessionDeletePopoverId}`,
     `#${sidebarActionTooltipId}`,
     `[${sessionExportAttribute}]`,
+    `[${sessionProviderAttribute}]`,
+    "#codey-session-provider",
     "[data-codey-session-archive-wrapper]",
     `[${tasksImportAttribute}]`,
     `[${batchExportAttribute}]`,
@@ -6740,7 +6940,9 @@
     }
     deletePopoverCleanup?.();
     mountedToolbar?.remove();
-    document.querySelectorAll(`[data-codey-message-select], [${sessionDeleteAttribute}]`)
+    stopProviderPolling?.();
+    closeProviderDialog?.();
+    document.querySelectorAll(`[data-codey-message-select], [${sessionDeleteAttribute}], [${sessionProviderAttribute}]`)
       .forEach((button) => button.remove());
     document.querySelectorAll("[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]")
       .forEach(removeSessionArchiveButton);
@@ -6748,6 +6950,7 @@
   } };
   window.__codeySessionToolsInjectLoaded = true;
   window.__codeySessionToolsInjectLoading = false;
+  void showSessionProviderResult();
   void reconcileStaleCompletedTask();
   scheduleInitialScan();
   } catch (error) {
