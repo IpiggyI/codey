@@ -73,9 +73,11 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.doesNotMatch(inject, /mutation\.type === "characterData"/);
   assert.doesNotMatch(inject, /const sidebarTitleCache = new Map\(\)/);
   assert.doesNotMatch(inject, /callBridge\("\/session\/wake-watcher"\)/);
+  assert.doesNotMatch(inject, /\/session\/provider\/result/);
   assert.match(sessionTools, /const sidebarTitleCache = new Map\(\)/);
   assert.match(sessionTools, /syncSidebarTitles\(root\)/);
   assert.match(sessionTools, /callBridge\("\/session\/wake-watcher"\)/);
+  assert.match(sessionTools, /callBridge\("\/session\/provider\/result", \{\}\)/);
   assert.match(sessionTools, /listen\(document, "pointerdown", wakeSessionWatcher/);
   assert.match(sessionTools, /listen\(document, "keydown", wakeSessionWatcherFromKey/);
   assert.doesNotMatch(sessionTools, /const mountedButtonIsUsable = \(button\) =>/);
@@ -127,7 +129,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.match(sessionTools, /window\.requestIdleCallback\(run\)/);
   assert.match(
     sessionTools,
-    /window\.__codeySessionToolsInjectLoaded = true;\s*window\.__codeySessionToolsInjectLoading = false;\s*void reconcileStaleCompletedTask\(\);\s*scheduleInitialScan\(\)/,
+    /window\.__codeySessionToolsInjectLoaded = true;\s*window\.__codeySessionToolsInjectLoading = false;\s*void showSessionProviderResult\(\);\s*void reconcileStaleCompletedTask\(\);\s*scheduleInitialScan\(\)/,
   );
   assert.match(
     sessionTools,

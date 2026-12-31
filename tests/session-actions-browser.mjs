@@ -40,6 +40,7 @@ try {
   assert.deepEqual(errors, [], "fixture and injection must load without errors");
   const row = page.locator("[data-app-action-sidebar-thread-row]");
   const archive = page.locator("[data-codey-session-archive]");
+  const provider = row.locator("[data-codey-session-provider]");
   await archive.waitFor({ timeout: 5000 });
   assert.equal(await page.locator(".native-actions").evaluate((node) => getComputedStyle(node).opacity), "0");
   await row.hover();
@@ -47,10 +48,13 @@ try {
     const rect = button.getBoundingClientRect();
     return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.closest("button") === button;
   }).map((button) => button.getAttribute("aria-label")));
-  assert.deepEqual(labels, ["置顶聊天", "导出会话数据", "归档会话", "删除会话"]);
+  assert.deepEqual(labels, ["置顶聊天", "导出会话数据", "迁移模型供应商", "归档会话", "删除会话"]);
   const rects = await row.locator("button:not([aria-haspopup=menu])").evaluateAll((buttons) => buttons.map((b) => {
     const r = b.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, height: r.height };
   }));
+  const bounds = await row.boundingBox();
+  assert.equal(bounds.width, 260);
+  assert.ok(rects[0].left >= bounds.x && rects.at(-1).right <= bounds.x + bounds.width);
   for (let i = 1; i < rects.length; i += 1) {
     assert.ok(rects[i].left >= rects[i - 1].right, "actions must not overlap");
     assert.equal(rects[i].top, rects[0].top);
@@ -70,6 +74,17 @@ try {
   await row.getByRole("button", { name: "导出会话数据" }).click();
   await page.waitForFunction(() => window.bridgeEvents.some(({ path }) => path === "/session/export/finish"));
   assert.equal(await page.evaluate(() => window.bridgeEvents.find(({ path }) => path === "/session/export/start").payload.sessionId), "thread-2");
+  await provider.focus();
+  await page.keyboard.press("Enter");
+  const migration = page.getByRole("dialog", { name: "迁移模型供应商" });
+  await migration.getByRole("combobox").locator('option[value="other"]').waitFor({ state: "attached" });
+  assert.deepEqual(await page.evaluate(() => window.bridgeEvents.filter(({ path }) => path === "/session/provider/inspect")),
+    [{ path: "/session/provider/inspect", payload: { sessionId: "thread-2" } }]);
+  assert.equal(await migration.getByRole("combobox").inputValue(), "");
+  await page.keyboard.press("Escape");
+  await migration.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.bridgeEvents.some(({ path }) => path === "/session/provider/migrate")), false);
+  assert.equal(await page.evaluate(() => window.actionEvents.at(-1)), "archive:thread-2");
   await row.getByRole("button", { name: "删除会话", exact: true }).click();
   await page.locator("#codey-session-delete-popover").waitFor();
   assert.equal(await page.evaluate(() => window.bridgeEvents.some(({ path }) => path === "/session/delete")), false);
@@ -96,6 +111,7 @@ try {
     await page.waitForFunction((mode) => document.querySelectorAll("[data-codey-session-archive]").length === (mode === "work" ? 1 : 0), mode);
     await page.evaluate(() => { window.__codeyInstallSessionActions(); window.__codeyInstallSessionActions(); });
     assert.equal(await row.locator("[data-codey-session-export]").count(), 1);
+    assert.equal(await provider.count(), 1);
     assert.equal(await row.locator("[data-codey-session-delete]").count(), 1);
     assert.equal(await row.locator("[data-codey-session-archive]").count(), mode === "work" ? 1 : 0);
   }
@@ -103,15 +119,18 @@ try {
     window.renderThread({ mode: "work", id: "thread-3", loading: true });
   });
   await archive.waitFor({ state: "detached" });
+  assert.equal(await provider.count(), 0);
   assert.equal(await archive.count(), 0);
   assert.equal(await row.locator("[data-codey-session-menu]").count(), 0);
   await page.evaluate(() => window.renderThread({ mode: "work", id: "thread-3", loading: false }));
   await archive.waitFor();
   await page.evaluate(() => window.__codeySessionToolsInstall.dispose());
+  assert.equal(await provider.count(), 0);
   assert.equal(await archive.count(), 0);
   assert.equal(await row.locator("[data-codey-session-menu]").count(), 0);
   await page.addScriptTag({ content: source });
   await archive.waitFor();
+  assert.equal(await provider.count(), 1);
   assert.deepEqual(errors, []);
   console.log("Work/Codex hover layout, native confirmation, current React callbacks, export identity, delete confirmation, menu access and rerender checks passed");
 } finally {

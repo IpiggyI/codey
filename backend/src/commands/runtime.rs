@@ -20,6 +20,7 @@ use crate::channel_launch_choice::{self, Choice, Conflict};
 use crate::codex_config::codex_home;
 use crate::error_log;
 use crate::launcher::{CodexExit, CodeyRuntime, restore_previous_runtime_state};
+use crate::session_provider_migrate::Request;
 
 #[cfg(any(windows, test))]
 mod crash_recovery;
@@ -894,6 +895,30 @@ pub async fn schedule_migrate_codey_router_sessions(
         return Err(report.message);
     }
 
+    schedule_migration(state, Migration::Router(target_provider)).await
+}
+
+enum Migration {
+    Router(String),
+    Session(Request),
+}
+
+pub(super) async fn schedule_session_provider_migrate(
+    state: &Arc<AppState>,
+    request: Request,
+) -> Result<Value, String> {
+    if state.restart_in_progress.load(Ordering::Acquire) {
+        return Ok(json!({"status":"already_restarting"}));
+    }
+    let request =
+        tokio::task::spawn_blocking(move || request.preflight(codex_home()).map(|()| request))
+            .await
+            .map_err(|_| "校验会话迁移的任务异常退出")?
+            .map_err(|error| error.to_string())?;
+    schedule_migration(state, Migration::Session(request)).await
+}
+
+async fn schedule_migration(state: &Arc<AppState>, migration: Migration) -> Result<Value, String> {
     let mut restart_task = state.restart_task.lock().await;
     ensure_runtime_can_start(state)?;
     if state.restart_in_progress.swap(true, Ordering::AcqRel) {
@@ -907,7 +932,7 @@ pub async fn schedule_migrate_codey_router_sessions(
         let _restart_guard = RestartInProgressGuard {
             state: Arc::clone(&restart_state),
         };
-        run_scheduled_migrate(restart_state, target_provider, cancel_rx).await;
+        run_scheduled_migrate(restart_state, migration, cancel_rx).await;
     });
     *restart_task = Some(ScheduledRestart { cancel, task });
     Ok(json!({"status":"migrating"}))
@@ -915,7 +940,7 @@ pub async fn schedule_migrate_codey_router_sessions(
 
 async fn run_scheduled_migrate(
     restart_state: Arc<AppState>,
-    target_provider: String,
+    migration: Migration,
     mut cancel: oneshot::Receiver<()>,
 ) {
     tokio::select! {
@@ -936,52 +961,104 @@ async fn run_scheduled_migrate(
         return;
     }
 
-    if let Err(error) = stop_codey_runtime_locked(&restart_state).await {
+    finish_migration(
+        &restart_state,
+        migration,
+        codex_home().to_path_buf(),
+        stop_codey_runtime_locked(&restart_state).await,
+        launch_codey_inner_locked(&restart_state),
+    )
+    .await;
+}
+
+async fn finish_migration(
+    restart_state: &Arc<AppState>,
+    migration: Migration,
+    home: PathBuf,
+    stopped: Result<Value, String>,
+    launch: impl Future<Output = Result<Value, String>>,
+) {
+    if let Err(error) = stopped {
         error_log::record_failure(
-            "codey_router_session_migrate_failed",
+            match migration {
+                Migration::Router(_) => "codey_router_session_migrate_failed",
+                Migration::Session(_) => "session_provider_migrate_failed",
+            },
             "stop_runtime_for_migrate",
             error.clone(),
             json!({}),
         );
         *restart_state.startup_error.write().await = Some(error.clone());
-        *restart_state.codey_router_migrate_report.write().await =
-            Some(crate::codey_router_session_migrate::MigrateReport {
-                status: crate::codey_router_session_migrate::MigrateStatus::Refused,
-                message: format!("无法停止 Codex，已拒绝迁移：{error}"),
-                target_provider,
-                backup_dir: None,
-                migrated_session_count: 0,
-                unprocessed: Vec::new(),
-            });
+        match migration {
+            Migration::Session(request) => {
+                *restart_state.session_provider_migrate_report.write().await =
+                    Some(request.report(
+                        "refused",
+                        &format!("无法停止 Codex，已拒绝迁移：{error}"),
+                        None,
+                    ));
+            }
+            Migration::Router(target_provider) => {
+                *restart_state.codey_router_migrate_report.write().await =
+                    Some(crate::codey_router_session_migrate::MigrateReport {
+                        status: crate::codey_router_session_migrate::MigrateStatus::Refused,
+                        message: format!("无法停止 Codex，已拒绝迁移：{error}"),
+                        target_provider,
+                        backup_dir: None,
+                        migrated_session_count: 0,
+                        unprocessed: Vec::new(),
+                    });
+            }
+        }
         return;
     }
 
-    let home = codex_home().to_path_buf();
-    let migrate_target = target_provider.clone();
-    let report = match tokio::task::spawn_blocking(move || {
-        crate::codey_router_session_migrate::migrate(&home, &migrate_target, false)
-    })
-    .await
-    {
-        Ok(Ok(report)) => report,
-        Ok(Err(error)) => crate::codey_router_session_migrate::MigrateReport {
-            status: crate::codey_router_session_migrate::MigrateStatus::Failed,
-            message: format!("迁移失败：{error:#}"),
-            target_provider: target_provider.clone(),
-            backup_dir: None,
-            migrated_session_count: 0,
-            unprocessed: Vec::new(),
-        },
-        Err(error) => crate::codey_router_session_migrate::MigrateReport {
-            status: crate::codey_router_session_migrate::MigrateStatus::Failed,
-            message: format!("迁移任务异常退出：{error}"),
-            target_provider: target_provider.clone(),
-            backup_dir: None,
-            migrated_session_count: 0,
-            unprocessed: Vec::new(),
-        },
-    };
-    *restart_state.codey_router_migrate_report.write().await = Some(report);
+    match migration {
+        Migration::Router(target_provider) => {
+            let migrate_target = target_provider.clone();
+            let report = match tokio::task::spawn_blocking(move || {
+                crate::codey_router_session_migrate::migrate(&home, &migrate_target, false)
+            })
+            .await
+            {
+                Ok(Ok(report)) => report,
+                Ok(Err(error)) => crate::codey_router_session_migrate::MigrateReport {
+                    status: crate::codey_router_session_migrate::MigrateStatus::Failed,
+                    message: format!("迁移失败：{error:#}"),
+                    target_provider: target_provider.clone(),
+                    backup_dir: None,
+                    migrated_session_count: 0,
+                    unprocessed: Vec::new(),
+                },
+                Err(error) => crate::codey_router_session_migrate::MigrateReport {
+                    status: crate::codey_router_session_migrate::MigrateStatus::Failed,
+                    message: format!("迁移任务异常退出：{error}"),
+                    target_provider: target_provider.clone(),
+                    backup_dir: None,
+                    migrated_session_count: 0,
+                    unprocessed: Vec::new(),
+                },
+            };
+            *restart_state.codey_router_migrate_report.write().await = Some(report);
+        }
+        Migration::Session(request) => {
+            let worker = request.clone();
+            let report = match tokio::task::spawn_blocking(move || worker.migrate(&home)).await {
+                Ok(Ok(report)) => report,
+                Ok(Err(error)) => request.report("failed", &format!("迁移失败：{error}"), None),
+                Err(_) => request.report("failed", "迁移任务异常退出", None),
+            };
+            if report["status"] != "migrated" {
+                error_log::record_failure(
+                    "session_provider_migrate_failed",
+                    "migrate_session_provider",
+                    report["message"].as_str().unwrap_or("迁移失败"),
+                    json!({}),
+                );
+            }
+            *restart_state.session_provider_migrate_report.write().await = Some(report);
+        }
+    }
 
     restart_state
         .runtime_generation
@@ -990,7 +1067,7 @@ async fn run_scheduled_migrate(
         return;
     }
 
-    let launch = launch_codey_inner_locked(&restart_state).await;
+    let launch = launch.await;
     *restart_state.startup_error.write().await = launch.as_ref().err().cloned();
     let Err(error) = launch else {
         return;
@@ -1003,7 +1080,7 @@ async fn run_scheduled_migrate(
             stage: Some("startup.runtime".to_string()),
             recoverable: Some(false),
         },
-        runtime_start_failure_context(&restart_state, true, &error).await,
+        runtime_start_failure_context(restart_state, true, &error).await,
     );
     eprintln!("Codey 迁移后重新拉起 Codex 失败：{error}");
     restart_state.request_shutdown();
@@ -1022,6 +1099,65 @@ mod tests {
     };
     use crate::commands::{AppShutdownReason, AppState};
     use crate::config::{CodeyConfig, ConfigStore};
+
+    #[tokio::test]
+    async fn session_provider_migration_reopens_only_after_successful_stop_and_reports_once() {
+        for outcome in ["stop", "refused", "failed", "migrated"] {
+            let (home, request, db) = crate::session_provider_migrate::tests::fixture();
+            let state = Arc::new(AppState::with_store(ConfigStore::new(
+                home.path().join("config.json"),
+            )));
+            request.preflight(home.path()).unwrap();
+            match outcome {
+                "refused" => db
+                    .execute_batch("UPDATE threads SET history_mode='legacy'")
+                    .unwrap(),
+                "failed" => std::fs::write(home.path().join("backups_state"), "").unwrap(),
+                _ => {}
+            }
+            let mut launched = false;
+            let stopped = if outcome == "stop" {
+                Err("停止失败".to_string())
+            } else {
+                Ok(serde_json::Value::Null)
+            };
+            super::finish_migration(
+                &state,
+                super::Migration::Session(request),
+                home.path().to_owned(),
+                stopped,
+                async {
+                    launched = true;
+                    Ok(serde_json::Value::Null)
+                },
+            )
+            .await;
+            assert_eq!(launched, outcome != "stop");
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM threads WHERE model_provider='openai'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, i64::from(outcome == "migrated"));
+            let take =
+                || state.session_bridge_request("/session/provider/result", serde_json::json!({}));
+            let report = take().await.unwrap();
+            assert_eq!(
+                report["result"]["status"],
+                if outcome == "stop" {
+                    "refused"
+                } else {
+                    outcome
+                }
+            );
+            assert_eq!(
+                take().await.unwrap(),
+                serde_json::json!({"status":"ok","result":null})
+            );
+        }
+    }
 
     fn channel_choice_fixture() -> (tempfile::TempDir, AppState) {
         let (home, mut config) = crate::channels::tests::fixture();

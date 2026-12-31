@@ -8,6 +8,11 @@ window.bridgeEvents = [];
 window.__codeyCodexSignalDispatcher = async () => {};
 window.__codexSessionDeleteBridge = async (path, payload) => {
   window.bridgeEvents.push({ path, payload });
+  if (path === "/session/provider/result") return { status: "ok", result: null };
+  if (path === "/session/provider/inspect") return {
+    status: "ok", sessionId: payload.sessionId, sourceProvider: "openai", sourceConfigured: true,
+    model: "gpt-5", supported: true, reason: null, targets: [{ providerId: "other", label: "其他供应商" }],
+  };
   if (path === "/session/export/start") return { status: "ready", transferId: "test", filename: "test.json", size: 2 };
   if (path === "/session/export/chunk") return { status: "ok", offset: 0, nextOffset: 2, data: "e30=", done: true };
   if (path === "/session/delete") return { status: "ok", deleted: true };
